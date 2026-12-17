@@ -1,5 +1,6 @@
 """Conversation history paging, independent of agent lifecycle and GTK."""
 from dataclasses import dataclass
+from interaction import display_input
 
 PAGE_SIZE = 12
 
@@ -70,7 +71,7 @@ class HistoryPager:
 def message_text(item):
     if item.get("type")=="userMessage":
         content=item.get("content") or []
-        text="\n".join(v.get("text","") for v in content if isinstance(v,dict) and v.get("type")=="text")
+        text=display_input(content)
         return "You",text
     if item.get("type")=="agentMessage":
         return "Codex",item.get("text") or ""

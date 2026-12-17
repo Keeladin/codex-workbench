@@ -598,5 +598,43 @@ class AgentActivityTests(unittest.TestCase):
             c=compare_snapshots(before,current,{str(root/"agent")})
             self.assertIn(str(root/"agent"),c.uncertain);self.assertNotIn(str(root/"agent"),c.changed)
 
+
+class TurnInteractionTests(unittest.TestCase):
+    def test_attachment_inputs_and_validation(self):
+        from interaction import attachment,build_input,display_input,validate_attachments,MAX_IMAGE_BYTES
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);source=root/"source with spaces.py";source.write_text("PRIVATE CONTENT")
+            image=root/"fixture.png";image.write_bytes(b"fixture-image")
+            refs=(attachment(source),attachment(image))
+            payload=build_input("Inspect attachments",refs)
+            self.assertEqual(payload[1],{"type":"localImage","path":str(image)})
+            self.assertIn(str(source),payload[0]["text"])
+            self.assertNotIn("PRIVATE CONTENT",payload[0]["text"])
+            self.assertIn("[Image attachment]",display_input(payload))
+            self.assertNotIn("data:image",display_input([{"type":"image","url":"data:image/png;base64,secret"}]))
+            self.assertEqual(len(validate_attachments((refs[0],refs[0]))),1)
+            with self.assertRaises(ValueError):attachment(root)
+            with self.assertRaises(ValueError):build_input("",())
+            image.unlink()
+            with self.assertRaises(OSError):build_input("Review",refs)
+            image.touch()
+            with image.open("wb") as f:f.truncate(MAX_IMAGE_BYTES+1)
+            with self.assertRaises(ValueError):attachment(image)
+
+    def test_question_response_explicit_options_and_secret(self):
+        from interaction import parse_questions,question_response
+        raw={"questions":[{"id":"choice","header":"Approach","question":"Choose","options":[{"label":"A","description":"First"},{"label":"B","description":"Second"}],"isOther":False,"isSecret":False},
+            {"id":"text","header":"Input","question":"Provide input","options":None,"isOther":True,"isSecret":True}]}
+        questions=parse_questions(raw)
+        self.assertTrue(questions[1].secret)
+        with self.assertRaises(ValueError):question_response(questions,{"choice":"A"})
+        with self.assertRaises(ValueError):question_response(questions,{"choice":"C","text":"example"})
+        with self.assertRaises(ValueError):question_response(questions,{"choice":"A","text":""})
+        self.assertEqual(question_response(questions,{"choice":"B","text":" exact "}),
+                         {"answers":{"choice":{"answers":["B"]},"text":{"answers":[" exact "]}}})
+        raw["questions"].append(raw["questions"][0])
+        with self.assertRaises(ValueError):parse_questions(raw)
+
+
 if __name__ == "__main__":
     unittest.main()

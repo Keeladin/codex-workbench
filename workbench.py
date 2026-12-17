@@ -12,9 +12,12 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
 from session_controller import SessionController, DraftStore, PendingRequest, is_reference_slash_command, TERMINAL
 from session_history import HistoryPager, PAGE_SIZE, page_messages, message_text
+from interaction import (QUESTION_METHOD,attachment,validate_attachments,build_input,display_input,parse_questions,question_response)
+from interaction_ui import AttachmentBar,QuestionCard
 from agent_activity import TurnActivity
 from agent_inspector import AgentInspector
 from agent_snapshot import snapshot_workspace, WorkspaceSnapshot
@@ -26,7 +29,7 @@ from chat_markdown import configure_markdown, insert_markdown
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 APP_ID = "za.co.jacomvp.CodexWorkbench"
 ICON_NAME = "codex-workbench"
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
@@ -56,6 +59,8 @@ window { background: @window_bg_color; }
 .message-composer { padding: 8px; border-radius: 14px; background: @card_bg_color; border: 1px solid alpha(@window_fg_color, 0.12); }
 textview.prompt-input, textview.prompt-input text { background-color: transparent; }
 .composer-toolbar { margin-top: 2px; }
+.attachment-chip { background: alpha(@window_fg_color, 0.07); border-radius: 8px; padding: 2px 5px; }
+.attachment-chip button { min-width: 0; min-height: 0; padding: 3px; }
 .composer-toolbar .permission-write { color: @warning_color; font-weight: 600; }
 .turn-settings { padding: 14px; }
 
@@ -125,6 +130,9 @@ class Workbench(Adw.ApplicationWindow):
         self.drafts = DraftStore()
         self.draft_permissions = {}
         self.pending_submission = None
+        self.pending_steer=None
+        self.attachments=();self.attachment_drafts={};self.attachment_chooser=None
+        self.questions={};self.notifications_enabled=True;self.attention_signature=None
         self.deferred_events = []
         self.transport_generation = 0
         self.closing = False
@@ -169,7 +177,7 @@ class Workbench(Adw.ApplicationWindow):
     def turn_id(self):return self.session.turn_id
 
     @property
-    def busy(self):return self.session.busy
+    def busy(self):return self.session.busy or self.pending_steer is not None
 
     def draft_key(self):
         return self.drafts.key(self.project,self.thread_id)
@@ -181,10 +189,14 @@ class Workbench(Adw.ApplicationWindow):
     def save_draft(self):
         if self.workspace_selected:
             self.drafts.save(self.draft_key(),self.prompt_text())
+            if self.attachments:self.attachment_drafts[self.draft_key()]=self.attachments
+            else:self.attachment_drafts.pop(self.draft_key(),None)
             self.draft_permissions[self.draft_key()]=self.permission_selection()
 
     def restore_draft(self,permissions=None):
+        self.attachments=self.attachment_drafts.get(self.draft_key(),()) if self.workspace_selected else ()
         self.prompt.get_buffer().set_text(self.drafts.load(self.draft_key()) if self.workspace_selected else "")
+        self.attachment_bar.render()
         sandbox,approval=permissions or self.draft_permissions.get(self.draft_key(),("read-only","never"))
         self.sandbox_dropdown.set_selected(SANDBOX_MODES.index(sandbox))
         self.approval_dropdown.set_selected(APPROVAL_POLICIES.index(approval))
@@ -194,11 +206,14 @@ class Workbench(Adw.ApplicationWindow):
         if ident==self.thread_id:return
         old=self.draft_key()
         self.save_draft()
+        self.pending_steer=None
         self.session.select(ident)
         self.reset_agent_activity()
         self.reset_transcript()
         self.clear_turn_reviews()
-        if migrate:self.drafts.move(old,self.draft_key())
+        if migrate:
+            self.drafts.move(old,self.draft_key())
+            if old in self.attachment_drafts:self.attachment_drafts[self.draft_key()]=self.attachment_drafts.pop(old)
         self.restore_draft(permissions)
 
     def build(self):
@@ -213,6 +228,10 @@ class Workbench(Adw.ApplicationWindow):
         self.left_toggle.set_tooltip_text("Toggle workspace drawer (Ctrl+B)")
         head.pack_start(self.left_toggle)
         head.pack_start(button("Getting Started", self.open_wizard, "Choose workspace, install, sign in and connect"))
+        self.notifications_btn=Gtk.ToggleButton(icon_name="preferences-system-notifications-symbolic",active=True)
+        self.notifications_btn.add_css_class("flat")
+        self.notifications_btn.set_tooltip_text("Desktop notifications enabled")
+        head.pack_end(self.notifications_btn)
         head.pack_end(button("", self.open_docs, "Official Codex commands", "help-browser-symbolic"))
         self.right_toggle=Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic")
         self.right_toggle.set_tooltip_text("Toggle inspector drawer (Ctrl+Shift+B)")
@@ -316,7 +335,11 @@ class Workbench(Adw.ApplicationWindow):
         self.prompt_placeholder.set_margin_top(6)
         self.prompt_placeholder.set_can_target(False)
         prompt_overlay.add_overlay(self.prompt_placeholder)
+        self.attachment_bar=AttachmentBar(self);composer.append(self.attachment_bar)
         composer.append(prompt_overlay)
+        if hasattr(Gdk,"FileList"):
+            drop=Gtk.DropTarget.new(Gdk.FileList.__gtype__,Gdk.DragAction.COPY)
+            drop.connect("drop",self.drop_attachments);composer.add_controller(drop)
 
         # One understated button opens all four turn settings.
         ctr=box(Gtk.Orientation.HORIZONTAL,spacing=6);ctr.add_css_class("composer-toolbar")
@@ -356,11 +379,13 @@ class Workbench(Adw.ApplicationWindow):
         self.mode.set_hexpand(True)
         self.mode.set_ellipsize(3)
         ctr.append(self.mode)
+        self.attach_btn=button("",self.choose_attachments,"Attach local images or file references","mail-attachment-symbolic")
+        self.attach_btn.add_css_class("flat");ctr.append(self.attach_btn)
         self.stop_btn=button("",self.stop_turn,"Stop the current turn","media-playback-stop-symbolic")
         self.stop_btn.add_css_class("flat");ctr.append(self.stop_btn)
         self.send_btn=button("",self.send_prompt,"Send message (Ctrl+Enter)","go-up-symbolic")
         self.send_btn.add_css_class("suggested-action")
-        self.send_btn.add_css_class("circular")
+        self.send_btn.add_css_class("circular");self.steer_mode=False
         ctr.append(self.send_btn)
         composer.append(ctr);center.append(composer)
         self.model_dropdown.connect("notify::selected",self.model_changed)
@@ -398,12 +423,17 @@ class Workbench(Adw.ApplicationWindow):
         self.activity=self.agent_inspector.diagnostic_view
         self.tabs.add_titled(self.agent_inspector,"activity","Activity").set_icon_name("view-list-symbolic")
         approval_panel=box()
-        approval_panel.append(label("APPROVAL QUEUE","section-label"))
+        self.question_summary=label("","section-label",True)
+        self.question_rows=box(spacing=8)
+        self.question_summary.set_visible(False)
+        approval_panel.append(self.question_summary)
+        requests=box(spacing=10);requests.append(self.question_rows)
+        requests.append(label("APPROVALS","section-label"))
         self.approval_summary=label("No pending approvals.","dim-label",True)
-        approval_panel.append(self.approval_summary)
+        requests.append(self.approval_summary)
         self.approval_rows=box(spacing=12)
-        approval_panel.append(scroll(self.approval_rows))
-        self.approval_page=self.tabs.add_titled(approval_panel,"approvals","Approvals")
+        requests.append(self.approval_rows);approval_panel.append(scroll(requests))
+        self.approval_page=self.tabs.add_titled(approval_panel,"approvals","Requests")
         self.approval_page.set_icon_name("security-high-symbolic")
         self.tabs.set_visible_child_name("reference")
         self.terminal_height=DEFAULT_TERMINAL_HEIGHT;self.terminal_drag_origin=None
@@ -433,10 +463,14 @@ class Workbench(Adw.ApplicationWindow):
         self.terminal_toggle.set_child(term_control)
         self.terminal_toggle.connect("toggled",lambda b:self.set_terminal_visible(b.get_active()))
         foot.append(self.terminal_toggle)
+        self.requests_btn=button("Requests",lambda *_:self.open_requests(),"Open pending questions and approvals")
+        self.requests_btn.add_css_class("flat");self.requests_btn.set_visible(False);foot.append(self.requests_btn)
         self.status=label("Not connected");self.status.set_hexpand(True);self.status.set_ellipsize(3);foot.append(self.status)
         self.reconnect_btn=button("Reconnect",self.recover_clicked,"Reconnect and reconcile the current conversation without resending prompts")
         self.reconnect_btn.add_css_class("flat");foot.append(self.reconnect_btn)
         foot.append(label("Codex Workbench "+VERSION,"dim-label"));root.append(foot)
+        self.notifications_btn.connect("toggled",self.notifications_changed)
+        self.connect("notify::is-active",self.window_activity_changed)
         self.say("Welcome to Codex Workbench", "Choose a workspace and connect your local Codex CLI. The reference library works offline.")
         self.permissions_changed()
         self.update_controls()
@@ -448,6 +482,9 @@ class Workbench(Adw.ApplicationWindow):
             if not isinstance(state,dict):state={}
         except (OSError,ValueError):
             state={}
+        self.notifications_enabled=state.get("desktop_notifications",True) is not False
+        self.notifications_btn.set_active(self.notifications_enabled)
+        self.update_notification_icon()
         for key,default in DEFAULT_SIDE_WIDTHS.items():
             value=state.get(key+"_width",default)
             if type(value) is int:self.side_widths[key]=max(MIN_SIDE_WIDTHS[key],min(MAX_SIDE_WIDTHS[key],value))
@@ -475,7 +512,7 @@ class Workbench(Adw.ApplicationWindow):
             LAYOUT_STATE.parent.mkdir(parents=True,exist_ok=True)
             temp=LAYOUT_STATE.with_name(LAYOUT_STATE.name+".tmp")
             temp.write_text(json.dumps({"workspaces":self.left_drawer.get_show_sidebar(),"inspector":self.right_drawer.get_show_sidebar(),"terminal_height":self.terminal_height,
-                    "workspaces_width":self.side_widths["workspaces"],"inspector_width":self.side_widths["inspector"]},indent=2))
+                    "workspaces_width":self.side_widths["workspaces"],"inspector_width":self.side_widths["inspector"],"desktop_notifications":self.notifications_enabled},indent=2))
             temp.replace(LAYOUT_STATE)
         except OSError:
             pass
@@ -630,13 +667,26 @@ class Workbench(Adw.ApplicationWindow):
         self.new_btn.set_sensitive(available)
         prompt_buffer=self.prompt.get_buffer()
         has_text=bool(prompt_buffer.get_text(prompt_buffer.get_start_iter(),prompt_buffer.get_end_iter(),False).strip())
-        self.send_btn.set_sensitive(available and has_text)
-        self.send_btn.set_visible(not self.busy)
+        steering=bool(self.ready and self.turn_id and self.session.phase=="running" and self.session.operation is None)
+        if steering!=self.steer_mode:
+            self.steer_mode=steering
+            if steering:
+                self.send_btn.set_label("Steer");self.send_btn.remove_css_class("circular")
+            else:
+                self.send_btn.set_icon_name("go-up-symbolic");self.send_btn.add_css_class("circular")
+        self.send_btn.set_tooltip_text("Send guidance into the exact active turn (Ctrl+Enter)" if steering else "Send message (Ctrl+Enter)")
+        has_input=has_text or bool(self.attachments)
+        self.send_btn.set_sensitive(has_input and (self.can_steer() if steering else available))
+        self.send_btn.set_visible(not self.busy or steering)
+        self.prompt_placeholder.set_text("Steer the running agent…" if steering else "Ask Codex…")
+        self.attach_btn.set_sensitive(self.can_edit_attachments())
+        self.attachment_bar.set_sensitive(self.can_edit_attachments())
+        for record in self.questions.values():record["card"].changed()
         self.stop_btn.set_sensitive(self.ready and self.rpc is not None and bool(self.turn_id) and
                                     self.session.operation is None and self.session.phase!="interrupting")
         self.stop_btn.set_visible(self.session.phase in ("starting","running","interrupting","uncertain"))
         self.stop_btn.set_tooltip_text("Interrupt current turn" if self.turn_id else "Waiting for server to confirm the turn identity")
-        self.prompt.set_editable(self.session.phase!="starting" and self.session.operation not in ("start","resume","reconcile","snapshot"))
+        self.prompt.set_editable(self.pending_steer is None and self.session.phase!="starting" and self.session.operation not in ("start","resume","reconcile","snapshot"))
         if hasattr(self,"reconnect_btn"):
             uncertain=self.session.phase=="uncertain"
             self.reconnect_btn.set_label("Recheck session" if self.ready else "Reconnect")
@@ -655,6 +705,53 @@ class Workbench(Adw.ApplicationWindow):
         self.permissions_changed()
         self.update_history_controls()
         if self.setup_update:self.setup_update()
+
+    def can_steer(self):
+        return bool(self.ready and self.rpc and self.workspace_selected and self.thread_id and self.turn_id
+                    and self.session.phase=="running" and self.session.operation is None
+                    and self.pending_steer is None and not self.git_inspector.operation
+                    and not self.approvals and not any(r["blocking"] for r in self.questions.values()))
+
+    def can_edit_attachments(self):
+        return bool(self.workspace_selected and self.pending_steer is None and self.session.phase!="starting"
+                    and self.session.operation not in ("start","resume","reconcile","snapshot"))
+
+    def add_attachments(self,paths):
+        if not self.can_edit_attachments():return False
+        added=list(self.attachments);errors=[]
+        for path in paths:
+            if path is None:errors.append("Only local files are supported.");continue
+            try:
+                value=attachment(path)
+                if any(a.path==value.path for a in added):continue
+                added=list(validate_attachments((*added,value)))
+            except (OSError,ValueError,RuntimeError) as e:errors.append(str(e))
+        self.attachments=tuple(added);self.attachment_bar.render();self.update_controls()
+        if errors:self.set_status("Attachment: "+errors[0][:180])
+        return not errors
+
+    def remove_attachment(self,path):
+        if not self.can_edit_attachments():return
+        self.attachments=tuple(a for a in self.attachments if a.path!=path)
+        self.attachment_bar.render();self.update_controls()
+
+    def choose_attachments(self,*_):
+        if not self.can_edit_attachments() or self.attachment_chooser:return
+        context=self.draft_key()
+        dialog=Gtk.FileChooserNative.new("Attach images or reference local files",self,Gtk.FileChooserAction.OPEN,"Attach","Cancel")
+        dialog.set_select_multiple(True);dialog.set_current_folder(Gio.File.new_for_path(str(self.project)))
+        self.attachment_chooser=dialog
+        def done(chooser,response):
+            self.attachment_chooser=None
+            if response==Gtk.ResponseType.ACCEPT and context==self.draft_key() and not self.closing:
+                files=chooser.get_files();self.add_attachments([files.get_item(i).get_path() for i in range(files.get_n_items())])
+            chooser.destroy()
+        dialog.connect("response",done);dialog.show()
+
+    def drop_attachments(self,_target,files,_x,_y):
+        if not self.can_edit_attachments():return False
+        try:return self.add_attachments([f.get_path() for f in files.get_files()])
+        except (AttributeError,TypeError):return False
 
     def prompt_changed(self,buffer):
         self.prompt_placeholder.set_visible(buffer.get_char_count()==0)
@@ -724,7 +821,7 @@ class Workbench(Adw.ApplicationWindow):
             self.approval_rows.remove(child)
         count=len(self.approvals)
         self.approval_summary.set_text(f"{count} request(s) awaiting your decision." if count else "No pending approvals.")
-        self.approval_page.set_title(f"Approvals ({count})" if count else "Approvals")
+        self.refresh_request_controls()
         for request_id,record in self.approvals.items():
             entry=box(margin=6,spacing=8);entry.add_css_class("composer")
             entry.append(label(record["title"],"heading",True))
@@ -749,9 +846,7 @@ class Workbench(Adw.ApplicationWindow):
             actions.append(cancel)
             entry.append(actions)
             self.approval_rows.append(entry)
-        if show and count:
-            self.right_drawer.set_show_sidebar(True)
-            self.tabs.set_visible_child_name("approvals")
+        if show and count:self.open_requests()
 
     def decide_approval(self,request_id,decision):
         record=self.approvals.get(request_id)
@@ -762,7 +857,7 @@ class Workbench(Adw.ApplicationWindow):
         # Remove before sending to make the callback one-shot; never replay an uncertain result.
         self.approvals.pop(request_id,None)
         self.reviewed_request_ids.add(request_id)
-        self.render_approvals()
+        self.render_approvals();self.update_controls()
         try:
             if not self.rpc:raise RuntimeError("App-server disconnected")
             self.rpc.respond(request_id,{"decision":decision})
@@ -774,7 +869,122 @@ class Workbench(Adw.ApplicationWindow):
             self.set_status("Approval delivery uncertain · recheck session")
             self.update_controls()
 
+    def open_requests(self):
+        self.right_drawer.set_show_sidebar(True)
+        self.tabs.set_visible_child_name("approvals")
+
+    def can_answer_questions(self,ident):
+        record=self.questions.get(ident)
+        return bool(record and self.ready and self.rpc and self.session.operation is None
+                    and self.session.phase=="running" and record["threadId"]==self.thread_id
+                    and record["turnId"]==self.turn_id)
+
+    def receive_questions(self,ident,params):
+        if ident in self.reviewed_request_ids or ident in self.questions:return
+        if (self.session.phase=="starting" or (self.session.phase=="uncertain" and self.session.active_hint and not self.turn_id)) and self.thread_id==params.get("threadId") and params.get("turnId"):
+            self.turn_started({"id":params["turnId"],"status":"inProgress"})
+        active=bool(self.ready and self.thread_id and self.turn_id and self.session.operation is None
+                    and self.session.phase=="running" and params.get("threadId")==self.thread_id
+                    and params.get("turnId")==self.turn_id)
+        if not active or len(self.questions)>=8:
+            self.rpc.reject(ident)
+            if active:self.reviewed_request_ids.add(ident)
+            return
+        try:questions=parse_questions(params)
+        except ValueError:
+            self.rpc.reject(ident);self.reviewed_request_ids.add(ident)
+            self.log("Unsupported interactive question declined.");return
+        blocking=params.get("isBlocking",True) is not False
+        card=QuestionCard(self,ident,questions,blocking)
+        self.questions[ident]={"threadId":self.thread_id,"turnId":self.turn_id,"questions":questions,"card":card,"blocking":blocking}
+        self.question_rows.append(card);card.changed()
+        self.log("Agent questions awaiting answer.")
+        self.refresh_request_controls();self.open_requests();self.update_controls()
+
+    def remove_questions(self,ident):
+        record=self.questions.pop(ident,None)
+        if record:
+            record["card"].erase();self.question_rows.remove(record["card"])
+
+    def answer_questions(self,ident,values,skip=False):
+        if not self.can_answer_questions(ident):return
+        record=self.questions[ident]
+        try:payload={"answers":{}} if skip else question_response(record["questions"],values)
+        except ValueError as e:self.set_status(str(e));return
+        self.remove_questions(ident);self.reviewed_request_ids.add(ident)
+        self.refresh_request_controls()
+        try:
+            self.rpc.respond(ident,payload)
+            self.log("Agent questions skipped." if skip else "Agent answers submitted.")
+        except Exception:
+            self.session.phase="uncertain"
+            self.log("Question response delivery uncertain; not retried.")
+            self.set_status("Question response delivery uncertain · recheck session")
+        self.update_controls()
+
+    def refresh_request_controls(self):
+        count=len(self.approvals)+len(self.questions)
+        self.question_summary.set_visible(bool(self.questions))
+        self.question_summary.set_text(f"QUESTIONS · {len(self.questions)}")
+        self.approval_page.set_title(f"Requests ({count})" if count else "Requests")
+        if hasattr(self,"requests_btn"):
+            self.requests_btn.set_visible(bool(count));self.requests_btn.set_label(f"Requests · {count}")
+        self.refresh_attention()
+
+    def update_notification_icon(self):
+        self.notifications_btn.set_icon_name("preferences-system-notifications-symbolic" if self.notifications_enabled else "notifications-disabled-symbolic")
+        self.notifications_btn.set_tooltip_text("Desktop notifications enabled (click to mute)" if self.notifications_enabled else "Desktop notifications muted (click to enable)")
+
+    def notifications_changed(self,button):
+        self.notifications_enabled=button.get_active();self.update_notification_icon();self.save_layout()
+        self.refresh_attention()
+        if not self.notifications_enabled:self.clear_notice("workbench-turn")
+
+    def native_notify(self,ident,title,body,action):
+        # No prompt text, project names, paths or secret answers on the desktop.
+        try:
+            note=Gio.Notification.new(title);note.set_body(body)
+            note.set_icon(Gio.ThemedIcon.new(ICON_NAME));note.set_default_action(action)
+            self.get_application().send_notification(ident,note)
+        except Exception:self.log("Desktop notification unavailable.")
+
+    def clear_notice(self,ident):
+        try:self.get_application().withdraw_notification(ident)
+        except Exception:pass
+
+    def window_activity_changed(self,*_):
+        if self.is_active():self.clear_notice("workbench-turn")
+        self.refresh_attention()
+
+    def refresh_attention(self):
+        if self.closing:return
+        count=len(self.approvals)+len(self.questions)
+        signature=(self.draft_key(),tuple(self.approvals),tuple(self.questions))
+        if not self.notifications_enabled or self.is_active() or not count:
+            if self.attention_signature is not None:self.clear_notice("workbench-attention")
+            self.attention_signature=None
+            return
+        if signature!=self.attention_signature:
+            self.attention_signature=signature
+            self.native_notify("workbench-attention","Codex needs your attention",f"{count} pending request(s). Open Workbench to review.","app.show-requests")
+
+    def notify_turn(self,title,body):
+        if self.notifications_enabled and not self.is_active() and not self.closing:
+            self.native_notify("workbench-turn",title,body,"app.open-workbench")
+
+    def prune_turn_requests(self):
+        if not self.turn_id:return
+        changed=False
+        for ident,record in list(self.questions.items()):
+            if record["threadId"]!=self.thread_id or record["turnId"]!=self.turn_id:
+                self.remove_questions(ident);changed=True
+        for ident,record in list(self.approvals.items()):
+            if record["threadId"]!=self.thread_id or record["turnId"]!=self.turn_id:
+                self.approvals.pop(ident);changed=True
+        if changed:self.render_approvals()
+
     def clear_turn_reviews(self):
+        for ident in list(self.questions):self.remove_questions(ident)
         self.approvals.clear()
         self.reviewed_request_ids.clear()
         self.review_items.clear()
@@ -783,7 +993,8 @@ class Workbench(Adw.ApplicationWindow):
     def handle_server_request(self,message):
         method=message["method"]; ident=message["id"];params=message.get("params") or {}
         # No implicit grants. Only exact requests belonging to the current active turn can wait for review.
-        if method==PERMISSION_APPROVAL:
+        if method==QUESTION_METHOD:self.receive_questions(ident,params)
+        elif method==PERMISSION_APPROVAL:
             self.rpc.respond(ident,{"permissions":{},"scope":"turn"})
             self.log("Additional permission profile declined: no automatic or broad grants")
         elif method in REVIEWABLE:
@@ -803,7 +1014,7 @@ class Workbench(Adw.ApplicationWindow):
                                        "threadId":params["threadId"],"turnId":params["turnId"],
                                        "method":method,"params":dict(params),"item_key":key}
                 self.log("Approval awaiting review: "+title)
-                self.render_approvals(show=True)
+                self.render_approvals(show=True);self.update_controls()
         else:
             self.rpc.reject(ident)
             self.log("Unsupported server request declined: "+method)
@@ -904,12 +1115,14 @@ class Workbench(Adw.ApplicationWindow):
         self.history_items[key]=record
         return record
 
-    def user_history_record(self,key,text):
+    def user_history_record(self,key,text,client_id=None):
         if key in self.history_items:return self.history_items[key]
-        local=self.local_user_messages.get(key[0])
-        if local and local[3]==text:
-            self.history_items[key]=self.local_user_messages.pop(key[0])
-            return self.history_items[key]
+        local_key=(key[0],client_id) if client_id else next((k for k,r in self.local_user_messages.items() if k[0]==key[0] and r[3]==text),None)
+        local=self.local_user_messages.pop(local_key,None)
+        if local:
+            self.history_items[key]=local
+            if local[3]!=text:return self.replace_history_item(key,"You",text)
+            return local
         return None
 
     def append_stream(self,ident,delta,key=None):
@@ -964,9 +1177,15 @@ class Workbench(Adw.ApplicationWindow):
         pair=message_text(item)
         if not pair or not pair[1] or not item.get("id") or not turn_id:return
         key=(turn_id,item["id"])
-        if self.pending_submission and self.pending_submission[3]==pair[1] and self.session.turn_id==turn_id:
+        client_id=item.get("clientId")
+        if key in self.history_items:return
+        if self.pending_submission and ((client_id and self.pending_submission[5]==client_id) or
+            (not client_id and self.pending_submission[3]==pair[1] and self.session.turn_id==turn_id)):
             self.accept_submission(turn_id)
-        if not self.user_history_record(key,pair[1]):
+        steering=self.pending_steer
+        if steering and client_id==steering["client_id"] and turn_id==steering["turn"]:
+            self.accept_steer(steering)
+        if not self.user_history_record(key,pair[1],client_id):
             self.history_items[key]=self.say("You",pair[1],record=True)
 
     def reset_transcript(self):
@@ -1027,8 +1246,9 @@ class Workbench(Adw.ApplicationWindow):
         boundary=self.history_boundary
         # Prepend in chronological order, using surviving message marks as anchors
         # for overlapping pages and messages already received from the live stream.
+        client_ids={(turn["id"],item["id"]):item.get("clientId") for turn in turns for item in turn.get("items") or [] if isinstance(item,dict) and item.get("id") and item.get("type")=="userMessage"}
         for key,who,text in reversed(list(page_messages(turns))):
-            existing=self.user_history_record(key,text) if key and who=="You" else self.history_items.get(key) if key else None
+            existing=self.user_history_record(key,text,client_ids.get(key)) if key and who=="You" else self.history_items.get(key) if key else None
             if existing:
                 if existing[2]:existing=self.replace_history_item(key,who,text)
                 boundary=existing[0]
@@ -1315,7 +1535,7 @@ class Workbench(Adw.ApplicationWindow):
         self.save_draft()
         self.project=row.path;self.workspace_selected=True;self.session.select(None)
         self.reset_agent_activity()
-        self.pending_submission=None
+        self.pending_submission=None;self.pending_steer=None
         self.restore_draft()
         self.clear_turn_reviews()
         self.project_title.set_text(self.project.name)
@@ -1424,7 +1644,7 @@ class Workbench(Adw.ApplicationWindow):
         try:
             self.rpc=Rpc(self.executable,lambda m:GLib.idle_add(self.receive_message,generation,m),
                          lambda:GLib.idle_add(self.disconnected,generation),str(self.project))
-            self.request("initialize",{"clientInfo":{"name":"codex_workbench","title":"Codex Workbench","version":VERSION}},
+            self.request("initialize",{"clientInfo":{"name":"codex_workbench","title":"Codex Workbench","version":VERSION},"capabilities":{"experimentalApi":True,"requestAttestation":False}},
                          self.initialized,lambda _:self.connection_failed())
         except Exception as e:
             self.rpc=None;self.set_status("Connection failed: "+str(e))
@@ -1445,7 +1665,11 @@ class Workbench(Adw.ApplicationWindow):
     def disconnected(self,generation=None):
         if self.closing or (generation is not None and generation!=self.transport_generation):return False
         self.transport_generation+=1
+        was_busy=self.busy
         self.finish_streams();self.save_draft()
+        if self.pending_steer:
+            self.pending_steer=None
+            self.say("Workbench","Steering delivery was uncertain. The draft and attachments were preserved; check the conversation before resending.")
         self.ready=False;self.rpc=None;self.cancel_pending();self.history.cancel()
         previous=self.thread_id
         self.session.disconnected()
@@ -1459,6 +1683,7 @@ class Workbench(Adw.ApplicationWindow):
             self.agent_activity.changed()
         self.set_status("Disconnected · conversation retained; reconnect before sending" if self.thread_id else "App-server disconnected")
         self.log("App-server disconnected. No pending request will be replayed.")
+        if was_busy:self.notify_turn("Codex connection lost","Open Workbench to reconcile the active conversation.")
         self.update_controls()
         return False
 
@@ -1672,10 +1897,10 @@ class Workbench(Adw.ApplicationWindow):
             thread=result["thread"]
             if thread["id"]!=ident or Path(thread.get("cwd") or self.project).resolve()!=Path(self.project).resolve():
                 raise RuntimeError("Server returned a different conversation or workspace")
-            previous_turn=self.turn_id
             self.switch_thread(ident)
             self.session.hydrate(thread)
-            if not self.session.busy or previous_turn!=self.turn_id:self.clear_turn_reviews()
+            if not self.session.busy:self.clear_turn_reviews()
+            elif self.turn_id:self.prune_turn_requests()
             self.active_approval_policy=result.get("approvalPolicy") if result.get("approvalPolicy") in APPROVAL_POLICIES else "never"
             policy=result.get("sandbox") or {}
             self.active_sandbox_mode={"workspaceWrite":"workspace-write","readOnly":"read-only"}.get(policy.get("type") if isinstance(policy,dict) else None,"unknown")
@@ -1703,10 +1928,10 @@ class Workbench(Adw.ApplicationWindow):
             if self.session.phase=="uncertain" and self.session.active_hint:
                 for event in queued:
                     params=event.get("params") or {}
-                    if event.get("method") in REVIEWABLE and params.get("turnId") and params["turnId"] not in self.session.finished:
+                    if event.get("method") in (*REVIEWABLE,QUESTION_METHOD) and params.get("turnId") and params["turnId"] not in self.session.finished:
                         self.session.observe_started({"id":params["turnId"],"status":"inProgress"})
                         self.ensure_agent_turn({"id":params["turnId"]},"running")
-                        break
+                        self.prune_turn_requests();break
             for event in queued:self.handle_message(event)
             if self.session.phase=="uncertain" and self.session.active_hint:
                 # Newer paginated threads may omit the live turn from resume.
@@ -1716,6 +1941,7 @@ class Workbench(Adw.ApplicationWindow):
                     active=[t for t in result.get("data",[]) if t.get("status")=="inProgress"]
                     if len(active)==1 and self.session.observe_started(active[0]):
                         self.ensure_agent_turn(active[0],"running")
+                        self.prune_turn_requests()
                         self.set_status("Active turn recovered · Stop is available")
                         self.request_activity_snapshot()
                     self.update_controls()
@@ -1729,25 +1955,35 @@ class Workbench(Adw.ApplicationWindow):
         self.request("thread/resume",{"threadId":ident,"excludeTurns":True},done,failed)
 
     def send_prompt(self,*_):
+        if self.can_steer():return self.steer_prompt()
         if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
-        raw=self.prompt_text();text=raw.strip()
-        if not text:return
+        raw=self.prompt_text();text=raw.strip();attachments=self.attachments
+        if not text and not attachments:return
         if is_reference_slash_command(text,self.catalog):
             self.say("Workbench","This reference-only slash command is not supported in the GUI. Use the integrated terminal.")
             return
+        try:inputs=build_input(text,attachments)
+        except (OSError,ValueError,RuntimeError) as e:self.set_status("Attachment: "+str(e)[:180]);return
+        display=display_input(inputs)
         workspace=self.project
         def send():
-            if self.project!=workspace or not self.thread_id or self.prompt_text()!=raw:return
-            self.prepare_agent_submission(text,raw,submit)
+            if self.project!=workspace or not self.thread_id or self.prompt_text()!=raw or self.attachments!=attachments:return
+            self.prepare_agent_submission(display,raw,submit)
         def submit():
-            if self.project!=workspace or not self.thread_id or self.prompt_text()!=raw:return
+            if self.project!=workspace or not self.thread_id or self.prompt_text()!=raw or self.attachments!=attachments:return
+            try:inputs=build_input(text,attachments)
+            except (OSError,ValueError,RuntimeError) as e:
+                if self.agent_activity:self.agent_activity.phase="unknown";self.agent_activity.changed()
+                self.set_status("Attachment: "+str(e)[:180]);self.update_controls();return
+            client_id=str(uuid.uuid4())
             generation=self.session.begin_turn()
-            self.pending_submission=(generation,self.draft_key(),raw,text)
+            self.clear_notice("workbench-turn")
+            self.pending_submission=(generation,self.draft_key(),raw,display_input(inputs),attachments,client_id)
             self.finish_streams();self.clear_turn_reviews()
             options=self.selection_options()
             self.active_sandbox_mode,self.active_approval_policy=self.permission_selection()
             self.update_controls()
-            params={"threadId":self.thread_id,"input":[{"type":"text","text":text}],"cwd":str(self.project)}
+            params={"threadId":self.thread_id,"input":inputs,"clientUserMessageId":client_id,"cwd":str(self.project)}
             params.update(turn_permissions(self.active_sandbox_mode,self.active_approval_policy,self.project))
             params.update(options)
             self.log("Turn permissions: "+self.active_sandbox_mode+" · "+self.active_approval_policy)
@@ -1771,13 +2007,59 @@ class Workbench(Adw.ApplicationWindow):
     def accept_submission(self,turn_id=None):
         submission=self.pending_submission
         if not submission:return
-        generation,key,raw,text=submission
+        generation,key,raw,text,attachments,client_id=submission
         if generation!=self.session.generation or key!=self.draft_key():return
         self.pending_submission=None
         record=self.say("You",text,record=bool(turn_id),force_follow=True)
-        if turn_id:self.local_user_messages[turn_id]=record
-        self.drafts.forget(key)
+        if turn_id:self.local_user_messages[(turn_id,client_id)]=record
+        self.clear_sent_draft(key,raw,attachments)
+
+    def clear_sent_draft(self,key,raw,attachments):
+        if self.draft_key()!=key:return
+        self.drafts.forget(key);self.attachment_drafts.pop(key,None)
+        if self.attachments==attachments:self.attachments=();self.attachment_bar.render()
         if self.prompt_text()==raw:self.prompt.get_buffer().set_text("")
+        self.update_controls()
+
+    def steer_prompt(self):
+        if not self.can_steer():return
+        raw=self.prompt_text();attachments=self.attachments
+        if not raw.strip() and not attachments:return
+        if is_reference_slash_command(raw,self.catalog):
+            self.set_status("Reference-only slash command; not sent as steering.");return
+        try:inputs=build_input(raw,attachments)
+        except (OSError,ValueError,RuntimeError) as e:self.set_status("Attachment: "+str(e)[:180]);return
+        context=self.draft_key();ident=self.turn_id;client_id=str(uuid.uuid4())
+        record={"context":context,"turn":ident,"client_id":client_id,"raw":raw,
+                "attachments":attachments,"text":display_input(inputs),"generation":self.transport_generation}
+        self.pending_steer=record;self.update_controls();self.set_status("Sending steering guidance…")
+        def done(result):
+            if self.pending_steer is not record:return
+            if result.get("turnId")!=ident:raise ValueError("Steering acknowledgement did not match the exact turn")
+            self.accept_steer(record)
+        def failed(kind):
+            if self.pending_steer is not record:return
+            self.pending_steer=None
+            if kind!="rpc":
+                if self.turn_id==ident:self.session.phase="uncertain"
+                self.say("Workbench","Steering delivery is uncertain. Your draft and attachments were preserved; check the conversation before resending. No automatic retry.")
+            self.update_controls()
+        record["request_id"]=self.request("turn/steer",{"threadId":self.thread_id,"expectedTurnId":ident,
+                    "clientUserMessageId":client_id,"input":inputs},done,failed)
+
+    def accept_steer(self,record):
+        if self.pending_steer is not record or record["context"]!=self.draft_key() or record["generation"]!=self.transport_generation:return
+        # Exact RPC acknowledgement or client-message identity is delivery evidence,
+        # even if the turn completed or was reconciled before that acknowledgement.
+        self.pending_steer=None
+        # A matching server user item independently confirms delivery; suppress
+        # a later redundant timeout or RPC error for that exact request.
+        pending=self.pending.pop(record.get("request_id"),None)
+        if pending and pending.timeout:GLib.source_remove(pending.timeout)
+        self.local_user_messages[(record["turn"],record["client_id"])]=self.say("You",record["text"],record=True,force_follow=True)
+        self.log("Steering guidance accepted for the active turn.")
+        self.clear_sent_draft(record["context"],record["raw"],record["attachments"])
+        if self.turn_id==record["turn"]:self.set_status("Steering accepted · agent running")
 
     def turn_started(self,turn):
         if self.session.phase in ("idle","failed"):
@@ -1789,6 +2071,7 @@ class Workbench(Adw.ApplicationWindow):
                 self.session.end_operation();self.reset_agent_activity()
                 self.log("An active turn was observed before submission; the unsent draft was preserved.")
             self.ensure_agent_turn(turn,"running")
+            self.prune_turn_requests()
             self.accept_submission(turn.get("id"))
             self.set_status("Agent running")
         self.update_controls()
@@ -1824,6 +2107,7 @@ class Workbench(Adw.ApplicationWindow):
         self.set_status("Turn "+status+(" · see conversation" if error else ""))
         self.update_controls();self.refresh_sessions();self.refresh_git();self.file_explorer.refresh(preserve=True)
         self.log("Turn completed: "+status)
+        self.notify_turn("Codex turn "+status,"Open Workbench to review the conversation.")
 
     def show_agent_error(self,error,will_retry):
         if not isinstance(error,dict):error={"message":str(error)}
@@ -1885,8 +2169,9 @@ class Workbench(Adw.ApplicationWindow):
                 self.render_approvals();self.update_controls()
         elif method=="serverRequest/resolved":
             self.approvals.pop(p.get("requestId"),None)
+            self.remove_questions(p.get("requestId"))
             self.reviewed_request_ids.add(p.get("requestId"))
-            self.render_approvals()
+            self.render_approvals();self.update_controls()
         elif method=="item/agentMessage/delta":
             key=(p.get("turnId"),p.get("itemId")) if p.get("turnId") and p.get("itemId") else None
             self.append_stream(p.get("itemId"),p.get("delta",""),key)
@@ -2036,6 +2321,10 @@ class Workbench(Adw.ApplicationWindow):
 
     def quit_client(self,*_):
         self.closing=True;self.cancel_pending();self.history.cancel();self.transport_generation+=1
+        if self.attachment_chooser:self.attachment_chooser.destroy();self.attachment_chooser=None
+        for ident in list(self.questions):self.remove_questions(ident)
+        if self.attention_signature is not None:self.clear_notice("workbench-attention")
+        self.clear_notice("workbench-turn")
         if getattr(self,"git_poll",0):GLib.source_remove(self.git_poll);self.git_poll=0
         if getattr(self,"agent_poll",0):GLib.source_remove(self.agent_poll);self.agent_poll=0
         self.agent_inspector.close()
@@ -2048,6 +2337,8 @@ class Application(Adw.Application):
         super().__init__(application_id=APP_ID,flags=Gio.ApplicationFlags.NON_UNIQUE if smoke else Gio.ApplicationFlags.DEFAULT_FLAGS)
         self.smoke=smoke
     def do_activate(self):
+        existing=next((w for w in self.get_windows() if isinstance(w,Workbench)),None)
+        if existing:existing.present();return
         provider=Gtk.CssProvider();provider.load_from_data(CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),provider,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         window=Workbench(self);window.present()
@@ -2055,6 +2346,16 @@ class Application(Adw.Application):
         action=Gio.SimpleAction.new("reference",None)
         action.connect("activate",lambda *_:window.open_reference())
         self.add_action(action);self.set_accels_for_action("app.reference",["<Control>k"])
+        for name,show_requests in (("open-workbench",False),("show-requests",True)):
+            action=Gio.SimpleAction.new(name,None)
+            def open_window(*_,show=show_requests):
+                active=next((w for w in self.get_windows() if isinstance(w,Workbench)),None)
+                if not active:
+                    self.activate();active=next((w for w in self.get_windows() if isinstance(w,Workbench)),None)
+                if active:
+                    active.present()
+                    if show:active.open_requests()
+            action.connect("activate",open_window);self.add_action(action)
         for name,shortcut,callback in (
             ("toggle-workspaces","<Control>b",window.toggle_workspace_drawer),
             ("toggle-inspector","<Control><Shift>b",window.toggle_inspector_drawer),

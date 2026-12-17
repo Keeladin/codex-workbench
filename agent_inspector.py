@@ -221,9 +221,14 @@ class AgentInspector(Gtk.Box):
             if model.turn_id and model.turn_id==self.owner.turn_id and self.owner.session.phase in ("running","interrupting","uncertain"):
                 phase=self.owner.session.phase
             pending=len(getattr(self.owner,"approvals",{}))
+            questions=getattr(self.owner,"questions",{})
+            blocking=sum(bool(q["blocking"]) for q in questions.values())
             state=status_icon(self.phase_icon,phase)
             if pending and phase in ("running","uncertain"):
                 state=f"Awaiting approval · {pending}" if phase=="running" else state+f" · {pending} approval(s)"
+            if questions and phase in ("running","uncertain"):
+                state=(f"Awaiting answers · {blocking}" if phase=="running" and blocking else state+f" · {len(questions)} question request(s)")
+                if pending and blocking:state+=f" · {pending} approval(s)"
             self.phase_label.set_text(state)
             self.elapsed_label.set_text(duration_text(model.elapsed()))
             self.objective.set_text(model.objective);self.objective.set_tooltip_text(model.objective);self.objective.set_visible(bool(model.objective))

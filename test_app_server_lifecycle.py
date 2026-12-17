@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import zlib
+import struct
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from backend import locate_codex
@@ -24,9 +26,16 @@ def main():
         project=root/"project";project.mkdir()
         release=threading.Event()
         entered=threading.Event()
+        images_seen=threading.Event()
+        # Valid synthetic PNG; never read any personal images or files.
+        def chunk(kind,data):return struct.pack(">I",len(data))+kind+data+struct.pack(">I",zlib.crc32(kind+data)&0xffffffff)
+        image=project/"fixture.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",64,64,8,2,0,0,0))+
+                          chunk(b"IDAT",zlib.compress((b"\x00"+b"\x10\x20\x30"*64)*64))+chunk(b"IEND",b""))
         class Provider(BaseHTTPRequestHandler):
             def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length","0")))
+                body=self.rfile.read(int(self.headers.get("Content-Length","0")))
+                if b"input_image" in body:images_seen.set()
                 entered.set()
                 # Hold the local request long enough to resume the active thread.
                 release.wait(25)
@@ -84,7 +93,7 @@ stream_max_retries = 0
                     notifications.append(message)
                 raise TimeoutError(method)
             try:
-                request("initialize",{"clientInfo":{"name":"workbench_offline_test","version":"0.1.15"}})
+                request("initialize",{"clientInfo":{"name":"workbench_offline_test","version":"0.3.0"},"capabilities":{"experimentalApi":True,"requestAttestation":False}})
                 send({"method":"initialized","params":{}})
                 start=request("thread/start",{"cwd":str(project),"sandbox":"read-only","approvalPolicy":"never","model":"fixture-model"})
                 ident=start["thread"]["id"]
@@ -101,6 +110,15 @@ stream_max_retries = 0
                     if len(active)==1:controller.observe_started(active[0])
                 assert controller.busy and controller.turn_id==turn["id"], "Active resume failed"
                 print("PASS installed app-server active resume and exact turn identity",flush=True)
+                # Steering has an exact-turn precondition and cannot create a new turn.
+                try:
+                    request("turn/steer",{"threadId":ident,"expectedTurnId":"not-active","input":[{"type":"text","text":"Offline stale steering","text_elements":[]}]})
+                except RuntimeError:pass
+                else:raise AssertionError("Stale steering was accepted")
+                steered=request("turn/steer",{"threadId":ident,"expectedTurnId":turn["id"],"clientUserMessageId":"offline-steer",
+                    "input":[{"type":"text","text":"Offline steering fixture; no tools.","text_elements":[]}]})
+                assert steered["turnId"]==turn["id"]
+                print("PASS installed app-server steering exact-turn precondition and acknowledgement",flush=True)
                 request("turn/interrupt",{"threadId":ident,"turnId":controller.turn_id})
                 deadline=time.monotonic()+10
                 while time.monotonic()<deadline:
@@ -119,10 +137,15 @@ stream_max_retries = 0
                 turn_ids=[turn["id"]]
                 for number in (2,3):
                     entered.clear()
-                    new_turn=request("turn/start",{"threadId":ident,"input":[{"type":"text","text":f"Offline fixture {number}; no tools."}],
+                    inputs=[{"type":"text","text":f"Offline fixture {number}; no tools."}]
+                    if number==2:inputs.append({"type":"localImage","path":str(image)})
+                    new_turn=request("turn/start",{"threadId":ident,"input":inputs,
                         "approvalPolicy":"never","sandboxPolicy":{"type":"readOnly","networkAccess":False},"cwd":str(project)})["turn"]
                     turn_ids.append(new_turn["id"])
                     assert entered.wait(6),"Local fixture request missing"
+                    if number==2:
+                        assert images_seen.is_set(),"Native image not observed by offline provider"
+                        print("PASS installed app-server native image input to isolated provider",flush=True)
                     request("turn/interrupt",{"threadId":ident,"turnId":new_turn["id"]})
                     deadline=time.monotonic()+10
                     while time.monotonic()<deadline:
@@ -148,7 +171,7 @@ stream_max_retries = 0
                     cursors.add(cursor)
                     assert len(cursors)<=6
                 assert ids==list(reversed(turn_ids)), (ids,turn_ids)
-                assert len(prompts)==3 and "fixture 3" in prompts[0] and "fixture 2" in prompts[1]
+                assert 3<=len(prompts)<=4 and "fixture 3" in prompts[0] and "fixture 2" in prompts[1]
                 print("PASS installed app-server metadata-only resume and three distinct paged turns",flush=True)
             finally:
                 release.set()

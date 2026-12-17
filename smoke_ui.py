@@ -31,6 +31,9 @@ def main():
         css=Gtk.CssProvider();css.load_from_data(w.CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         win=w.Workbench(app)
+        notifications=[];withdrawn=[]
+        win.native_notify=lambda *args:notifications.append(args)
+        win.clear_notice=lambda ident:withdrawn.append(ident)
         assert win.get_icon_name()==w.ICON_NAME
         assert Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).has_icon(w.ICON_NAME)
         assert not win.workspace_selected and not win.new_btn.get_sensitive()
@@ -518,6 +521,116 @@ def main():
         assert inspector.patch_dropdown.get_model().get_string(0)=="No reported patches"
         win.cancel_pending()
         print("PASS live agent timeline, command output, plan, patch provenance, workspace comparison and stale-event isolation",flush=True)
+
+        # Native composer attachments, exact-turn steering, explicit question responses,
+        # and background notifications are exercised without a real desktop alert or model.
+        win.switch_thread("interaction-fixture")
+        image=project/"fixture.png";image.write_bytes(b"offline image fixture")
+        document=project/"fixture document.txt";document.write_text("not copied into prompt")
+        assert win.add_attachments([str(image),str(document)])
+        assert len(win.attachments)==2 and win.attachment_bar.get_visible()
+        win.switch_thread("attachment-other");assert not win.attachments
+        win.switch_thread("interaction-fixture");assert len(win.attachments)==2
+        prompt.set_text("Review attachments")
+        send_prompt()
+        start_params=rpc.calls[-1][2]
+        assert rpc.calls[-1][1]=="turn/start" and start_params["input"][1]=={"type":"localImage","path":str(image)}
+        assert str(document) in start_params["input"][0]["text"] and "not copied into prompt" not in start_params["input"][0]["text"]
+        assert len(win.attachments)==2
+        result("turn/start",{"turn":{"id":"interactive-turn","status":"inProgress"}})
+        assert not win.attachments and win.steer_mode and win.send_btn.get_label()=="Steer"
+        user_item={"id":"initial-attached","clientId":start_params["clientUserMessageId"],"type":"userMessage","content":start_params["input"]}
+        notification("item/started",{"turnId":"interactive-turn","item":user_item})
+        assert names(win.buffer).count("Review attachments")==1
+        # Rejected steering retains text and attachment chips; no turn/start fallback.
+        prompt.set_text("Focus on tests")
+        assert win.add_attachments([str(document)])
+        win.send_prompt();params=rpc.calls[-1][2]
+        assert rpc.calls[-1][1]=="turn/steer" and params["expectedTurnId"]=="interactive-turn"
+        assert "sandboxPolicy" not in params and "model" not in params
+        error("turn/steer")
+        assert win.turn_id=="interactive-turn" and win.prompt_text()=="Focus on tests" and len(win.attachments)==1
+        win.send_prompt();params=rpc.calls[-1][2];steer_request=rpc.calls[-1][0]
+        steer_item={"id":"steered-input","clientId":params["clientUserMessageId"],"type":"userMessage","content":params["input"]}
+        # User item can arrive before the steer RPC response.
+        notification("item/started",{"turnId":"interactive-turn","item":steer_item})
+        assert win.pending_steer is None and win.prompt_text()=="" and not win.attachments
+        assert steer_request not in win.pending
+        win.handle_message({"id":steer_request,"result":{"turnId":"interactive-turn"}})
+        notification("item/completed",{"turnId":"interactive-turn","item":steer_item})
+        assert names(win.buffer).count("Focus on tests")==1 and win.turn_id=="interactive-turn"
+        # Questions use a separate one-shot response, independent of approval policy.
+        notifications.clear();withdrawn.clear()
+        questions=[{"id":"choice","header":"Approach","question":"Choose an approach","isOther":False,"isSecret":False,
+                    "options":[{"label":"Option A","description":"First path"},{"label":"Option B","description":"Second path"}]},
+                   {"id":"secret","header":"Input","question":"Optional fixture input","isOther":True,"isSecret":True,"options":None}]
+        req={"id":801,"method":"item/tool/requestUserInput","params":{"threadId":win.thread_id,"turnId":"interactive-turn","itemId":"question-item","questions":questions,"isBlocking":True}}
+        win.handle_message(req)
+        assert 801 in win.questions and win.tabs.get_visible_child_name()=="approvals" and win.requests_btn.get_visible()
+        assert notifications and notifications[-1][0]=="workbench-attention"
+        assert "fixture input" not in str(notifications[-1])
+        card=win.questions[801]["card"]
+        assert not card.submit.get_sensitive() and not win.can_steer()
+        # No option selected by default; choosing values is a real widget interaction.
+        assert not any(c.get_active() for _,c in card.fields["choice"][0])
+        card.fields["choice"][0][1][1].set_active(True)
+        secret=card.fields["secret"][2];assert not secret.get_visibility()
+        secret.set_text(" hidden value ")
+        assert card.submit.get_sensitive()
+        card.submit.emit("clicked")
+        assert rpc.responses[-1]==(801,{"answers":{"choice":{"answers":["Option B"]},"secret":{"answers":[" hidden value "]}}})
+        assert not win.questions and secret.get_text()=="" and win.can_steer()
+        assert "hidden value" not in names(win.buffer) and "hidden value" not in names(win.activity.get_buffer())
+        assert "workbench-attention" in withdrawn
+        before=len(rpc.responses);win.handle_message(req);assert len(rpc.responses)==before
+        # Stale questions are rejected, nonblocking requests do not block steering,
+        # and server resolution clears forms and notification without submitting.
+        stale={**req,"id":802,"params":{**req["params"],"turnId":"stale-turn"}}
+        win.handle_message(stale);assert 802 not in win.questions and rpc.responses[-1]==(802,"rejected")
+        nonblocking={**req,"id":803,"params":{**req["params"],"isBlocking":False}}
+        win.handle_message(nonblocking);assert win.can_steer() and 803 in win.questions
+        notification("serverRequest/resolved",{"requestId":803});assert not win.questions
+        win.handle_message({**req,"id":804});win.questions[804]["card"].skip.emit("clicked")
+        assert rpc.responses[-1]==(804,{"answers":{}})
+        # Uncertain exact-turn delivery must never retry or silently start a new turn.
+        prompt.set_text("Uncertain steering fixture");assert win.add_attachments([str(document)])
+        win.send_prompt();rid=rpc.calls[-1][0]
+        win.request_timeout(rid,win.transport_generation)
+        assert win.session.phase=="uncertain" and win.prompt_text()=="Uncertain steering fixture" and len(win.attachments)==1
+        calls=len(rpc.calls);win.send_prompt();assert len(rpc.calls)==calls
+        notification("turn/completed",{"turn":{"id":"interactive-turn","status":"completed"}})
+        assert not win.busy and not win.steer_mode and win.prompt_text()=="Uncertain steering fixture"
+        assert notifications[-1][0]=="workbench-turn"
+        win.notifications_btn.set_active(False);assert not win.notifications_enabled
+        count=len(notifications);win.notify_turn("Muted fixture","Should not dispatch");assert len(notifications)==count
+        assert __import__("json").loads(w.LAYOUT_STATE.read_text())["desktop_notifications"] is False
+        win.notifications_btn.set_active(True)
+        win.remove_attachment(str(document));prompt.set_text("")
+        win.cancel_pending()
+        # A metadata-only recheck must not discard a still-pending question for
+        # the same active turn, and an acknowledgement after terminal state
+        # still consumes the exact steering draft rather than permanently locking UI.
+        win.switch_thread("interaction-recovery")
+        prompt.set_text("Question recovery fixture");send_prompt()
+        result("turn/start",{"turn":{"id":"recovery-turn","status":"inProgress"}})
+        req_recover={**req,"id":805,"params":{**req["params"],"threadId":win.thread_id,"turnId":"recovery-turn"}}
+        win.handle_message(req_recover)
+        card=win.questions[805]["card"];card.fields["choice"][0][0][1].set_active(True)
+        win.session.phase="uncertain";win.recover_session()
+        result("thread/resume",{"thread":{"id":win.thread_id,"cwd":str(project),"status":{"type":"active"},"turns":[]}})
+        assert win.questions[805]["card"] is card and not card.skip.get_sensitive()
+        header_id=next(i for i,m,p in reversed(rpc.calls) if m=="thread/turns/list" and p.get("itemsView")=="notLoaded" and i in win.pending)
+        win.handle_message({"id":header_id,"result":{"data":[{"id":"recovery-turn","status":"inProgress"}]}})
+        assert win.turn_id=="recovery-turn" and card.fields["choice"][0][0][1].get_active() and card.skip.get_sensitive()
+        card.skip.emit("clicked")
+        assert rpc.responses[-1]==(805,{"answers":{}})
+        prompt.set_text("Late steering acknowledgement");win.send_prompt();late_id=rpc.calls[-1][0]
+        notification("turn/completed",{"turn":{"id":"recovery-turn","status":"completed"}})
+        assert win.busy and win.pending_steer and win.prompt_text()=="Late steering acknowledgement"
+        win.handle_message({"id":late_id,"result":{"turnId":"recovery-turn"}})
+        assert not win.busy and win.pending_steer is None and not win.prompt_text()
+        win.cancel_pending()
+        print("PASS attachment drafts and native payload, steering exact turn and deduplication, question choices/secret/skip/resolution, mute and generic notifications",flush=True)
         win.reset_transcript()
         win.append_stream("a","Code:\n\n")
         markdown="Code:\n\n"+chr(96)*3+"python\ndef answer():\n    return 42\n"+chr(96)*3
