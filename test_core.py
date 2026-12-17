@@ -92,5 +92,66 @@ class PermissionPolicyTests(unittest.TestCase):
         self.assertFalse(approval_preview(FILE_APPROVAL,{**p,"grantRoot":"/home"},changes)[2])
         self.assertFalse(approval_preview(FILE_APPROVAL,p,None)[2])
 
+class WorkspaceTests(unittest.TestCase):
+    def test_file_tree_and_previews(self):
+        from workspace_data import directory_entries,preview_file
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            (root/"sub").mkdir()
+            (root/".git").mkdir()
+            (root/".hidden").write_text("hidden")
+            (root/"text.txt").write_text("hello")
+            (root/"binary").write_bytes(b"a\0b")
+            (root/"link").symlink_to("/etc/passwd")
+            entries,limited=directory_entries(root,root)
+            self.assertFalse(limited)
+            self.assertEqual(entries[0].path.name,"sub")
+            self.assertEqual({e.path.name:e.kind for e in entries},
+                             {"sub":"directory","text.txt":"file","binary":"file","link":"link"})
+            self.assertIn(".hidden",[e.path.name for e in directory_entries(root,root,True)[0]])
+            self.assertNotIn(".git",[e.path.name for e in directory_entries(root,root,True)[0]])
+            self.assertEqual(preview_file(root,root/"text.txt"),("hello",False))
+            self.assertEqual(preview_file(root,root/"text.txt",3),("hel",True))
+            self.assertIn("Binary file",preview_file(root,root/"binary")[0])
+            self.assertIn("not followed",preview_file(root,root/"link")[0])
+
+    def test_git_staged_working_untracked_diff(self):
+        import subprocess
+        from workspace_data import git_status,git_diff
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            def git(*args):
+                subprocess.run(["git","-C",directory,"-c","user.name=Test","-c","user.email=test@example.invalid",*args],
+                               check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            git("init")
+            tracked=root/"file.txt";tracked.write_text("original\n")
+            git("add","file.txt");git("commit","-m","fixture")
+            tracked.write_text("staged\n");git("add","file.txt")
+            tracked.write_text("working\n");(root/"new.txt").write_text("new file\n")
+            repo,branch,entries,limited=git_status(root)
+            self.assertEqual(repo,root);self.assertTrue(branch);self.assertFalse(limited)
+            items={e.path:e for e in entries}
+            self.assertEqual(items["file.txt"].status,"MM")
+            self.assertIn("+staged",git_diff(repo,items["file.txt"],True)[0])
+            self.assertIn("+working",git_diff(repo,items["file.txt"])[0])
+            self.assertIn("+new file",git_diff(repo,items["new.txt"])[0])
+            self.assertEqual(git_status(root)[2],entries)
+
+class MarkdownTests(unittest.TestCase):
+    def test_native_runs(self):
+        from chat_markdown import markdown_runs,PARSER
+        if PARSER is None:self.skipTest("markdown-it-py not installed")
+        runs=markdown_runs("# Title\n\n**Bold** *italic* `code`\n\n- item\n\n```py\nprint(1)\n```\n\n[docs](https://example.org)\n\n<script>no</script>")
+        self.assertIn(("Title",("md_h1",)),runs)
+        self.assertIn(("Bold",("md_bold",)),runs)
+        self.assertIn(("italic",("md_italic",)),runs)
+        self.assertIn(("code",("md_code",)),runs)
+        self.assertIn(("print(1)\n",("md_block",)),runs)
+        plain="".join(text for text,_ in runs)
+        self.assertIn("• item",plain)
+        self.assertIn("https://example.org",plain)
+        self.assertIn("<script>no</script>",plain)
+        self.assertNotIn("**Bold**",plain)
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,10 +14,12 @@ import threading
 from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
 from catalog import STARTER, discover
 from model_catalog import normalize_models, preferred_model, selected_options
+from inspector_views import FileExplorer, GitInspector
+from chat_markdown import configure_markdown, insert_markdown
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 HOME = Path.home()
 PROJECTS = HOME / "Workspace/Projects"
 STATE = DATA / "workspaces.json"
@@ -27,6 +29,7 @@ CSS = b"""
 window { background: @window_bg_color; }
 .sidebar { background: @sidebar_bg_color; }
 .inspector { background: @sidebar_bg_color; }
+.inspector-tabs > button { min-width: 0; padding: 6px 8px; }
 .section-label { font-weight: 700; font-size: 11px; letter-spacing: 1px; opacity: .72; }
 .heading { font-size: 19px; font-weight: 650; }
 .statusbar { padding: 6px 12px; background: @headerbar_bg_color; }
@@ -83,7 +86,7 @@ class Workbench(Adw.ApplicationWindow):
         self.thread_id = None
         self.turn_id = None
         self.busy = False
-        self.streamed = set()
+        self.stream_segments = {}
         self.executable = locate_codex()
         self.auth_state = "unknown"
         self.auth_generation = 0
@@ -167,6 +170,7 @@ class Workbench(Adw.ApplicationWindow):
         self.buffer=self.transcript.get_buffer()
         self.buffer.create_tag("speaker",weight=700)
         self.buffer.create_tag("dim",foreground="#8b98a8")
+        configure_markdown(self.buffer)
         center.append(scroll(self.transcript))
         self.composer=box(margin=6,spacing=4);self.composer.add_css_class("message-composer")
         composer=self.composer
@@ -250,7 +254,7 @@ class Workbench(Adw.ApplicationWindow):
         inspect=box(margin=12);inspect.add_css_class("inspector")
         self.right_drawer.set_sidebar(inspect)
         self.tabs=Gtk.Stack();self.tabs.set_vexpand(True)
-        switch=Gtk.StackSwitcher(stack=self.tabs);switch.set_halign(Gtk.Align.CENTER);inspect.append(switch)
+        switch=Gtk.StackSwitcher(stack=self.tabs);switch.add_css_class("inspector-tabs");switch.set_halign(Gtk.Align.CENTER);inspect.append(switch)
         inspect.append(self.tabs)
         ref=box()
         self.ref_search=Gtk.SearchEntry(placeholder_text="Search commands, flags and slash actions")
@@ -261,15 +265,15 @@ class Workbench(Adw.ApplicationWindow):
         bar.append(button("",self.scan_reference,"Discover commands from installed CLI help","view-refresh-symbolic"));ref.append(bar)
         self.ref_list=Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.ref_list.add_css_class("boxed-list")
-        ref.append(scroll(self.ref_list));self.tabs.add_titled(ref,"reference","Reference")
-        git=box()
-        self.git_label=label("Git status","heading");git.append(self.git_label)
-        git.append(button("Refresh status",self.refresh_git))
-        self.git_text=Gtk.TextView(editable=False,monospace=True,wrap_mode=Gtk.WrapMode.WORD_CHAR);git.append(scroll(self.git_text))
-        self.tabs.add_titled(git,"git","Git")
+        ref.append(scroll(self.ref_list))
+        self.file_explorer=FileExplorer(self)
+        self.git_inspector=GitInspector(self)
+        self.tabs.add_titled(self.file_explorer,"files","Files").set_icon_name("folder-symbolic")
+        self.tabs.add_titled(self.git_inspector,"git","Git").set_icon_name("document-edit-symbolic")
+        self.tabs.add_titled(ref,"reference","Reference").set_icon_name("help-browser-symbolic")
         act=box();act.append(label("SESSION ACTIVITY","section-label"))
         self.activity=Gtk.TextView(editable=False,cursor_visible=False,wrap_mode=Gtk.WrapMode.WORD_CHAR);act.append(scroll(self.activity))
-        self.tabs.add_titled(act,"activity","Activity")
+        self.tabs.add_titled(act,"activity","Activity").set_icon_name("view-list-symbolic")
         approval_panel=box()
         approval_panel.append(label("APPROVAL QUEUE","section-label"))
         self.approval_summary=label("No pending approvals.","dim-label",True)
@@ -277,6 +281,7 @@ class Workbench(Adw.ApplicationWindow):
         self.approval_rows=box(spacing=12)
         approval_panel.append(scroll(self.approval_rows))
         self.approval_page=self.tabs.add_titled(approval_panel,"approvals","Approvals")
+        self.approval_page.set_icon_name("security-high-symbolic")
         self.tabs.set_visible_child_name("reference")
         self.configure_drawers()
         foot=box(Gtk.Orientation.HORIZONTAL);foot.add_css_class("statusbar")
@@ -536,13 +541,54 @@ class Workbench(Adw.ApplicationWindow):
     def say(self, who, message):
         end=self.buffer.get_end_iter()
         self.buffer.insert_with_tags_by_name(end,who+"\n","speaker")
-        self.append_text(message+"\n\n")
+        if who in ("Codex","You"):
+            insert_markdown(self.buffer,self.buffer.get_end_iter(),message)
+        else:
+            self.buffer.insert(self.buffer.get_end_iter(),message)
+        self.append_text("\n\n")
+
+    def scroll_transcript(self):
+        self.buffer.place_cursor(self.buffer.get_end_iter())
+        self.transcript.scroll_mark_onscreen(self.buffer.get_insert())
 
     def append_text(self, message):
         self.buffer.insert(self.buffer.get_end_iter(),message)
-        mark=self.buffer.get_insert()
-        self.buffer.place_cursor(self.buffer.get_end_iter())
-        self.transcript.scroll_mark_onscreen(mark)
+        self.scroll_transcript()
+
+    def append_stream(self,ident,delta):
+        if ident not in self.stream_segments:
+            self.buffer.insert_with_tags_by_name(self.buffer.get_end_iter(),"Codex\n","speaker")
+            start=self.buffer.create_mark(None,self.buffer.get_end_iter(),True)
+            stop=self.buffer.create_mark(None,self.buffer.get_end_iter(),True)
+            self.buffer.insert(self.buffer.get_end_iter(),"\n\n")
+            self.stream_segments[ident]=(start,stop,[])
+        start,stop,parts=self.stream_segments[ident]
+        pos=self.buffer.get_iter_at_mark(stop)
+        self.buffer.insert(pos,delta)
+        self.buffer.move_mark(stop,pos)
+        parts.append(delta)
+        self.scroll_transcript()
+
+    def finish_stream(self,ident,message=None):
+        segment=self.stream_segments.pop(ident,None)
+        if segment is None:
+            if isinstance(message,str):self.say("Codex",message)
+            return
+        start,stop,parts=segment
+        text=message if isinstance(message,str) else "".join(parts)
+        self.buffer.delete(self.buffer.get_iter_at_mark(start),self.buffer.get_iter_at_mark(stop))
+        insert_markdown(self.buffer,self.buffer.get_iter_at_mark(start),text)
+        self.buffer.delete_mark(start);self.buffer.delete_mark(stop)
+        self.scroll_transcript()
+
+    def finish_streams(self):
+        for ident in list(self.stream_segments):self.finish_stream(ident)
+
+    def reset_transcript(self):
+        for start,stop,_ in self.stream_segments.values():
+            self.buffer.delete_mark(start);self.buffer.delete_mark(stop)
+        self.stream_segments.clear()
+        self.buffer.set_text("")
 
     def log(self,message):
         buf=self.activity.get_buffer();buf.insert(buf.get_end_iter(),str(message)+"\n")
@@ -635,19 +681,12 @@ class Workbench(Adw.ApplicationWindow):
         self.clear_turn_reviews()
         self.project_title.set_text(self.project.name)
         self.project_path.set_text(str(self.project))
-        self.buffer.set_text("")
+        self.reset_transcript()
         self.say("Workspace ready", "Start a new session or select a saved conversation.")
-        self.refresh_git();self.refresh_sessions()
+        self.file_explorer.set_root(self.project);self.refresh_git();self.refresh_sessions()
 
     def refresh_git(self,*_):
-        cwd=self.project
-        def work():
-            try:
-                r=run(["git","--no-optional-locks","-C",str(cwd),"status","--short","--branch"])
-                text=r.stdout or r.stderr or "No changes."
-            except Exception as e: text=str(e)
-            GLib.idle_add(lambda:(self.git_text.get_buffer().set_text(text) if cwd==self.project else None,False)[1])
-        threading.Thread(target=work,daemon=True).start()
+        self.git_inspector.set_workspace(self.project)
 
     def refresh_reference(self):
         clear_list(self.ref_list)
@@ -655,13 +694,12 @@ class Workbench(Adw.ApplicationWindow):
         for syntax,category,description in self.catalog:
             if query not in " ".join((syntax,category,description)).lower():continue
             row=Gtk.ListBoxRow()
-            row.set_tooltip_text(description)
-            horizontal=box(Gtk.Orientation.HORIZONTAL,margin=9)
-            body=box(spacing=3);body.set_hexpand(True)
-            name=label(syntax,"command",True);body.append(name)
-            body.append(label(category,"dim-label"));body.append(label(description,wrap=True))
-            horizontal.append(body)
-            horizontal.append(button("",lambda _,s=syntax:self.get_clipboard().set(s),"Copy command","edit-copy-symbolic"))
+            row.set_tooltip_text(category+" — "+description)
+            horizontal=box(Gtk.Orientation.HORIZONTAL,spacing=6,margin=4)
+            name=label(syntax,"command",True);name.set_hexpand(True)
+            horizontal.append(name)
+            copy=button("",lambda _,s=syntax:self.get_clipboard().set(s),"Copy command","edit-copy-symbolic")
+            copy.add_css_class("flat");horizontal.append(copy)
             row.set_child(horizontal);self.ref_list.append(row)
 
     def scan_reference(self,*_):
@@ -702,6 +740,7 @@ class Workbench(Adw.ApplicationWindow):
         self.update_controls();self.refresh_models();self.refresh_sessions();self.scan_reference()
 
     def disconnected(self):
+        self.finish_streams()
         self.ready=False;self.rpc=None;self.busy=False;self.pending.clear();self.thread_id=None;self.turn_id=None
         self.clear_turn_reviews()
         self.reset_permissions()
@@ -727,7 +766,7 @@ class Workbench(Adw.ApplicationWindow):
         self.busy=True;self.update_controls()
         def done(result):
             self.thread_id=result["thread"]["id"];self.busy=False
-            self.buffer.set_text("")
+            self.reset_transcript()
             self.say("New session","Sandbox: "+sandbox+" · approvals: "+approval+". Send a message to begin.")
             self.update_controls();self.refresh_sessions()
             if after:after()
@@ -741,7 +780,7 @@ class Workbench(Adw.ApplicationWindow):
         if not self.ready or self.busy:return
         self.busy=True;self.update_controls()
         def done(result):
-            thread=result["thread"];self.thread_id=thread["id"];self.buffer.set_text("")
+            thread=result["thread"];self.thread_id=thread["id"];self.reset_transcript()
             self.say("Resumed session",thread.get("name") or thread.get("preview") or self.thread_id)
             # Inherit stored settings when the response does not expose a model.
             model_id=result.get("model") or thread.get("model")
@@ -764,7 +803,7 @@ class Workbench(Adw.ApplicationWindow):
             self.say("Workbench","Slash commands are not sent as prompts in 0.1. Use the integrated reference and terminal for these commands.")
             return
         def send():
-            self.busy=True;self.streamed.clear();self.clear_turn_reviews();self.update_controls()
+            self.busy=True;self.finish_streams();self.clear_turn_reviews();self.update_controls()
             self.say("You",text);buf.set_text("")
             options=self.selection_options()
             self.active_sandbox_mode,self.active_approval_policy=self.permission_selection()
@@ -810,15 +849,11 @@ class Workbench(Adw.ApplicationWindow):
             self.reviewed_request_ids.add(p.get("requestId"))
             self.render_approvals()
         elif method=="item/agentMessage/delta":
-            ident=p.get("itemId")
-            if ident not in self.streamed:
-                self.streamed.add(ident);self.buffer.insert_with_tags_by_name(self.buffer.get_end_iter(),"Codex\n","speaker")
-            self.append_text(p.get("delta",""))
+            self.append_stream(p.get("itemId"),p.get("delta",""))
         elif method=="item/completed":
             item=p.get("item",{})
             if item.get("type")=="agentMessage":
-                if item.get("id") not in self.streamed:self.say("Codex",item.get("text",""))
-                else:self.append_text("\n\n")
+                self.finish_stream(item.get("id"),item.get("text"))
             self.log("Completed: "+str(item.get("type","item")))
         elif method=="item/started":
             item=p.get("item",{})
@@ -837,7 +872,8 @@ class Workbench(Adw.ApplicationWindow):
                         updated=True
                 if updated:self.render_approvals()
         elif method=="turn/completed":
-            self.busy=False;self.turn_id=None;self.clear_turn_reviews();self.update_controls();self.refresh_sessions()
+            self.finish_streams()
+            self.busy=False;self.turn_id=None;self.clear_turn_reviews();self.update_controls();self.refresh_sessions();self.refresh_git()
             self.log("Turn completed: "+str(p.get("turn",{}).get("status","unknown")))
         return False
 
