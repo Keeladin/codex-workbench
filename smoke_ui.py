@@ -22,7 +22,7 @@ def names(buf):
 def main():
     with tempfile.TemporaryDirectory() as directory:
         root=Path(directory);projects=root/"projects";projects.mkdir()
-        w.PROJECTS=projects;w.STATE=root/"workspaces.json";w.LAYOUT_STATE=root/"layout.json";w.WORKFLOW_STATE=root/"workflow"
+        w.PROJECTS=projects;w.STATE=root/"workspaces.json";w.LAYOUT_STATE=root/"layout.json";w.WORKFLOW_STATE=root/"workflow";w.AGENT_STATE=root/"agents"
         w.Workbench.check_cli=lambda *a,**k:None
         import git_repository as auth_test
         auth_test.github_auth_status=lambda *_:("authenticated","fixture-user")
@@ -852,6 +852,110 @@ def main():
         finally:Adw.MessageDialog.present=original_present
         win.tabs.set_visible_child_name("reference")
         print("PASS task persistence/link/checkpoints, safe handover draft isolation, verified review sandbox, alias correlation, interruption and scope",flush=True)
+        # Actual local linked trees and a fixture-only multi-agent transport.
+        import worktree_model as wt
+        from worktree_ui import WorktreeWindow
+        from workflow_model import record
+        tree_a=wt.create(project,wt.create_plan(project,root/"agent-a","smoke-agent-a"))
+        tree_b=wt.create(project,wt.create_plan(project,root/"agent-b","smoke-agent-b"))
+        manager=WorktreeWindow(win);wait_for(lambda:len(manager.trees)>=3 and not manager.loading)
+        assert manager.buttons["add"].get_sensitive()
+        primary=next(i for i in manager.trees if i.main)
+        assert primary.path==str(project)
+        manager.list.select_row(manager.list.get_row_at_index(manager.trees.index(primary)))
+        assert not manager.buttons["remove"].get_sensitive()
+        manager.close_window()
+        pool=win.agents
+        wf.mutate(lambda b:b["tasks"].insert(0,record(title="Delegated fixture",notes="Inspect this worktree",status="To do",thread="")))
+        win.switch_thread("foreground-fixture");prompt.set_text("Foreground draft")
+        win.tabs.set_visible_child_name("agents")
+        width=win.side_widths["inspector"];win.resize_side("inspector",w.MIN_SIDE_WIDTHS["inspector"]);layout.allocate(1440,900,-1,None)
+        assert pool.measure(Gtk.Orientation.HORIZONTAL,-1)[0]<=w.MIN_SIDE_WIDTHS["inspector"]
+        assert abs(win.right_drawer.get_sidebar().get_width()-w.MIN_SIDE_WIDTHS["inspector"])<=2,(win.right_drawer.get_sidebar().get_width(),win.side_effective,win.right_drawer.get_sidebar().measure(Gtk.Orientation.HORIZONTAL,-1),win.right_drawer.get_show_sidebar())
+        win.resize_side("inspector",width)
+        def pool_result(method,payload):
+            rid=next(i for i,m,_ in reversed(rpc.calls) if m==method and i in pool.pending)
+            win.handle_message({"id":rid,"result":payload})
+        def thread_payload(ident,tree,mode,approval):
+            sandbox={"type":"workspaceWrite" if mode=="workspace-write" else "readOnly","networkAccess":False}
+            if mode=="workspace-write":sandbox.update(writableRoots=[tree.path],excludeSlashTmp=False,excludeTmpdirEnvVar=False)
+            return {"thread":{"id":ident,"cwd":tree.path,"status":{"type":"idle"}},"sandbox":sandbox,"approvalPolicy":approval,"approvalsReviewer":"user"}
+        def select_agent(job):
+            pool.chosen=job.data["id"];pool.render()
+        Adw.MessageDialog.present=lambda *_:None
+        try:
+            # Launch via visible dialog and target preflight, not by injecting a turn.
+            pool.launch_dialog();wait_for(lambda:pool.dialog is not None)
+            fields=pool.dialog.get_extra_child();entries=widgets(fields,Gtk.Entry);entries[0].set_text("First fixture")
+            dd=widgets(fields,Gtk.DropDown);assert len(dd)==7
+            dd[0].set_selected(1)
+            dd[1].set_selected(next(i for i in range(dd[1].get_model().get_n_items()) if tree_a.path in dd[1].get_model().get_string(i)))
+            dd[2].set_selected(1);dd[3].set_selected(1);dd[6].set_selected(1)
+            pool.dialog.response("apply");wait_for(lambda:pool.dialog is not None);pool.dialog.response("apply")
+            wait_for(lambda:any(m=="thread/start" and i in pool.pending for i,m,_ in rpc.calls))
+            pool_result("thread/start",thread_payload("agent-thread-a",tree_a,"workspace-write","on-request"))
+            wait_for(lambda:any(m=="turn/start" and i in pool.pending for i,m,_ in rpc.calls))
+            a=next(j for j in pool.jobs.values() if j.data["thread"]=="agent-thread-a")
+            assert rpc.calls[-1][1]=="turn/start" and rpc.calls[-1][2]["cwd"]==tree_a.path
+            assert rpc.calls[-1][2]["sandboxPolicy"]["writableRoots"]==[tree_a.path] and rpc.calls[-1][2]["approvalsReviewer"]=="user"
+            pool_result("turn/start",{"turn":{"id":"agent-turn-a","status":"inProgress"}})
+            assert a.data["status"]=="running" and wf.item("tasks") is not None
+            assert win.busy and not win.new_btn.get_sensitive() and not win.git_inspector.commit_btn.get_sensitive()
+            assert win.prompt_text()=="Foreground draft" and win.thread_id=="foreground-fixture"
+            # A second agent can start despite the main composer being locked.
+            assert pool.can_launch()
+            pool.validate_and_launch(str(project),tree_b,"Second fixture","Reviewer","read-only","never",None,"Inspect fixture",{})
+            wait_for(lambda:any(m=="thread/start" and i in pool.pending for i,m,_ in rpc.calls))
+            pool_result("thread/start",thread_payload("agent-thread-b",tree_b,"read-only","never"))
+            wait_for(lambda:any(m=="turn/start" and i in pool.pending for i,m,_ in rpc.calls))
+            b=next(j for j in pool.jobs.values() if j.data["thread"]=="agent-thread-b")
+            notification("turn/started",{"threadId":b.data["thread"],"turn":{"id":"agent-turn-b","status":"inProgress"}})
+            pool_result("turn/start",{"turn":{"id":"agent-turn-b","status":"inProgress"}})
+            assert len(pool.active)==2 and pool.store.load()["agents"][0]["thread"]=="agent-thread-a"
+            notification("turn/plan/updated",{"threadId":a.data["thread"],"turnId":"agent-turn-a","plan":[{"step":"Fixture plan","status":"inProgress"}]})
+            notification("thread/tokenUsage/updated",{"threadId":b.data["thread"],"turnId":"agent-turn-b","tokenUsage":{"total":{"totalTokens":42}}})
+            notification("item/agentMessage/delta",{"threadId":b.data["thread"],"turnId":"agent-turn-b","itemId":"msg","delta":"Reviewer fixture"})
+            notification("item/agentMessage/delta",{"threadId":a.data["thread"],"turnId":"agent-turn-b","itemId":"wrong","delta":"Wrong agent"})
+            assert a.activity.plan==[("Fixture plan","inProgress")] and b.tokens==42 and b.output=="Reviewer fixture" and not a.output
+            request={"id":2200,"method":"item/commandExecution/requestApproval","params":{"threadId":a.data["thread"],"turnId":"agent-turn-a","itemId":"approval","command":"echo fixture","cwd":tree_a.path}}
+            win.handle_message(request)
+            assert 2200 in a.requests and not b.requests and not win.approvals and win.tabs.get_visible_child_name()=="agents"
+            assert not pool.buttons["steer"].get_sensitive()
+            pool.decide(a,2200,"accept");assert rpc.responses[-1]==(2200,{"decision":"accept"})
+            win.handle_message({**request,"id":2201,"params":{**request["params"],"threadId":b.data["thread"],"turnId":"agent-turn-b"}})
+            assert rpc.responses[-1]==(2201,{"decision":"decline"}) and not b.requests
+            q={"id":2202,"method":"item/tool/requestUserInput","params":{"threadId":b.data["thread"],"turnId":"agent-turn-b","questions":questions,"isBlocking":True}}
+            win.handle_message(q)
+            card=pool.request_widgets[2202];card.fields["choice"][0][0][1].set_active(True);card.fields["secret"][2].set_text("fixture-secret")
+            card.submit.emit("clicked")
+            assert not b.requests and card.fields["secret"][2].get_text()=="" and rpc.responses[-1][0]==2202
+            select_agent(a);pool.steer_dialog();widgets(pool.dialog.get_extra_child(),Gtk.Entry)[0].set_text("Check the fixture")
+            pool.dialog.response("apply")
+            assert rpc.calls[-1][1]=="turn/steer" and rpc.calls[-1][2]["expectedTurnId"]=="agent-turn-a"
+            pool_result("turn/steer",{"turnId":"agent-turn-a"})
+            pool.stop_dialog();pool.dialog.response("apply")
+            assert rpc.calls[-1][1]=="turn/interrupt" and rpc.calls[-1][2]=={"threadId":"agent-thread-a","turnId":"agent-turn-a"}
+            pool_result("turn/interrupt",{})
+            notification("turn/completed",{"threadId":a.data["thread"],"turn":{"id":"agent-turn-a","status":"interrupted"}})
+            assert a.data["status"]=="interrupted" and b.data["status"]=="running" and win.busy
+            assert any(c.get("workspace")==tree_a.path for c in wf.board["checkpoints"])
+            wait_for(lambda:a.data["id"] not in pool.finalizing)
+            assert a.activity.baseline.available and a.activity.current.available
+            # A disconnect never replays prompts; reconcile the exact saved turn.
+            pool.disconnected();assert b.data["status"]=="unverified" and win.busy
+            select_agent(b);pool.recheck()
+            recovered=thread_payload(b.data["thread"],tree_b,"read-only","never");recovered["thread"]["status"]={"type":"active"}
+            pool_result("thread/resume",recovered)
+            pool_result("thread/turns/list",{"data":[{"id":"agent-turn-b","status":"inProgress","items":[]}],"nextCursor":None})
+            assert b.data["status"]=="running" and pool.buttons["stop"].get_sensitive()
+            notification("turn/completed",{"threadId":b.data["thread"],"turn":{"id":"agent-turn-b","status":"completed"}})
+            wait_for(lambda:not pool.blocking)
+            assert not pool.active and not win.busy and win.prompt_text()=="Foreground draft"
+            assert not pool.pending and not pool.store.load()["agents"][0]["status"] in ("running","unverified")
+            win.cancel_pending()
+        finally:Adw.MessageDialog.present=original_present
+        win.tabs.set_visible_child_name("reference")
+        print("PASS real local worktrees, compact agent controls, two concurrent scoped sessions, delegation/checkpoint, exact approvals/questions/steering/interrupt and recovery",flush=True)
         win.reset_transcript()
         win.append_stream("a","Code:\n\n")
         markdown="Code:\n\n"+chr(96)*3+"python\ndef answer():\n    return 42\n"+chr(96)*3

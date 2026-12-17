@@ -28,6 +28,7 @@ def main():
         entered=threading.Event()
         images_seen=threading.Event()
         skill_seen=threading.Event()
+        parallel_seen={marker:threading.Event() for marker in (b"WB_PARALLEL_A",b"WB_PARALLEL_B")}
         skill_file=home/".agents/skills/workbench-fixture/SKILL.md"
         skill_file.parent.mkdir(parents=True)
         skill_file.write_text("---\nname: workbench-fixture\ndescription: Isolated protocol fixture.\n---\nWB_FIXTURE_INSTRUCTION_MARKER_040\n")
@@ -56,6 +57,8 @@ for line in sys.stdin:
                 body=self.rfile.read(int(self.headers.get("Content-Length","0")))
                 if b"input_image" in body:images_seen.set()
                 if b"WB_FIXTURE_INSTRUCTION_MARKER_040" in body:skill_seen.set()
+                for marker,event in parallel_seen.items():
+                    if marker in body:event.set()
                 entered.set()
                 # Hold the local request long enough to resume the active thread.
                 release.wait(25)
@@ -113,7 +116,7 @@ stream_max_retries = 0
                     notifications.append(message)
                 raise TimeoutError(method)
             try:
-                request("initialize",{"clientInfo":{"name":"workbench_offline_test","version":"0.5.0"},"capabilities":{"experimentalApi":True,"requestAttestation":False}})
+                request("initialize",{"clientInfo":{"name":"workbench_offline_test","version":"0.6.0"},"capabilities":{"experimentalApi":True,"requestAttestation":False}})
                 send({"method":"initialized","params":{}})
                 from integrations_model import config_view,write_params,skills_view,runtime_servers
                 def view():
@@ -263,6 +266,42 @@ stream_max_retries = 0
                 else:raise AssertionError("Native review did not reach terminal state")
                 assert exit_review_seen,"No explicit native review exit item observed"
                 print("PASS installed app-server isolated read-only native review, event/active identity correlation and exact-turn interruption",flush=True)
+                # Two distinct registered Git worktrees, two independently active real app-server turns.
+                from worktree_model import create,create_plan
+                from agent_pool_model import new_agent,verify_thread
+                from permission_policy import turn_permissions
+                def git(*args):
+                    return subprocess.check_output(["git","-C",str(project),*args],stderr=subprocess.DEVNULL,text=True)
+                git("init","-b","main");git("config","user.name","Fixture");git("config","user.email","fixture@example.invalid")
+                git("add","fixture.png");git("commit","-m","fixture")
+                pairs=[]
+                for marker,branch,mode in ((b"WB_PARALLEL_A","parallel-a","workspace-write"),(b"WB_PARALLEL_B","parallel-b","read-only")):
+                    worktree=create(project,create_plan(project,root/branch,branch))
+                    data=new_agent(branch,"Implementer",str(project),worktree,mode,"never")
+                    fresh=request("thread/start",{"cwd":worktree.path,"sandbox":mode,"approvalPolicy":"never","approvalsReviewer":"user","model":"fixture-model"})
+                    thread_id=verify_thread(fresh,data,[i for i,_ in pairs])
+                    params={"threadId":thread_id,"cwd":worktree.path,"input":[{"type":"text","text":marker.decode()+" isolated fixture; no tools."}],"approvalsReviewer":"user"}
+                    params.update(turn_permissions(mode,"never",worktree.path))
+                    turn_id=request("turn/start",params)["turn"]["id"]
+                    assert parallel_seen[marker].wait(6),"Parallel fixture provider not reached"
+                    pairs.append((thread_id,turn_id))
+                assert len({t for t,_ in pairs})==2
+                for thread_id,turn_id in pairs:
+                    live=request("thread/turns/list",{"threadId":thread_id,"limit":4,"sortDirection":"desc","itemsView":"notLoaded"})
+                    assert any(t["id"]==turn_id and t["status"]=="inProgress" for t in live["data"])
+                for index,(thread_id,turn_id) in enumerate(pairs):
+                    request("turn/interrupt",{"threadId":thread_id,"turnId":turn_id})
+                    deadline=time.monotonic()+10
+                    while time.monotonic()<deadline:
+                        message=notifications.pop(0) if notifications else messages.get(timeout=max(.1,deadline-time.monotonic()))
+                        p=message.get("params") or {}
+                        if message.get("method")=="turn/completed" and p.get("threadId")==thread_id and p.get("turn",{}).get("id")==turn_id:break
+                    else:raise AssertionError("Parallel fixture turn did not terminate")
+                    if index==0:
+                        other,other_turn=pairs[1]
+                        live=request("thread/turns/list",{"threadId":other,"limit":4,"sortDirection":"desc","itemsView":"notLoaded"})
+                        assert any(t["id"]==other_turn and t["status"]=="inProgress" for t in live["data"])
+                print("PASS installed app-server simultaneous independent worktree sessions, explicit user approval reviewer and isolated interruption",flush=True)
             finally:
                 release.set()
                 if proc.poll() is None:

@@ -58,7 +58,8 @@ class RepositoryControls:
             ("init","Initialise repository…","folder-new-symbolic",self.review_init),
             ("clone","Clone repository…","folder-download-symbolic",self.review_clone),
             ("remotes","Manage remotes…","network-server-symbolic",self.manage_remotes),
-            ("history","Commit history…","document-open-recent-symbolic",self.show_history)])
+            ("history","Commit history…","document-open-recent-symbolic",self.show_history),
+            ("worktrees","Worktrees…","folder-visiting-symbolic",self.manage_worktrees)])
         content.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
         group("Branches",[
             ("branch_create","Create branch…","list-add-symbolic",self.review_branch_create),
@@ -90,8 +91,10 @@ class RepositoryControls:
         free=not ins.operation and not getattr(self.owner,"busy",False)
         ready=bool(ins.repo and free)
         self.menu.set_sensitive(free)
-        for key in ("remotes","history","branch_create","switch","merge","abort","publish"):
+        for key in ("remotes","history","worktrees","branch_create","switch","merge","abort","publish"):
             self.buttons[key].set_sensitive(ready)
+        self.buttons["worktrees"].set_sensitive(ready and ins.repo==self.owner.project)
+        self.buttons["worktrees"].set_tooltip_text("Select the Git worktree root to manage worktrees.")
         self.buttons["init"].set_sensitive(free and bool(ins.workspace) and not ins.repo and not ins.refreshing)
         for key in ("clone","signin","github_create"):self.buttons[key].set_sensitive(free)
         self.buttons["auth_refresh"].set_sensitive(not self.auth_checking)
@@ -166,6 +169,15 @@ class RepositoryControls:
     def inform(self,title,body):
         d=Adw.MessageDialog(transient_for=self.owner,heading=title,body=body)
         d.add_response("ok","OK");d.set_close_response("ok");d.present()
+
+    def manage_worktrees(self):
+        if self.inspector.operation or self.owner.busy or self.inspector.repo!=self.owner.project:return
+        from worktree_ui import WorktreeWindow
+        existing=getattr(self.owner,"worktree_window",None)
+        if existing and not existing.closed:existing.present();return
+        win=WorktreeWindow(self.owner)
+        self.owner.worktree_window=win
+        win.present()
 
     def review_init(self):
         path=self.inspector.workspace

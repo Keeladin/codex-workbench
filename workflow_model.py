@@ -28,6 +28,8 @@ def record(**fields):
 
 class WorkflowStore:
     """Atomic, private persistence; reject stale writers and malformed files."""
+    collections = ("tasks", "reviews", "checkpoints")
+
     def __init__(self, directory, workspace):
         self.directory = Path(directory)
         self.workspace = str(Path(workspace).resolve())
@@ -73,6 +75,10 @@ class WorkflowStore:
                     raise ValueError("Invalid workflow record.")
                 if item["id"] in seen or (key == "tasks" and item["status"] not in STATES):
                     raise ValueError("Invalid workflow identity or task state.")
+                if key=="tasks" and "agent" in item and not isinstance(item["agent"],str):
+                    raise ValueError("Invalid task agent association.")
+                if key=="checkpoints" and "workspace" in item and (not isinstance(item["workspace"],str) or not Path(item["workspace"]).is_absolute()):
+                    raise ValueError("Invalid checkpoint workspace.")
                 if key=="tasks" and "pending" in item:
                     pending=item["pending"]
                     if not isinstance(pending,dict) or any(not isinstance(pending.get(k),str) for k in ("thread","turn","title","notes","status")):
@@ -85,7 +91,7 @@ class WorkflowStore:
 
     def save(self, value):
         data = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode()
-        if len(data) > LIMIT or any(len(value[k]) > MAX_RECORDS for k in ("tasks", "reviews", "checkpoints")):
+        if len(data) > LIMIT or any(len(value[k]) > MAX_RECORDS for k in self.collections):
             raise ValueError("Workflow storage limit reached; remove obsolete records.")
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.directory.is_symlink() or self.directory.stat().st_uid != os.getuid() or self.directory.stat().st_mode & 0o077:
@@ -119,6 +125,7 @@ def link_task(board, task_id, thread):
         raise ValueError("This conversation already has a linked task. Unlink it first.")
     task = next(t for t in board["tasks"] if t["id"] == task_id)
     task.update(thread=thread, status="In progress")
+    task.pop("agent",None)
 
 
 def review_target(workspace, kind, value):

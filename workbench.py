@@ -20,6 +20,7 @@ from interaction import (QUESTION_METHOD,attachment,validate_attachments,build_i
 from interaction_ui import AttachmentBar,QuestionCard
 from integrations_ui import IntegrationsPanel
 from workflow_ui import WorkflowPanel
+from agent_pool_ui import AgentPool
 from workflow_model import report_text
 from integrations_model import INTEGRATION_METHODS,MAX_SELECTED_SKILLS
 from agent_activity import TurnActivity
@@ -33,7 +34,7 @@ from chat_markdown import configure_markdown, insert_markdown
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 APP_ID = "za.co.jacomvp.CodexWorkbench"
 ICON_NAME = "codex-workbench"
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
@@ -48,12 +49,14 @@ PROJECTS = HOME / "Workspace/Projects"
 STATE = DATA / "workspaces.json"
 LAYOUT_STATE = DATA / "layout.json"
 WORKFLOW_STATE = DATA / "workflow"
+AGENT_STATE = DATA / "agents"
 DOCS = "https://learn.chatgpt.com/docs/developer-commands?surface=cli"
 CSS = b"""
 window { background: @window_bg_color; }
 .sidebar { background: @sidebar_bg_color; }
 .inspector { background: @sidebar_bg_color; }
-.inspector-tabs > button { min-width: 0; padding: 6px 8px; }
+.inspector-tabs > button { min-width: 0; padding: 6px 5px; }
+.agent-pool-tools > button { min-width: 0; padding: 4px; }
 .github-auth { min-height: 0; padding: 3px 5px; font-size: 11px; }
 .github-auth-ok { color: @success_color; }
 .github-auth-warning { color: @warning_color; }
@@ -183,7 +186,7 @@ class Workbench(Adw.ApplicationWindow):
     def turn_id(self):return self.session.turn_id
 
     @property
-    def busy(self):return self.session.busy or self.pending_steer is not None or bool(getattr(self,"integrations",None) and self.integrations.blocking) or bool(getattr(self,"workflow",None) and self.workflow.blocking)
+    def busy(self):return self.session.busy or self.pending_steer is not None or bool(getattr(self,"integrations",None) and self.integrations.blocking) or bool(getattr(self,"workflow",None) and self.workflow.blocking) or bool(getattr(self,"agents",None) and self.agents.blocking)
 
     def draft_key(self):
         return self.drafts.key(self.project,self.thread_id)
@@ -451,6 +454,9 @@ class Workbench(Adw.ApplicationWindow):
         self.tabs.add_titled(self.integrations,"integrations","Integrations").set_icon_name("application-x-addon-symbolic")
         self.workflow=WorkflowPanel(self,WORKFLOW_STATE)
         self.tabs.add_titled(self.workflow,"workflow","Workflow").set_icon_name("view-list-bullet-symbolic")
+        self.agents=AgentPool(self,AGENT_STATE)
+        self.agent_page=self.tabs.add_titled(self.agents,"agents","Agents")
+        self.agent_page.set_icon_name("system-users-symbolic")
         self.tabs.set_visible_child_name("reference")
         self.terminal_height=DEFAULT_TERMINAL_HEIGHT;self.terminal_drag_origin=None
         self.terminal_panel=TerminalPanel(self)
@@ -481,6 +487,8 @@ class Workbench(Adw.ApplicationWindow):
         foot.append(self.terminal_toggle)
         self.requests_btn=button("Requests",lambda *_:self.open_requests(),"Open pending questions and approvals")
         self.requests_btn.add_css_class("flat");self.requests_btn.set_visible(False);foot.append(self.requests_btn)
+        self.agents_btn=button("Agents",lambda *_:self.open_agents(),"Open parallel agents and their pending requests")
+        self.agents_btn.add_css_class("flat");self.agents_btn.set_visible(False);foot.append(self.agents_btn)
         self.status=label("Not connected");self.status.set_hexpand(True);self.status.set_ellipsize(3);foot.append(self.status)
         self.reconnect_btn=button("Reconnect",self.recover_clicked,"Reconnect and reconcile the current conversation without resending prompts")
         self.reconnect_btn.add_css_class("flat");foot.append(self.reconnect_btn)
@@ -695,7 +703,7 @@ class Workbench(Adw.ApplicationWindow):
         has_input=has_text or bool(self.attachments) or bool(self.selected_skills)
         self.send_btn.set_sensitive(has_input and (self.can_steer() if steering else available))
         self.send_btn.set_visible(not self.busy or steering)
-        self.prompt_placeholder.set_text("Steer the running agent…" if steering else "Ask Codex…")
+        self.prompt_placeholder.set_text("Steer the running agent…" if steering else "Agents active · draft retained" if getattr(self,"agents",None) and self.agents.blocking else "Ask Codex…")
         self.attach_btn.set_sensitive(self.can_edit_attachments())
         self.attachment_bar.set_sensitive(self.can_edit_attachments())
         for record in self.questions.values():record["card"].changed()
@@ -710,7 +718,7 @@ class Workbench(Adw.ApplicationWindow):
             self.reconnect_btn.set_visible((uncertain and self.ready) or (not self.ready and self.rpc is None and self.workspace_selected))
             self.reconnect_btn.set_sensitive(self.session.operation is None and self.auth_state!="checking")
         self.settings_btn.set_sensitive(not self.busy)
-        self.project_list.set_sensitive(not self.busy and not git_busy)
+        self.project_list.set_sensitive((not self.busy or not self.workspace_selected) and not git_busy)
         self.session_list.set_sensitive(not self.busy and not git_busy)
         self.update_session_actions()
         if getattr(self,"git_inspector",None):self.git_inspector.update_actions()
@@ -723,6 +731,8 @@ class Workbench(Adw.ApplicationWindow):
         self.update_history_controls()
         if hasattr(self,"integrations"):self.integrations.update_actions()
         if hasattr(self,"workflow"):self.workflow.update_actions()
+        if hasattr(self,"agents"):self.agents.update_actions()
+        if getattr(self,"worktree_window",None):self.worktree_window.update_actions()
         if self.setup_update:self.setup_update()
 
     def can_steer(self):
@@ -900,6 +910,10 @@ class Workbench(Adw.ApplicationWindow):
             self.render_approvals()
             self.set_status("Approval delivery uncertain · recheck session")
             self.update_controls()
+
+    def open_agents(self):
+        self.right_drawer.set_show_sidebar(True)
+        self.tabs.set_visible_child_name("agents")
 
     def open_requests(self):
         self.right_drawer.set_show_sidebar(True)
@@ -1534,7 +1548,7 @@ class Workbench(Adw.ApplicationWindow):
             n=label(p.name);n.set_ellipsize(3);n.set_hexpand(True);r.append(n);w.set_tooltip_text(str(p));w.set_child(r);self.project_list.append(w)
 
     def add_project(self,*_,parent=None,on_selected=None):
-        if self.busy or self.git_inspector.operation:return
+        if (self.busy and self.workspace_selected) or self.git_inspector.operation:return
         chooser=Gtk.FileChooserNative(title="Choose or create workspace",transient_for=parent or self,
                     action=Gtk.FileChooserAction.SELECT_FOLDER,accept_label="Select workspace")
         chooser.set_create_folders(True)
@@ -1553,7 +1567,7 @@ class Workbench(Adw.ApplicationWindow):
 
     def open_workspace_path(self,path):
         path=Path(path).resolve()
-        if not path.is_dir() or self.busy or self.git_inspector.operation:return
+        if not path.is_dir() or (self.busy and self.workspace_selected) or self.git_inspector.operation:return
         if path not in self.projects:
             self.projects.append(path);self.draw_projects()
         self.project_list.select_row(self.project_list.get_row_at_index(self.projects.index(path)))
@@ -1561,7 +1575,7 @@ class Workbench(Adw.ApplicationWindow):
     def select_project(self,_,row):
         if not row:return
         if self.workspace_selected and row.path==self.project:return
-        if self.busy or self.git_inspector.operation:
+        if (self.busy and self.workspace_selected) or self.git_inspector.operation:
             if self.workspace_selected and self.project in self.projects:
                 self.project_list.select_row(self.project_list.get_row_at_index(self.projects.index(self.project)))
             return
@@ -1715,6 +1729,7 @@ class Workbench(Adw.ApplicationWindow):
         self.ready=False;self.rpc=None;self.cancel_pending();self.history.cancel()
         self.integrations.disconnected()
         self.workflow.disconnected()
+        self.agents.disconnected()
         previous=self.thread_id
         self.session.disconnected()
         if previous!=self.thread_id:
@@ -2240,6 +2255,7 @@ class Workbench(Adw.ApplicationWindow):
         self.set_status("Agent error · "+("retrying" if will_retry else "see conversation"))
 
     def handle_message(self,m):
+        if hasattr(self,"agents") and self.agents.message(m):return False
         p=m.get("params") or {}
         if self.session.operation in ("resume","reconcile") and p.get("threadId")==self.session.target:
             if len(self.deferred_events)<500:
@@ -2476,6 +2492,8 @@ class Workbench(Adw.ApplicationWindow):
         self.closing=True;self.cancel_pending();self.history.cancel();self.transport_generation+=1
         self.integrations.close()
         self.workflow.close()
+        self.agents.close()
+        if getattr(self,"worktree_window",None):self.worktree_window.close()
         if self.attachment_chooser:self.attachment_chooser.destroy();self.attachment_chooser=None
         for ident in list(self.questions):self.remove_questions(ident)
         if self.attention_signature is not None:self.clear_notice("workbench-attention")

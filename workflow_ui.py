@@ -152,7 +152,7 @@ class WorkflowPanel(Gtk.Box):
                     body.append(title)
                     thread = item.get("thread")
                     if key == "tasks":
-                        subtitle = item["status"] + (" · current session" if thread and thread == self.owner.thread_id else " · linked" if thread else "")
+                        subtitle = item["status"] + (" · current session" if thread and thread == self.owner.thread_id else " · linked" if thread else " · delegated" if item.get("agent") else "")
                     elif key == "reviews":
                         subtitle = item["status"].capitalize() + (" · report" if item["report"] else "")
                     else:
@@ -302,8 +302,16 @@ class WorkflowPanel(Gtk.Box):
         item = self.item("checkpoints")
         if not item or not self.connected():
             return
-        self.ask("Prepare handover?", "Create a fresh read-only conversation containing an editable draft. The source session, task link and draft remain unchanged. Nothing will be sent until you press Send.", None,
-                 lambda: self.owner.open_workflow_session(draft=item["text"]), "Prepare")
+        destination=item.get("workspace",self.store.workspace)
+        def prepare():
+            if destination!=self.store.workspace:
+                if not Path(destination).is_dir():
+                    self.message("The checkpoint's worktree no longer exists.");return
+                self.owner.open_workspace_path(destination)
+                if str(Path(self.owner.project).resolve())!=str(Path(destination).resolve()):return
+            self.owner.open_workflow_session(draft=item["text"])
+        self.ask("Prepare handover?", "Create a fresh read-only conversation containing an editable draft in "+destination+". The source session, task link and draft remain unchanged. Nothing will be sent until you press Send.", None,
+                 prepare, "Prepare")
 
     def review_dialog(self):
         if not self.connected():
