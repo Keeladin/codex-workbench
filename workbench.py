@@ -13,8 +13,9 @@ import sys
 import threading
 from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
 from catalog import STARTER, discover
+from model_catalog import normalize_models, preferred_model, selected_options
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 HOME = Path.home()
 PROJECTS = HOME / "Workspace/Projects"
 STATE = DATA / "workspaces.json"
@@ -81,6 +82,9 @@ class Workbench(Adw.ApplicationWindow):
         self.projects = []
         self.project = HOME
         self.catalog = list(STARTER)
+        self.models=[]
+        self.efforts=[]
+        self.updating_picker=False
         self.session_data = []
         self.build()
         self.connect("close-request", self.quit_client)
@@ -152,6 +156,19 @@ class Workbench(Adw.ApplicationWindow):
         self.buffer.create_tag("dim",foreground="#8b98a8")
         center.append(scroll(self.transcript))
         composer=box(margin=6);composer.add_css_class("composer")
+        choices=box(Gtk.Orientation.HORIZONTAL,spacing=10)
+        choices.append(label("Model","dim-label"))
+        self.model_dropdown=Gtk.DropDown.new_from_strings(["Session default"])
+        self.model_dropdown.set_hexpand(True)
+        self.model_dropdown.set_tooltip_text("Model used for the next turn; populated from your authenticated Codex account")
+        self.model_dropdown.connect("notify::selected",self.model_changed)
+        choices.append(self.model_dropdown)
+        choices.append(label("Reasoning","dim-label"))
+        self.effort_dropdown=Gtk.DropDown.new_from_strings(["Default"])
+        self.effort_dropdown.set_tooltip_text("Choose reasoning depth supported by the selected model")
+        self.effort_dropdown.connect("notify::selected",self.effort_changed)
+        choices.append(self.effort_dropdown)
+        composer.append(choices)
         self.prompt=Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
         self.prompt.set_size_request(-1,105);composer.append(self.prompt)
         ctr=box(Gtk.Orientation.HORIZONTAL)
@@ -235,6 +252,65 @@ class Workbench(Adw.ApplicationWindow):
         self.stop_btn.set_sensitive(self.busy and bool(self.turn_id))
         self.project_list.set_sensitive(not self.busy)
         self.session_list.set_sensitive(not self.busy)
+        self.model_dropdown.set_sensitive(self.ready and not self.busy and bool(self.models))
+        self.effort_dropdown.set_sensitive(self.ready and not self.busy and bool(self.efforts))
+
+    def current_model(self):
+        i=self.model_dropdown.get_selected()
+        return self.models[i-1] if 1<=i<=len(self.models) else None
+
+    def current_effort(self):
+        i=self.effort_dropdown.get_selected()
+        return self.efforts[i-1]["id"] if 1<=i<=len(self.efforts) else None
+
+    def model_changed(self,*_):
+        if self.updating_picker:return
+        self.populate_efforts()
+        self.update_controls()
+
+    def effort_changed(self,*_):
+        if self.updating_picker:return
+        i=self.effort_dropdown.get_selected()
+        tip=self.efforts[i-1]["description"] if 1<=i<=len(self.efforts) else "Use the model's default reasoning depth"
+        self.effort_dropdown.set_tooltip_text(tip)
+
+    def populate_efforts(self,desired=None,inherit=False):
+        model=self.current_model()
+        self.efforts=model["efforts"] if model else []
+        self.updating_picker=True
+        labels=["Default"]+[e["id"].capitalize() for e in self.efforts]
+        self.effort_dropdown.set_model(Gtk.StringList.new(labels))
+        wanted=None if inherit else (desired or (model["default_effort"] if model else None))
+        self.effort_dropdown.set_selected(next((i+1 for i,e in enumerate(self.efforts) if e["id"]==wanted),0))
+        self.updating_picker=False
+        self.effort_changed()
+
+    def apply_model(self,model_id,effort=None,inherit_effort=False):
+        self.updating_picker=True
+        self.model_dropdown.set_selected(next((i+1 for i,m in enumerate(self.models) if m["id"]==model_id),0))
+        self.updating_picker=False
+        self.populate_efforts(effort,inherit_effort)
+        self.update_controls()
+
+    def refresh_models(self):
+        if not self.ready:return
+        entries=[]
+        def page(result):
+            entries.extend(result.get("data") or [])
+            cursor=result.get("nextCursor")
+            if cursor and len(entries)<500:
+                self.request("model/list",{"limit":100,"includeHidden":False,"cursor":cursor},page)
+                return
+            self.models=normalize_models(entries)
+            self.updating_picker=True
+            self.model_dropdown.set_model(Gtk.StringList.new(["Session default"]+[m["label"] for m in self.models]))
+            self.updating_picker=False
+            self.apply_model(preferred_model(self.models))
+            self.log("Model catalog loaded: "+str(len(self.models))+" available models")
+        self.request("model/list",{"limit":100,"includeHidden":False},page)
+
+    def selection_options(self):
+        return selected_options(self.current_model(),self.current_effort())
 
     def say(self, who, message):
         end=self.buffer.get_end_iter()
@@ -400,7 +476,7 @@ class Workbench(Adw.ApplicationWindow):
         self.rpc.notify("initialized");self.ready=True
         self.set_status("Connected · authenticated with Codex")
         self.log("Connected to Codex app-server")
-        self.update_controls();self.refresh_sessions();self.scan_reference()
+        self.update_controls();self.refresh_models();self.refresh_sessions();self.scan_reference()
 
     def disconnected(self):
         self.ready=False;self.rpc=None;self.busy=False;self.pending.clear();self.thread_id=None;self.turn_id=None
@@ -429,7 +505,10 @@ class Workbench(Adw.ApplicationWindow):
             self.buffer.set_text("");self.say("New session", "Read-only workspace. Send a message to begin.")
             self.update_controls();self.refresh_sessions()
             if after:after()
-        self.request("thread/start",{"cwd":str(self.project),"sandbox":"read-only","approvalPolicy":"never"},done)
+        params={"cwd":str(self.project),"sandbox":"read-only","approvalPolicy":"never"}
+        selected=self.selection_options()
+        if "model" in selected:params["model"]=selected["model"]
+        self.request("thread/start",params,done)
 
     def resume_session(self,_,row):
         if not self.ready or self.busy:return
@@ -437,6 +516,10 @@ class Workbench(Adw.ApplicationWindow):
         def done(result):
             thread=result["thread"];self.thread_id=thread["id"];self.buffer.set_text("")
             self.say("Resumed session",thread.get("name") or thread.get("preview") or self.thread_id)
+            # Inherit stored settings when the response does not expose a model.
+            model_id=result.get("model") or thread.get("model")
+            effort=result.get("reasoningEffort") or thread.get("reasoningEffort")
+            self.apply_model(model_id,effort,inherit_effort=not bool(effort))
             for turn in thread.get("turns",[]):
                 for item in turn.get("items",[]):
                     if item.get("type")=="userMessage":
@@ -455,7 +538,11 @@ class Workbench(Adw.ApplicationWindow):
         def send():
             self.busy=True;self.streamed.clear();self.update_controls()
             self.say("You",text);buf.set_text("")
-            self.request("turn/start",{"threadId":self.thread_id,"input":[{"type":"text","text":text}],"cwd":str(self.project),"approvalPolicy":"never","sandboxPolicy":{"type":"readOnly"}},lambda r:self.turn_started(r.get("turn",{})))
+            options=self.selection_options()
+            params={"threadId":self.thread_id,"input":[{"type":"text","text":text}],"cwd":str(self.project),"approvalPolicy":"never","sandboxPolicy":{"type":"readOnly"}}
+            params.update(options)
+            if options:self.log("Turn settings: "+options["model"]+" · "+options.get("effort","default"))
+            self.request("turn/start",params,lambda r:self.turn_started(r.get("turn",{})))
         if self.thread_id:send()
         else:self.new_session(after=send)
 

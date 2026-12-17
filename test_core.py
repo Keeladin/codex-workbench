@@ -41,5 +41,29 @@ for line in sys.stdin:
                 rpc.proc.stdin.close()
                 rpc.proc.stdout.close()
 
+class ModelCatalogTests(unittest.TestCase):
+    def test_catalog_and_effort_validation(self):
+        from model_catalog import normalize_models,preferred_model,selected_options
+        entries=[
+            {"model":"alpha","displayName":"Alpha","isDefault":True,
+             "defaultReasoningEffort":"medium",
+             "supportedReasoningEfforts":[
+                 {"reasoningEffort":"medium","description":"balanced"},
+                 {"reasoningEffort":"high","description":"deep"},
+             ]},
+            {"model":"beta","supportedReasoningEfforts":[{"reasoningEffort":"low"}],
+             "defaultReasoningEffort":"not-valid"},
+            {"model":"hidden","hidden":True},
+            {"model":"alpha"},
+        ]
+        options=normalize_models(entries)
+        self.assertEqual([m["id"] for m in options],["alpha","beta"])
+        self.assertEqual(preferred_model(options),"alpha")
+        self.assertEqual(options[0]["default_effort"],"medium")
+        self.assertIsNone(options[1]["default_effort"])
+        self.assertEqual(selected_options(options[0],"high"),{"model":"alpha","effort":"high"})
+        self.assertEqual(selected_options(options[1],"high"),{"model":"beta"})
+        self.assertEqual(selected_options(None,"high"),{})
+
 if __name__ == "__main__":
     unittest.main()
