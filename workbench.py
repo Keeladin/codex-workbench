@@ -20,7 +20,9 @@ from chat_markdown import configure_markdown, insert_markdown
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.1.12"
+VERSION = "0.1.13"
+APP_ID = "za.co.jacomvp.CodexWorkbench"
+ICON_NAME = "codex-workbench"
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
 MIN_SIDE_WIDTHS = {"workspaces":245,"inspector":300}
 MAX_SIDE_WIDTHS = {"workspaces":720,"inspector":850}
@@ -98,6 +100,11 @@ def safe_project(p):
 class Workbench(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Codex Workbench")
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        assets = str(Path(__file__).resolve().parent / "assets")
+        if assets not in theme.get_search_path():
+            theme.add_search_path(assets)
+        self.set_icon_name(ICON_NAME)
         self.set_default_size(1440, 900)
         self.rpc = None
         self.ready = False
@@ -1389,7 +1396,7 @@ class Workbench(Adw.ApplicationWindow):
 
 class Application(Adw.Application):
     def __init__(self,smoke=False):
-        super().__init__(application_id="za.co.jacomvp.CodexWorkbench",flags=Gio.ApplicationFlags.NON_UNIQUE if smoke else Gio.ApplicationFlags.DEFAULT_FLAGS)
+        super().__init__(application_id=APP_ID,flags=Gio.ApplicationFlags.NON_UNIQUE if smoke else Gio.ApplicationFlags.DEFAULT_FLAGS)
         self.smoke=smoke
     def do_activate(self):
         provider=Gtk.CssProvider();provider.load_from_data(CSS)

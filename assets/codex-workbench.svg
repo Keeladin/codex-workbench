@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Codex Workbench</title>
+  <defs>
+    <linearGradient id="case" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#454b55"/>
+      <stop offset="1" stop-color="#252a32"/>
+    </linearGradient>
+    <linearGradient id="prompt" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#ffe0a3"/>
+      <stop offset="1" stop-color="#e99b55"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="21" width="112" height="94" rx="23" fill="#12151a"/>
+  <rect x="8" y="13" width="112" height="96" rx="23" fill="url(#case)" stroke="#626975" stroke-width="1.5"/>
+  <rect x="16" y="21" width="96" height="80" rx="16" fill="#1b1f26"/>
+  <path d="M24 37H29M24 47H29M24 57H29M99 37H104M99 47H104M99 57H104" fill="none" stroke="#777f8d" stroke-width="3.5" stroke-linecap="round" opacity=".72"/>
+  <path d="M35 33V88M93 33V88" fill="none" stroke="#373e49" stroke-width="2" stroke-linecap="round"/>
+  <path d="M43 44 62 62 43 80" fill="none" stroke="url(#prompt)" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M68 80H82" fill="none" stroke="#e9e5dc" stroke-width="8" stroke-linecap="round"/>
+  <path d="M50 101h28" stroke="#777f8d" stroke-width="2" stroke-linecap="round" opacity=".7"/>
+</svg>

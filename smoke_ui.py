@@ -31,6 +31,8 @@ def main():
         css=Gtk.CssProvider();css.load_from_data(w.CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         win=w.Workbench(app)
+        assert win.get_icon_name()==w.ICON_NAME
+        assert Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).has_icon(w.ICON_NAME)
         assert not win.workspace_selected and not win.new_btn.get_sensitive()
         assert not win.terminal_drawer.get_visible()
         # Allocate the real GTK layout without mapping a window or stealing focus.

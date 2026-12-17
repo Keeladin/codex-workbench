@@ -1,8 +1,13 @@
-# Codex Workbench 0.1.12
+# Codex Workbench 0.1.13
 
 A native Ubuntu desktop client using Python 3, GTK4, Libadwaita, VTE and Codex app-server.
 
 Run: `/usr/bin/python3 workbench.py`
+
+Install or refresh the custom GNOME application icon and user-local launcher with
+`/usr/bin/python3 install_launcher.py` (no administrator privileges required).
+The scalable original icon is `assets/codex-workbench.svg`. The launcher retains the existing
+application ID and works with the GNOME application grid and pinned dock icon.
 
 ## Getting started
 
