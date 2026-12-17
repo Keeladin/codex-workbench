@@ -1,0 +1,97 @@
+"""Native VTE terminal drawer for the user's local shell."""
+import os
+from pathlib import Path
+import gi
+gi.require_version("Gtk","4.0")
+from gi.repository import Gtk,GLib,Gio,Gdk
+from backend import DATA
+Vte=None
+try:
+    gi.require_version("GIRepository","3.0")
+    from gi.repository import GIRepository
+    local=DATA/"typelibs"
+    if local.is_dir():GIRepository.Repository.dup_default().prepend_search_path(str(local))
+except (ImportError,ValueError):
+    pass
+try:
+    gi.require_version("Vte","3.91")
+    from gi.repository import Vte
+except (ImportError,ValueError):
+    pass
+
+class TerminalPanel(Gtk.Box):
+    def __init__(self,owner):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL,spacing=4)
+        self.owner=owner;self.project=Path.home();self.shell_project=None
+        self.pid=None;self.starting=False;self.cancel=None
+        self.add_css_class("terminal-drawer")
+        header=Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,spacing=3)
+        self.title=Gtk.Label(label="Terminal",xalign=0,hexpand=True,ellipsize=3)
+        self.title.add_css_class("dim-label");header.append(self.title)
+        def action(icon,tip,callback):
+            b=Gtk.Button(icon_name=icon,tooltip_text=tip);b.add_css_class("flat")
+            b.connect("clicked",callback);header.append(b);return b
+        self.start=action("media-playback-start-symbolic","Start shell in selected workspace",lambda *_:self.spawn())
+        self.copy=action("edit-copy-symbolic","Copy terminal selection",lambda *_:self.term.copy_clipboard_format(Vte.Format.TEXT) if self.term else None)
+        self.paste=action("edit-paste-symbolic","Paste into terminal",lambda *_:self.term.paste_clipboard() if self.term else None)
+        action("window-new-symbolic","Open external terminal",self.open_external)
+        action("pan-down-symbolic","Collapse terminal",lambda *_:owner.set_terminal_visible(False))
+        self.append(header)
+        self.term=None
+        if Vte:
+            self.term=Vte.Terminal()
+            self.term.set_scrollback_lines(5000)
+            self.term.set_mouse_autohide(True)
+            self.term.set_vexpand(True);self.term.set_hexpand(True)
+            self.term.connect("child-exited",self.exited)
+            keys=Gtk.EventControllerKey.new();keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            keys.connect("key-pressed",self.keypress);self.term.add_controller(keys)
+            sc=Gtk.ScrolledWindow();sc.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC)
+            sc.set_min_content_height(225);sc.set_child(self.term);self.append(sc)
+        else:
+            msg=Gtk.Label(label="Native VTE bindings unavailable. Use the external terminal button.",wrap=True,xalign=0)
+            self.append(msg);self.start.set_sensitive(False);self.copy.set_sensitive(False);self.paste.set_sensitive(False)
+        self.update_title()
+    def keypress(self,_keys,key,_code,mods):
+        mask=Gdk.ModifierType.CONTROL_MASK|Gdk.ModifierType.SHIFT_MASK
+        if mods&mask==mask:
+            if key in (Gdk.KEY_C,Gdk.KEY_c):self.term.copy_clipboard_format(Vte.Format.TEXT);return True
+            if key in (Gdk.KEY_V,Gdk.KEY_v):self.term.paste_clipboard();return True
+        return False
+    def open_external(self,*_):
+        try:self.owner.terminal(cwd=self.project)
+        except Exception as e:self.owner.set_status(str(e))
+    def set_project(self,path):
+        self.project=Path(path);self.update_title()
+    def update_title(self):
+        if self.shell_project and (self.pid or self.starting):
+            suffix=" · previous workspace (exit, then start new shell)" if self.shell_project!=self.project else ""
+            text="Terminal · "+str(self.shell_project)+suffix
+        else:text="Terminal · "+str(self.project)+" · shell stopped"
+        self.title.set_text(text);self.title.set_tooltip_text(text+"\nLocal user shell; separate from Codex permissions.")
+    def show_shell(self):
+        if self.term and not self.pid and not self.starting:self.spawn()
+        if self.term:self.term.grab_focus()
+    def spawn(self):
+        if not self.term or self.starting or self.pid:return
+        self.starting=True;self.shell_project=self.project;self.cancel=Gio.Cancellable()
+        self.start.set_sensitive(False);self.update_title()
+        shell=os.environ.get("SHELL") or "/bin/bash"
+        if not os.path.isabs(shell) or not os.access(shell,os.X_OK):shell="/bin/bash"
+        def done(_terminal,pid,error,*_data):
+            self.starting=False;self.cancel=None
+            if error or pid<=0:
+                self.pid=None;self.start.set_sensitive(True)
+                self.title.set_text("Terminal could not start: "+str(error))
+                return
+            self.pid=pid;self.update_title()
+        try:
+            self.term.spawn_async(Vte.PtyFlags.DEFAULT,str(self.shell_project),[shell],None,
+                                  GLib.SpawnFlags.DEFAULT,None,None,5000,self.cancel,done,None)
+        except Exception as e:
+            self.starting=False;self.cancel=None;self.start.set_sensitive(True)
+            self.title.set_text("Terminal could not start: "+str(e))
+    def exited(self,_term,_status):
+        self.pid=None;self.update_title();self.start.set_sensitive(True)
+    def close(self):
+        if self.cancel:self.cancel.cancel()

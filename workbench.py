@@ -15,11 +15,12 @@ from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
 from catalog import STARTER, discover
 from model_catalog import normalize_models, preferred_model, selected_options
 from inspector_views import FileExplorer, GitInspector
+from terminal_panel import TerminalPanel
 from chat_markdown import configure_markdown, insert_markdown
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.1.6"
+VERSION = "0.1.8"
 HOME = Path.home()
 PROJECTS = HOME / "Workspace/Projects"
 STATE = DATA / "workspaces.json"
@@ -42,6 +43,8 @@ textview.prompt-input, textview.prompt-input text { background-color: transparen
 
 .command { font-family: monospace; font-size: 12px; font-weight: 600; }
 .transcript { padding: 12px; }
+.terminal-drawer { background: @sidebar_bg_color; padding: 4px 10px 6px; }
+.session-tools button { min-width: 0; padding: 4px; }
 .brand { color: @accent_color; font-weight: 700; }
 """
 def label(text="", css=None, wrap=False):
@@ -92,6 +95,7 @@ class Workbench(Adw.ApplicationWindow):
         self.auth_generation = 0
         self.projects = []
         self.project = HOME
+        self.workspace_selected=False;self.setup_window=None;self.setup_update=None
         self.catalog = list(STARTER)
         self.models=[]
         self.efforts=[]
@@ -102,11 +106,13 @@ class Workbench(Adw.ApplicationWindow):
         self.active_approval_policy="never"
         self.active_sandbox_mode="read-only"
         self.session_data = []
+        self.session_generation=0;self.session_cursor=None
         self.build()
         self.connect("close-request", self.quit_client)
         self.load_projects()
         self.refresh_reference()
         self.check_cli(connect_after=True)
+        self.git_poll=GLib.timeout_add_seconds(8,self.poll_git)
 
     def build(self):
         root = box(spacing=0)
@@ -117,9 +123,7 @@ class Workbench(Adw.ApplicationWindow):
         self.left_toggle=Gtk.ToggleButton(icon_name="sidebar-show-symbolic")
         self.left_toggle.set_tooltip_text("Toggle workspace drawer (Ctrl+B)")
         head.pack_start(self.left_toggle)
-        head.pack_start(button("Getting Started", self.open_wizard, "Install, sign in and verify Codex"))
-        self.connect_btn = button("Connect Codex", self.connect_codex, "Connect to local app-server")
-        head.pack_end(self.connect_btn)
+        head.pack_start(button("Getting Started", self.open_wizard, "Choose workspace, install, sign in and connect"))
         head.pack_end(button("", self.open_docs, "Official Codex commands", "help-browser-symbolic"))
         self.right_toggle=Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic")
         self.right_toggle.set_tooltip_text("Toggle inspector drawer (Ctrl+Shift+B)")
@@ -142,16 +146,33 @@ class Workbench(Adw.ApplicationWindow):
         self.project_list.add_css_class("navigation-sidebar")
         self.project_list.connect("row-selected",self.select_project)
         side.append(scroll(self.project_list))
-        row = box(Gtk.Orientation.HORIZONTAL)
+        row = box(Gtk.Orientation.HORIZONTAL,spacing=3)
+        row.add_css_class("session-tools")
         h=label("SESSIONS","section-label");h.set_hexpand(True);row.append(h)
-        row.append(button("", self.refresh_sessions, "Refresh saved sessions", "view-refresh-symbolic"))
+        self.new_btn=button("",self.new_session,"New session","list-add-symbolic")
+        self.new_btn.add_css_class("flat");row.append(self.new_btn)
+        refresh=button("",self.refresh_sessions,"Refresh sessions","view-refresh-symbolic")
+        refresh.add_css_class("flat");row.append(refresh)
+        self.archived_toggle=Gtk.ToggleButton(icon_name="folder-download-symbolic",tooltip_text="Show archived sessions")
+        self.archived_toggle.add_css_class("flat");self.archived_toggle.connect("toggled",lambda *_:self.refresh_sessions());row.append(self.archived_toggle)
         side.append(row)
+        self.session_search=Gtk.SearchEntry(placeholder_text="Search sessions")
+        self.session_search.connect("search-changed",lambda *_:self.refresh_sessions())
+        side.append(self.session_search)
         self.session_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self.session_list.add_css_class("navigation-sidebar")
         self.session_list.connect("row-activated", self.resume_session)
+        self.session_list.connect("row-selected",lambda *_:self.update_session_actions())
         side.append(scroll(self.session_list))
-        self.new_btn=button("New session",self.new_session,"Start a new session with the selected sandbox and approval policy")
-        side.append(self.new_btn)
+        session_tools=box(Gtk.Orientation.HORIZONTAL,spacing=3)
+        session_tools.add_css_class("session-tools")
+        self.session_rename=button("",self.rename_session,"Rename selected session","document-edit-symbolic")
+        self.session_archive=button("",self.archive_session,"Archive or restore selected session","folder-download-symbolic")
+        self.session_more=button("",lambda *_:self.refresh_sessions(more=True),"Load more matching sessions","view-more-symbolic")
+        for b in (self.session_rename,self.session_archive,self.session_more):
+            b.add_css_class("flat");session_tools.append(b)
+        self.session_hint=label("","dim-label");self.session_hint.set_hexpand(True);self.session_hint.set_ellipsize(3)
+        session_tools.append(self.session_hint);side.append(session_tools)
         self.right_drawer=Adw.OverlaySplitView()
         self.right_drawer.set_sidebar_position(Gtk.PackType.END)
         self.right_drawer.set_min_sidebar_width(340)
@@ -234,8 +255,6 @@ class Workbench(Adw.ApplicationWindow):
         self.mode.set_hexpand(True)
         self.mode.set_ellipsize(3)
         ctr.append(self.mode)
-        terminal_btn=button("",self.open_terminal,"Open terminal in selected workspace","utilities-terminal-symbolic")
-        terminal_btn.add_css_class("flat");ctr.append(terminal_btn)
         self.stop_btn=button("",self.stop_turn,"Stop the current turn","media-playback-stop-symbolic")
         self.stop_btn.add_css_class("flat");ctr.append(self.stop_btn)
         self.send_btn=button("",self.send_prompt,"Send message (Ctrl+Enter)","go-up-symbolic")
@@ -283,9 +302,25 @@ class Workbench(Adw.ApplicationWindow):
         self.approval_page=self.tabs.add_titled(approval_panel,"approvals","Approvals")
         self.approval_page.set_icon_name("security-high-symbolic")
         self.tabs.set_visible_child_name("reference")
+        self.terminal_panel=TerminalPanel(self)
+        self.terminal_drawer=Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP,transition_duration=180)
+        self.terminal_drawer.set_child(self.terminal_panel)
+        self.terminal_drawer.set_vexpand(False);self.terminal_drawer.set_visible(False)
+        self.terminal_drawer.connect("notify::child-revealed",self.terminal_reveal_finished)
+        root.append(self.terminal_drawer)
+        self.tabs.connect("notify::visible-child-name",lambda *_:self.poll_git_once())
         self.configure_drawers()
-        foot=box(Gtk.Orientation.HORIZONTAL);foot.add_css_class("statusbar")
-        self.status=label("Not connected");self.status.set_hexpand(True);foot.append(self.status)
+        foot=box(Gtk.Orientation.HORIZONTAL,spacing=8);foot.add_css_class("statusbar")
+        self.terminal_toggle=Gtk.ToggleButton(tooltip_text="Toggle terminal drawer (Ctrl+grave)")
+        self.terminal_toggle.add_css_class("flat")
+        term_control=box(Gtk.Orientation.HORIZONTAL,spacing=4)
+        term_control.append(Gtk.Image.new_from_icon_name("utilities-terminal-symbolic"))
+        term_control.append(label("Terminal"))
+        self.terminal_chevron=Gtk.Image.new_from_icon_name("pan-up-symbolic");term_control.append(self.terminal_chevron)
+        self.terminal_toggle.set_child(term_control)
+        self.terminal_toggle.connect("toggled",lambda b:self.set_terminal_visible(b.get_active()))
+        foot.append(self.terminal_toggle)
+        self.status=label("Not connected");self.status.set_hexpand(True);self.status.set_ellipsize(3);foot.append(self.status)
         foot.append(label("Codex Workbench "+VERSION,"dim-label"));root.append(foot)
         self.say("Welcome to Codex Workbench", "Choose a workspace and connect your local Codex CLI. The reference library works offline.")
         self.permissions_changed()
@@ -317,6 +352,31 @@ class Workbench(Adw.ApplicationWindow):
         except OSError:
             pass
 
+    def set_terminal_visible(self,visible):
+        if visible and not self.workspace_selected:
+            self.set_status("Choose a workspace first in Getting Started");return
+        if visible:self.terminal_drawer.set_visible(True)
+        self.terminal_drawer.set_reveal_child(visible)
+        if not visible and not self.terminal_drawer.get_child_revealed():self.terminal_drawer.set_visible(False)
+        self.terminal_chevron.set_from_icon_name("pan-down-symbolic" if visible else "pan-up-symbolic")
+        if self.terminal_toggle.get_active()!=visible:self.terminal_toggle.set_active(visible)
+        if visible:self.terminal_panel.show_shell()
+
+    def terminal_reveal_finished(self,*_):
+        if not self.terminal_drawer.get_reveal_child() and not self.terminal_drawer.get_child_revealed():
+            self.terminal_drawer.set_visible(False)
+
+    def toggle_terminal_drawer(self):
+        self.set_terminal_visible(not self.terminal_drawer.get_reveal_child())
+
+    def poll_git_once(self):
+        if self.right_drawer.get_show_sidebar() and self.tabs.get_visible_child_name()=="git":
+            self.git_inspector.refresh(quiet=True)
+
+    def poll_git(self):
+        self.poll_git_once()
+        return True
+
     def toggle_workspace_drawer(self):
         self.left_drawer.set_show_sidebar(not self.left_drawer.get_show_sidebar())
 
@@ -329,21 +389,26 @@ class Workbench(Adw.ApplicationWindow):
         self.ref_search.grab_focus()
 
     def update_controls(self):
-        self.connect_btn.set_sensitive(not self.ready and self.rpc is None and self.auth_state == "authenticated")
-        self.new_btn.set_sensitive(self.ready and not self.busy)
+        git_busy=bool(getattr(self,"git_inspector",None) and self.git_inspector.operation)
+        available=self.ready and self.workspace_selected and not self.busy and not git_busy
+        self.new_btn.set_sensitive(available)
         prompt_buffer=self.prompt.get_buffer()
         has_text=bool(prompt_buffer.get_text(prompt_buffer.get_start_iter(),prompt_buffer.get_end_iter(),False).strip())
-        self.send_btn.set_sensitive(self.ready and not self.busy and has_text)
+        self.send_btn.set_sensitive(available and has_text)
         self.send_btn.set_visible(not self.busy)
         self.stop_btn.set_sensitive(self.busy and bool(self.turn_id))
         self.stop_btn.set_visible(self.busy)
         self.settings_btn.set_sensitive(not self.busy)
-        self.project_list.set_sensitive(not self.busy)
-        self.session_list.set_sensitive(not self.busy)
+        self.project_list.set_sensitive(not self.busy and not git_busy)
+        self.session_list.set_sensitive(not self.busy and not git_busy)
+        self.update_session_actions()
+        if getattr(self,"git_inspector",None):self.git_inspector.update_actions()
         self.model_dropdown.set_sensitive(self.ready and not self.busy and bool(self.models))
         self.effort_dropdown.set_sensitive(self.ready and not self.busy and bool(self.efforts))
         self.sandbox_dropdown.set_sensitive(not self.busy)
         self.approval_dropdown.set_sensitive(not self.busy)
+        self.terminal_toggle.set_sensitive(self.workspace_selected)
+        if self.setup_update:self.setup_update()
 
     def prompt_changed(self,buffer):
         self.prompt_placeholder.set_visible(buffer.get_char_count()==0)
@@ -542,7 +607,7 @@ class Workbench(Adw.ApplicationWindow):
         end=self.buffer.get_end_iter()
         self.buffer.insert_with_tags_by_name(end,who+"\n","speaker")
         if who in ("Codex","You"):
-            insert_markdown(self.buffer,self.buffer.get_end_iter(),message)
+            insert_markdown(self.buffer,self.buffer.get_end_iter(),message,self.transcript)
         else:
             self.buffer.insert(self.buffer.get_end_iter(),message)
         self.append_text("\n\n")
@@ -577,7 +642,7 @@ class Workbench(Adw.ApplicationWindow):
         start,stop,parts=segment
         text=message if isinstance(message,str) else "".join(parts)
         self.buffer.delete(self.buffer.get_iter_at_mark(start),self.buffer.get_iter_at_mark(stop))
-        insert_markdown(self.buffer,self.buffer.get_iter_at_mark(start),text)
+        insert_markdown(self.buffer,self.buffer.get_iter_at_mark(start),text,self.transcript)
         self.buffer.delete_mark(start);self.buffer.delete_mark(stop)
         self.scroll_transcript()
 
@@ -595,7 +660,7 @@ class Workbench(Adw.ApplicationWindow):
         self.activity.scroll_to_iter(buf.get_end_iter(),0.0,False,0,0)
 
     def set_status(self,text):
-        self.status.set_text(text)
+        self.status.set_text(text);self.status.set_tooltip_text(text)
 
     def check_cli(self, connect_after=False):
         self.executable=locate_codex()
@@ -642,16 +707,33 @@ class Workbench(Adw.ApplicationWindow):
         threading.Thread(target=work,daemon=True).start()
 
     def load_projects(self):
-        paths=[]
+        paths=[];saved=None
         if PROJECTS.is_dir():
-            paths.extend(p for p in sorted(PROJECTS.iterdir()) if safe_project(p))
+            paths.extend(p.resolve() for p in sorted(PROJECTS.iterdir()) if safe_project(p))
         try:
-            paths.extend(Path(p) for p in json.loads(STATE.read_text()).get("projects",[]) if Path(p).is_dir())
-        except (OSError, ValueError, TypeError):
-            pass
-        self.projects=list(dict.fromkeys(paths)) or [HOME]
+            state=json.loads(STATE.read_text())
+            paths.extend(Path(p).resolve() for p in state.get("projects",[]) if Path(p).is_dir())
+            if state.get("selected_project"):saved=Path(state["selected_project"]).resolve()
+        except (OSError,ValueError,TypeError,AttributeError):pass
+        self.projects=list(dict.fromkeys(paths))
         self.draw_projects()
-        self.project_list.select_row(self.project_list.get_row_at_index(0))
+        if self.projects:
+            index=self.projects.index(saved) if saved in self.projects else 0
+            self.project_list.select_row(self.project_list.get_row_at_index(index))
+        else:
+            self.project_title.set_text("Choose a workspace");self.project_path.set_text("No workspace selected")
+            self.reset_transcript()
+            self.say("Welcome to Codex Workbench","Choose or create a local project folder in Getting Started. Codex sessions need an explicit workspace.")
+            self.update_controls()
+
+    def persist_projects(self):
+        try:
+            STATE.parent.mkdir(parents=True,exist_ok=True)
+            temp=STATE.with_name(STATE.name+".tmp")
+            temp.write_text(json.dumps({"projects":[str(p) for p in self.projects],
+                          "selected_project":str(self.project) if self.workspace_selected else None},indent=2))
+            temp.replace(STATE)
+        except OSError as e:self.set_status("Could not save workspace selection: "+str(e))
 
     def draw_projects(self):
         clear_list(self.project_list)
@@ -661,32 +743,43 @@ class Workbench(Adw.ApplicationWindow):
             r.append(Gtk.Image.new_from_icon_name("folder-symbolic"))
             n=label(p.name);n.set_ellipsize(3);n.set_hexpand(True);r.append(n);w.set_tooltip_text(str(p));w.set_child(r);self.project_list.append(w)
 
-    def add_project(self,*_):
-        chooser=Gtk.FileChooserNative(title="Open workspace",transient_for=self,action=Gtk.FileChooserAction.SELECT_FOLDER,accept_label="Open")
+    def add_project(self,*_,parent=None,on_selected=None):
+        if self.busy or self.git_inspector.operation:return
+        chooser=Gtk.FileChooserNative(title="Choose or create workspace",transient_for=parent or self,
+                    action=Gtk.FileChooserAction.SELECT_FOLDER,accept_label="Select workspace")
+        chooser.set_create_folders(True)
+        if self.workspace_selected:chooser.set_current_folder(Gio.File.new_for_path(str(self.project)))
+        elif PROJECTS.is_dir():chooser.set_current_folder(Gio.File.new_for_path(str(PROJECTS)))
         def response(dialog,result):
             if result==Gtk.ResponseType.ACCEPT:
-                path=Path(dialog.get_file().get_path()).resolve()
-                if path not in self.projects:
-                    self.projects.append(path);DATA.mkdir(parents=True,exist_ok=True)
-                    STATE.write_text(json.dumps({"projects":[str(p) for p in self.projects]},indent=2))
-                    self.draw_projects()
-                self.project_list.select_row(self.project_list.get_row_at_index(self.projects.index(path)))
+                selected=dialog.get_file()
+                value=selected.get_path() if selected else None
+                if value and Path(value).is_dir():
+                    path=Path(value).resolve()
+                    if path not in self.projects:
+                        self.projects.append(path);self.draw_projects()
+                    self.project_list.select_row(self.project_list.get_row_at_index(self.projects.index(path)))
+                    if on_selected:on_selected()
+                else:self.set_status("Choose an existing local folder or create one in the chooser.")
             dialog.destroy()
         chooser.connect("response",response);chooser.show()
 
     def select_project(self,_,row):
-        if not row: return
-        self.project=row.path;self.thread_id=None;self.turn_id=None
+        if not row:return
+        if self.workspace_selected and row.path==self.project:return
+        self.project=row.path;self.workspace_selected=True;self.thread_id=None;self.turn_id=None
         self.reset_permissions()
         self.clear_turn_reviews()
         self.project_title.set_text(self.project.name)
         self.project_path.set_text(str(self.project))
         self.reset_transcript()
         self.say("Workspace ready", "Start a new session or select a saved conversation.")
-        self.file_explorer.set_root(self.project);self.refresh_git();self.refresh_sessions()
+        self.file_explorer.set_root(self.project);self.terminal_panel.set_project(self.project)
+        self.session_data=[];self.session_cursor=None;self.render_sessions()
+        self.persist_projects();self.refresh_git();self.refresh_sessions();self.update_controls()
 
     def refresh_git(self,*_):
-        self.git_inspector.set_workspace(self.project)
+        if self.workspace_selected:self.git_inspector.set_workspace(self.project)
 
     def refresh_reference(self):
         clear_list(self.ref_list)
@@ -719,9 +812,9 @@ class Workbench(Adw.ApplicationWindow):
     def request(self,method,params,callback):
         if not self.rpc:return
         try:
-            ident=self.rpc.request(method,params);self.pending[ident]=callback
+            ident=self.rpc.request(method,params);self.pending[ident]=callback;return ident
         except Exception as e:
-            self.set_status(str(e))
+            self.set_status(str(e));return None
 
     def connect_codex(self,*_):
         if self.rpc or not self.executable or self.auth_state!="authenticated":return
@@ -747,22 +840,93 @@ class Workbench(Adw.ApplicationWindow):
         self.set_status("App-server disconnected");self.update_controls()
         return False
 
-    def refresh_sessions(self,*_):
-        if not self.ready:return
-        cwd=str(self.project)
+    def update_session_actions(self):
+        if not hasattr(self,"session_rename"):return
+        active=bool(self.ready and self.workspace_selected and not self.busy and not (getattr(self,"git_inspector",None) and self.git_inspector.operation))
+        selected=bool(self.session_list.get_selected_row())
+        archived=self.archived_toggle.get_active()
+        self.session_rename.set_sensitive(active and selected and not archived)
+        self.session_archive.set_sensitive(active and selected)
+        self.session_archive.set_tooltip_text("Restore selected session" if archived else "Archive selected session")
+        self.session_archive.set_icon_name("edit-undo-symbolic" if archived else "folder-download-symbolic")
+        self.session_more.set_visible(bool(self.session_cursor))
+        self.session_more.set_sensitive(active and bool(self.session_cursor))
+        self.session_search.set_sensitive(active);self.archived_toggle.set_sensitive(active)
+        self.session_hint.set_text(("Archived" if archived else "Active")+" · "+str(len(self.session_data)))
+
+    def render_sessions(self):
+        prior=self.session_list.get_selected_row()
+        selected=prior.thread["id"] if prior else self.thread_id
+        clear_list(self.session_list)
+        chosen=None
+        for thread in self.session_data:
+            row=Gtk.ListBoxRow();row.thread=thread
+            title=thread.get("name") or thread.get("preview") or "Untitled session"
+            t=label(title[:120],wrap=True);t.set_tooltip_text(title)
+            t.set_margin_top(6);t.set_margin_bottom(6);t.set_margin_start(8);t.set_margin_end(8)
+            row.set_child(t);self.session_list.append(row)
+            if thread.get("id")==selected:chosen=row
+        if chosen:self.session_list.select_row(chosen)
+        self.update_session_actions()
+
+    def refresh_sessions(self,*_,more=False):
+        if not self.ready or not self.workspace_selected:return
+        cwd=str(self.project);archived=self.archived_toggle.get_active()
+        self.session_generation+=1;generation=self.session_generation
+        query=self.session_search.get_text().strip()
+        params={"cwd":cwd,"limit":50,"archived":archived,"sourceKinds":["cli","vscode","appServer"]}
+        if query:params["searchTerm"]=query
+        if more and self.session_cursor:params["cursor"]=self.session_cursor
+        else:self.session_cursor=None;self.session_data=[];self.render_sessions()
         def done(result):
-            if cwd!=str(self.project):return
-            clear_list(self.session_list)
+            if generation!=self.session_generation or cwd!=str(self.project):return
+            known={t["id"] for t in self.session_data}
             for thread in result.get("data",[]):
                 if thread.get("cwd") and Path(thread["cwd"])!=Path(cwd):continue
-                row=Gtk.ListBoxRow();row.thread=thread
-                t=label((thread.get("name") or thread.get("preview") or "Untitled session")[:100],wrap=True)
-                t.set_margin_top(9);t.set_margin_bottom(9);t.set_margin_start(9);t.set_margin_end(9)
-                row.set_child(t);self.session_list.append(row)
-        self.request("thread/list",{"cwd":cwd,"limit":50,"sourceKinds":["cli","vscode","appServer"]},done)
+                if thread.get("id") not in known:self.session_data.append(thread);known.add(thread["id"])
+            self.session_cursor=result.get("nextCursor")
+            self.render_sessions()
+        self.request("thread/list",params,done)
+
+    def session_change(self,method,params):
+        if not self.ready or self.busy:return
+        self.busy=True;self.update_controls()
+        def done(_result):
+            if method=="thread/archive" and self.thread_id==params["threadId"]:
+                self.thread_id=None;self.turn_id=None;self.reset_transcript()
+                self.say("Session archived","Start a new session or restore it from archived sessions.")
+            self.busy=False;self.update_controls();self.refresh_sessions()
+        if self.request(method,params,done) is None:self.busy=False;self.update_controls()
+
+    def rename_session(self,*_):
+        row=self.session_list.get_selected_row()
+        if not row or self.archived_toggle.get_active() or self.busy:return
+        ident=row.thread["id"]
+        dialog=Adw.MessageDialog(transient_for=self,heading="Rename session")
+        entry=Gtk.Entry(text=row.thread.get("name") or "",placeholder_text="Session name")
+        dialog.set_extra_child(entry)
+        dialog.add_response("cancel","Cancel");dialog.add_response("rename","Rename")
+        dialog.set_response_appearance("rename",Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_close_response("cancel");dialog.set_default_response("cancel")
+        dialog.set_response_enabled("rename",bool(entry.get_text().strip()))
+        entry.connect("changed",lambda *_:dialog.set_response_enabled("rename",bool(entry.get_text().strip())))
+        dialog.connect("response",lambda _d,r:self.session_change("thread/name/set",{"threadId":ident,"name":entry.get_text().strip()}) if r=="rename" else None)
+        dialog.present()
+
+    def archive_session(self,*_):
+        row=self.session_list.get_selected_row()
+        if not row or self.busy:return
+        ident=row.thread["id"];restore=self.archived_toggle.get_active()
+        verb="Restore" if restore else "Archive"
+        title=row.thread.get("name") or row.thread.get("preview") or "Untitled session"
+        dialog=Adw.MessageDialog(transient_for=self,heading=verb+" session?",body=title+"\n\n"+("Return this conversation to active sessions." if restore else "Hide this conversation from active sessions. It can be restored later."))
+        dialog.add_response("cancel","Cancel");dialog.add_response("confirm",verb)
+        dialog.set_default_response("cancel");dialog.set_close_response("cancel")
+        dialog.connect("response",lambda _d,r:self.session_change("thread/unarchive" if restore else "thread/archive",{"threadId":ident}) if r=="confirm" else None)
+        dialog.present()
 
     def new_session(self,*_,after=None):
-        if not self.ready or self.busy:return
+        if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
         self.busy=True;self.update_controls()
         def done(result):
             self.thread_id=result["thread"]["id"];self.busy=False
@@ -777,7 +941,10 @@ class Workbench(Adw.ApplicationWindow):
         self.request("thread/start",params,done)
 
     def resume_session(self,_,row):
-        if not self.ready or self.busy:return
+        if self.archived_toggle.get_active():
+            self.set_status("Restore the archived session before resuming.")
+            return
+        if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
         self.busy=True;self.update_controls()
         def done(result):
             thread=result["thread"];self.thread_id=thread["id"];self.reset_transcript()
@@ -796,7 +963,7 @@ class Workbench(Adw.ApplicationWindow):
         self.request("thread/resume",{"threadId":row.thread["id"],"cwd":str(self.project),"sandbox":sandbox,"approvalPolicy":approval},done)
 
     def send_prompt(self,*_):
-        if not self.ready or self.busy:return
+        if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
         buf=self.prompt.get_buffer();text=buf.get_text(buf.get_start_iter(),buf.get_end_iter(),False).strip()
         if not text:return
         if text.startswith("/"):
@@ -873,7 +1040,7 @@ class Workbench(Adw.ApplicationWindow):
                 if updated:self.render_approvals()
         elif method=="turn/completed":
             self.finish_streams()
-            self.busy=False;self.turn_id=None;self.clear_turn_reviews();self.update_controls();self.refresh_sessions();self.refresh_git()
+            self.busy=False;self.turn_id=None;self.clear_turn_reviews();self.update_controls();self.refresh_sessions();self.refresh_git();self.file_explorer.refresh(preserve=True)
             self.log("Turn completed: "+str(p.get("turn",{}).get("status","unknown")))
         return False
 
@@ -888,102 +1055,114 @@ class Workbench(Adw.ApplicationWindow):
         subprocess.Popen(command,start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 
     def open_terminal(self,*_):
-        try:self.terminal()
-        except Exception as e:self.say("Terminal",str(e))
+        self.toggle_terminal_drawer()
 
     def open_wizard(self,*_):
-        wizard=Gtk.Window(title="Getting Started with Codex",transient_for=self,modal=True,default_width=600,default_height=520)
-        page=box(margin=24,spacing=15);wizard.set_child(page)
-        page.append(label("Set up your local Codex environment","heading",True))
-        page.append(label("Workbench uses the official CLI and your existing Codex sign-in. No credentials are stored by Workbench.",wrap=True))
-        steps=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12);page.append(steps)
-        node=label("",wrap=True);steps.append(node)
-        cli=label("",wrap=True);steps.append(cli)
-        auth=label("3. Sign in, then verify authentication.",wrap=True);steps.append(auth)
-        details=label("",wrap=True);details.set_selectable(True);page.append(details)
-        install=button("Install official Codex CLI",lambda *_:install_cli())
-        login=button("Open Codex sign-in in terminal",lambda *_:login_cli())
-        device_login=button("Sign in with a device code",lambda *_:login_cli(True),"Use another browser or phone to complete authentication")
-        verify=button("Verify installation and sign-in",lambda *_:verify_cli())
-        finish=button("Finish & connect",lambda *_:(wizard.close(),self.check_cli(connect_after=True)))
-        finish.add_css_class("suggested-action")
-        for w in (install,login,device_login,verify,finish):page.append(w)
-        verification_running=False
-        login_polling=False
-        verified=False
+        if self.setup_window:
+            self.setup_window.present();return
+        wizard=Adw.Window(title="Getting Started",transient_for=self,modal=True,default_width=640,default_height=550)
+        self.setup_window=wizard
+        root=box(spacing=0);wizard.set_content(root)
+        header=Adw.HeaderBar();header.set_title_widget(Adw.WindowTitle(title="Getting Started",subtitle="Codex Workbench"));root.append(header)
+        page=box(margin=20,spacing=18)
+        root.append(scroll(page))
+        intro=label("Set up your workspace", "heading",True);page.append(intro)
+        def group(title):
+            g=Adw.PreferencesGroup(title=title);page.append(g);return g
+        def row(g,title):
+            r=Adw.ActionRow(title=title);r.set_subtitle_lines(2);g.add(r);return r
+        def suffix(r,text,cb,tip=None):
+            b=button(text,cb,tip);b.set_valign(Gtk.Align.CENTER);r.add_suffix(b);return b
+        workspace=group("Workspace")
+        folder=row(workspace,"Project folder")
+        choose=suffix(folder,"Choose…",lambda *_:self.add_project(parent=wizard,on_selected=update),
+                      "Choose an existing folder or create a folder in the chooser")
+        prerequisites=group("Codex CLI")
+        node=row(prerequisites,"Node.js and npm")
+        cli=row(prerequisites,"Official Codex CLI")
+        install=suffix(cli,"Install",lambda *_:install_cli())
+        connection=group("Account and connection")
+        account=row(connection,"Codex sign-in")
+        login=suffix(account,"Sign in",lambda *_:login_cli(False))
+        device_login=suffix(account,"Device code",lambda *_:login_cli(True),"Sign in from another browser or device")
+        service=row(connection,"Local app-server")
+        verify=suffix(service,"Refresh",lambda *_:self.check_cli(connect_after=True))
+        details=label("","dim-label",True);page.append(details)
+        footer=box(Gtk.Orientation.HORIZONTAL,margin=12)
+        footer.append(label("Uses your existing CLI authentication.","dim-label",True))
+        spacer=Gtk.Box(hexpand=True);footer.append(spacer)
+        finish=button("Finish",lambda *_:finish_setup());finish.add_css_class("suggested-action");footer.append(finish);root.append(footer)
+        installing=False;login_polling=False;finish_requested=False
+        def closed(*_):
+            self.setup_window=None;self.setup_update=None
+            return False
+        wizard.connect("close-request",closed)
         def update():
-            executable=locate_codex()
-            node.set_text("1. Node.js and npm: "+("available" if shutil.which("node") and shutil.which("npm") else "missing; install prerequisites using official instructions."))
-            cli.set_text("2. Codex CLI: "+(executable or "not installed. Install into your personal app-data folder; no sudo required."))
-            install.set_sensitive(not executable and bool(shutil.which("npm") and shutil.which("node")))
-            login.set_sensitive(bool(executable));device_login.set_sensitive(bool(executable));verify.set_sensitive(bool(executable) and not verification_running)
+            if self.setup_window is not wizard:return
+            exe=locate_codex()
+            has_node=bool(shutil.which("npm") and shutil.which("node"))
+            folder.set_subtitle(str(self.project) if self.workspace_selected else "Choose or create a local project folder.")
+            choose.set_sensitive(not self.busy and not self.git_inspector.operation)
+            node.set_subtitle("Available" if has_node else "Required for user-local npm installation.")
+            cli.set_subtitle("Installed · "+str(exe) if exe else "Not installed; install locally without administrator access.")
+            cli.set_tooltip_text(str(exe) if exe else None)
+            install.set_sensitive(not exe and has_node and not installing)
+            auth={"unknown":"Not checked","missing":"Install Codex first","checking":"Checking authentication…",
+                  "authenticated":"Signed in","signed_out":"Not signed in","error":"Could not verify sign-in"}
+            account.set_subtitle(auth.get(self.auth_state,"Not checked"))
+            login.set_sensitive(bool(exe) and not self.ready and not installing and self.auth_state!="authenticated")
+            device_login.set_sensitive(login.get_sensitive())
+            service.set_subtitle("Connected" if self.ready else "Connecting…" if self.rpc else "Not connected")
+            verify.set_sensitive(bool(exe) and not installing and self.auth_state!="checking" and not self.rpc)
+            finish.set_label("Open Workbench" if self.ready else "Connect & open")
+            finish.set_sensitive(self.workspace_selected and (self.ready or (self.auth_state=="authenticated" and self.rpc is None)))
+            if finish_requested and self.ready and self.workspace_selected:wizard.close()
+        def finish_setup():
+            nonlocal finish_requested
+            if not self.workspace_selected:return
+            if self.ready:wizard.close()
+            elif self.auth_state=="authenticated":
+                finish_requested=True;self.connect_codex();update()
         def install_cli():
-            install.set_sensitive(False);login.set_sensitive(False);verify.set_sensitive(False);details.set_text("Installing @openai/codex in your user-local directory…")
+            nonlocal installing
+            if installing or locate_codex():return
+            installing=True;details.set_text("Installing official Codex into your user-local app-data directory…");update()
             def work():
                 try:
                     CLI_PREFIX.mkdir(parents=True,exist_ok=True)
                     r=subprocess.run(["npm","install","--prefix",str(CLI_PREFIX),"--no-audit","--no-fund","@openai/codex"],capture_output=True,text=True,timeout=180)
-                    message="Installation complete." if r.returncode==0 else "Installation failed. "+r.stderr[-1500:]
+                    message="Installation complete." if r.returncode==0 else "Installation failed. "+r.stderr[-1000:]
                 except Exception as e:message=str(e)
                 def done():
-                    details.set_text(message);update();self.check_cli();return False
+                    nonlocal installing
+                    installing=False
+                    if self.setup_window is wizard:details.set_text(message);update()
+                    self.check_cli(connect_after=True);return False
                 GLib.idle_add(done)
             threading.Thread(target=work,daemon=True).start()
         def login_cli(device=False):
-            nonlocal login_polling,verified
+            nonlocal login_polling
             exe=locate_codex()
-            if exe:
-                try:
-                    args=[exe,"login"]+(["--device-auth"] if device else [])
-                    self.terminal(args,HOME)
-                    verified=False
-                    details.set_text("Complete sign-in in the terminal or browser. Workbench will detect it automatically.")
-                    if not login_polling:
-                        login_polling=True
-                        GLib.timeout_add_seconds(3,poll_login)
-                except Exception as e:details.set_text(str(e))
+            if not exe:return
+            try:
+                self.terminal([exe,"login"]+(["--device-auth"] if device else []),HOME)
+                details.set_text("Complete sign-in in the terminal or browser. Workbench checks automatically.")
+                if not login_polling:
+                    login_polling=True;GLib.timeout_add_seconds(3,poll_login)
+            except Exception as e:details.set_text(str(e))
         def poll_login():
             nonlocal login_polling
-            if not wizard.get_visible() or verified:
-                login_polling=False
-                return False
-            verify_cli(automatic=True)
+            if self.setup_window is not wizard or self.ready or self.auth_state=="authenticated":
+                login_polling=False;return False
+            if self.auth_state!="checking":self.check_cli(connect_after=True)
             return True
-        def verify_cli(automatic=False):
-            nonlocal verification_running
-            if verification_running or not locate_codex():return
-            verification_running=True
-            verify.set_sensitive(False)
-            if not automatic:details.set_text("Checking version and sign-in…")
-            def work():
-                try:
-                    exe=locate_codex()
-                    version=run([exe,"--version"])
-                    status=run([exe,"login","status"])
-                    success=status.returncode==0
-                    result=version.stdout.strip()+"\n"+("Authenticated. Choose Finish & connect." if success else "Not signed in. Complete Codex login first.")
-                except Exception as e:
-                    success=False
-                    result="Could not check Codex authentication."
-                def done():
-                    nonlocal verification_running,verified
-                    verification_running=False
-                    verified=success
-                    if wizard.get_visible():
-                        if success:
-                            auth.set_text("3. Authentication verified ✓")
-                        else:
-                            auth.set_text("3. Waiting for Codex sign-in.")
-                        if success or not automatic:details.set_text(result)
-                        update()
-                        self.check_cli()
-                    return False
-                GLib.idle_add(done)
-            threading.Thread(target=work,daemon=True).start()
+        self.setup_update=update
         update();wizard.present()
-        if locate_codex():verify_cli()
+        if not self.ready and self.auth_state!="checking":self.check_cli(connect_after=True)
 
     def quit_client(self,*_):
+        if getattr(self,"git_poll",0):GLib.source_remove(self.git_poll);self.git_poll=0
+        self.file_explorer.stop_monitors();self.terminal_panel.close()
         if self.rpc:self.rpc.close()
         return False
 
@@ -995,12 +1174,14 @@ class Application(Adw.Application):
         provider=Gtk.CssProvider();provider.load_from_data(CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),provider,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         window=Workbench(self);window.present()
+        if not window.workspace_selected and not self.smoke:window.open_wizard()
         action=Gio.SimpleAction.new("reference",None)
         action.connect("activate",lambda *_:window.open_reference())
         self.add_action(action);self.set_accels_for_action("app.reference",["<Control>k"])
         for name,shortcut,callback in (
             ("toggle-workspaces","<Control>b",window.toggle_workspace_drawer),
             ("toggle-inspector","<Control><Shift>b",window.toggle_inspector_drawer),
+            ("toggle-terminal","<Control>grave",window.toggle_terminal_drawer),
         ):
             action=Gio.SimpleAction.new(name,None)
             action.connect("activate",lambda *_,cb=callback:cb())

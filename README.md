@@ -1,28 +1,38 @@
-# Codex Workbench 0.1.6
+# Codex Workbench 0.1.8
 
-A local native Ubuntu client using Python 3, GTK4, Libadwaita and Codex app-server.
-Run: `/usr/bin/python3 workbench.py`
+A native Ubuntu desktop client using Python 3, GTK4, Libadwaita, VTE and Codex app-server.
+
+Run: \`/usr/bin/python3 workbench.py\`
 
 ## Getting started
 
-Use Getting Started to detect the official CLI, install it in your user-local app-data directory, and sign in through Ptyxis or device code. Workbench checks login status automatically and connects at startup when already authenticated; Finish & connect refreshes the connection. The application does not read or store secrets; it uses the existing CLI authentication.
+Open **Getting Started** to choose an existing local project directory or create one in the native folder chooser, detect/install the official CLI (user-local npm installation), sign in through your existing terminal/browser or device code, and connect. Existing authenticated installations connect automatically. Workbench remembers your selected workspace; without one, conversations and the integrated terminal are disabled. Workbench uses existing CLI authentication and does not store credentials.
 
-## Implemented in 0.1
+The integrated terminal uses GTK4 VTE (\`gir1.2-vte-3.91\` and \`libvte-2.91-gtk4-0\`). On Ubuntu, Workbench supports system bindings or matching typelibs in \`$XDG_DATA_HOME/codex-workbench/typelibs\` (default \`~/.local/share/codex-workbench/typelibs\`). If they are unavailable, use the external Ptyxis terminal. Markdown uses markdown-it-py, and syntax highlighting uses Pygments where available (plain-text/code fallback otherwise).
 
-- Auto-discover project folders under ~/Workspace/Projects, open additional folders and persist them.
-- Native workspace navigator, conversation surface and file explorer, Git diff inspector and activity panels. Compact composer with expandable turn-settings popover, visible permission summary, growing input and Ctrl+Enter to send. Independent animated workspace and inspector drawers remember visibility across launches. Ctrl+B toggles workspaces; Ctrl+Shift+B toggles inspector; Ctrl+K opens command search.
-- Compact searchable offline starter reference with tooltip-only descriptions, status, copy buttons, and a scan of installed CLI help (up to 50 command nodes).
-- Local app-server client: initialize, list, start and resume conversations, turn events and interrupt. Model and reasoning-effort pickers query the authenticated app-server catalog and apply supported choices to the next turn.
-- Read-only (default) or workspace-write sandbox, with Never ask (default), On request and Untrusted approval policies. Workspace-write enables workspace and standard temporary writes; network is restricted by default. Explicit one-time command/file/network reviews appear in the inspector approval queue; incomplete or broad grants are declined. Configured tools/MCP may have separate capabilities and their own access controls.
-- Lazy expandable workspace file tree with hidden-file toggle, bounded text previews, copy relative path and larger preview windows. Read-only Git status and color-coded staged/working-tree unified diffs, including untracked files.
-- Native Markdown conversation styling using the system markdown-it-py parser (plain text fallback if unavailable). Completed and resumed messages are formatted; streaming remains plain text until the message completes. Links are displayed as text and images are not downloaded.
-- External Ptyxis terminal scoped to the selected project.
-- Getting Started wizard, explicit user-local npm install, terminal login and verification.
+## Implemented
+
+- Auto-discover folders under \`~/Workspace/Projects\`, choose additional project folders, and remember the active workspace. Independent animated workspace and inspector drawers.
+- Compact composer with expandable turn settings, visible permission summary, and Ctrl+Enter to send. Ctrl+B toggles workspaces; Ctrl+Shift+B toggles inspector; Ctrl+K opens command search.
+- Bottom terminal drawer: click **Terminal** in the status bar or Ctrl+grave. A real local PTY shell starts in the selected workspace. Collapsing reclaims the layout without stopping the shell. Switching workspaces preserves the existing shell rather than interrupting jobs; exit it and start another to use the new workspace. Terminal commands are user-operated and not subject to Codex sandbox permissions.
+- Searchable, compact CLI reference with hover descriptions, copy buttons, and installed CLI help discovery (bounded).
+- Native Markdown formatting for completed and resumed messages; fenced code has language-based syntax colouring (Pygments), copy buttons, and selectable text. Live deltas remain plain until completed. Links remain text; no external resources loaded.
+- Lazy file tree with hidden-file toggle, bounded text previews, copy paths and enlarged preview. Live updates monitor the workspace root and expanded/visited directories (up to 128 monitors); manual refresh available.
+- Git inspector with colour-coded working-tree/staged unified diffs and untracked-file previews. Auto-refresh on watched file changes/turn completion and periodic polling when Git is visible. Stage and unstage selected paths only. Commit requires a review of all staged files in the repository and an explicit message; push requires a remote and reviewed branch/commit, never force-pushes or pushes tags/submodules. Git uses the user's normal identity, credentials, hooks and configuration. Git actions are human-operated, separate from the Codex sandbox.
+- Local app-server initialize, list, start and resume conversations, turn events and interrupt. Search sessions by server-provided title, page through results, rename, archive and restore. Archived sessions must be restored before resuming.
+- Model and reasoning-effort pickers use the authenticated app-server catalog. Read-only / Never ask by default; workspace-write, On request and Untrusted options. Explicit one-time command/file/network reviews; incomplete or broad grants declined.
 
 ## Limitations
 
-- Slash commands are reference-only in this GUI; execute in CLI terminal. No complete slash metadata discovery, and some examples may vary by version.
-- CLI help scanning is bounded and best-effort; help formatting varies across versions.
-- Native app-server integration is implemented against official protocol but requires an installed CLI and authenticated account to validate live turns. One-time approvals only; full access, persistent rules and additional permission-profile grants are not supported. Agent graph, Git staging/commit controls, integrated PTY, full paginated history and command arguments are future phases.
-- Workspace metadata in XDG data dir; Codex CLI itself controls conversation storage and auth.
-- CLI install uses npm registry and network access, explicitly initiated by user. No system-wide installs.
+- Slash commands are reference-only in the GUI; execute them in the terminal. CLI help scanning is bounded and best-effort.
+- File previews, repository status and diff sizes are bounded; file explorer is read-only, not an editor. Live watching is not an unlimited recursive filesystem scan.
+- Commit includes all staged files in the repository, even when a subdirectory is selected; the review shows repository and staged paths. Push requires an existing configured remote and credentials. No branch creation, merge, force-push or Git remote setup UI yet.
+- Session search matches extracted session titles, not full chat content. Session operations use the installed Codex app-server protocol; unsupported CLI versions may reject specific methods.
+- No persistent or broad permissions or full-access sandbox in this GUI. Configured tools/MCP may have their own capabilities and access controls.
+- CLI install via npm is explicitly user-initiated. System prerequisites are not installed by the app.
+
+## Tests
+
+\`/usr/bin/python3 -m unittest -v test_core\` runs offline tests, including Git stage/unstage/commit and push to an isolated temporary **local bare repository** only.
+
+\`/usr/bin/python3 smoke_ui.py\` runs opt-in GTK/VTE smoke checks in a desktop session. It uses temporary workspaces and fake session RPC responses, not the user's live sessions or model usage.

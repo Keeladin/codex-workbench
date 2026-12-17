@@ -4,6 +4,12 @@ try:
 except ImportError:
     MarkdownIt = None
 
+try:
+    from pygments.lexers import get_lexer_by_name
+    from pygments.token import Token
+except ImportError:
+    get_lexer_by_name=None
+
 PARSER=MarkdownIt("commonmark",{"html":False}).enable("table").enable("strikethrough") if MarkdownIt else None
 
 def markdown_runs(message):
@@ -68,8 +74,8 @@ def markdown_runs(message):
             elif kind=="list_item_close":endline()
             elif kind in ("fence","code_block"):
                 endline()
-                if t.info.strip():emit(t.info.strip().split()[0]+"\n","md_code_label")
-                emit(t.content.rstrip("\n")+"\n","md_block");paragraph()
+                emit((t.info.strip().split()[0] if t.info.strip() else "code")+"\n","md_code_label")
+                emit(t.content if t.content.endswith("\n") else t.content+"\n","md_block");paragraph()
             elif kind=="hr":emit("────────────────────────\n","md_rule");paragraph()
             elif kind=="table_open":table=True;add_style("md_table")
             elif kind=="table_close":table=False;remove_style("md_table");paragraph()
@@ -103,8 +109,49 @@ def configure_markdown(buffer):
     buffer.create_tag("md_link_url",scale=0.88)
     buffer.create_tag("md_rule",scale=0.85)
     buffer.create_tag("md_table",family="monospace",scale=0.94)
+    from gi.repository import Adw
+    dark=Adw.StyleManager.get_default().get_dark()
+    palette={"syntax_comment":("#96a1af","#626c76"),"syntax_keyword":("#c6a3ff","#7149a3"),
+             "syntax_string":("#87d99c","#196b39"),"syntax_number":("#f0be85","#995912"),
+             "syntax_function":("#8fc2ff","#235db1"),"syntax_operator":("#e0a0b9","#9a315b")}
+    for name,(night,day) in palette.items():buffer.create_tag(name,foreground=night if dark else day)
 
-def insert_markdown(buffer,position,message):
-    for text,tags in markdown_runs(message):
-        if tags:buffer.insert_with_tags_by_name(position,text,*tags)
+def syntax_runs(text,language):
+    """Use local Pygments lexers only; preserve exact displayed source."""
+    if not get_lexer_by_name or len(text)>200_000:
+        yield text,()
+        return
+    try:lexer=get_lexer_by_name(language)
+    except Exception:
+        yield text,()
+        return
+    for _offset,kind,part in lexer.get_tokens_unprocessed(text):
+        style=None
+        for token,name in ((Token.Comment,"syntax_comment"),(Token.Keyword,"syntax_keyword"),
+                           (Token.String,"syntax_string"),(Token.Number,"syntax_number"),
+                           (Token.Name.Function,"syntax_function"),(Token.Name.Class,"syntax_function"),
+                           (Token.Operator,"syntax_operator")):
+            if kind in token:style=name;break
+        yield part,(style,) if style else ()
+
+def insert_markdown(buffer,position,message,view=None):
+    runs=markdown_runs(message);language="code"
+    for i,(text,tags) in enumerate(runs):
+        if "md_code_label" in tags:
+            language=text.strip()
+            if view is not None and i+1<len(runs) and "md_block" in runs[i+1][1]:
+                from gi.repository import Gtk
+                code=runs[i+1][0]
+                buffer.insert_with_tags_by_name(position,text.rstrip("\n")+"  ",*tags)
+                anchor=buffer.create_child_anchor(position)
+                copy=Gtk.Button(icon_name="edit-copy-symbolic",tooltip_text="Copy code block")
+                copy.add_css_class("flat");copy.set_focus_on_click(False)
+                copy.connect("clicked",lambda b,source=code:b.get_clipboard().set(source))
+                view.add_child_at_anchor(copy,anchor)
+                buffer.insert(position,"\n")
+            else:buffer.insert_with_tags_by_name(position,text,*tags)
+        elif "md_block" in tags:
+            for part,syntax in syntax_runs(text,language):
+                buffer.insert_with_tags_by_name(position,part,*tags,*syntax)
+        elif tags:buffer.insert_with_tags_by_name(position,text,*tags)
         else:buffer.insert(position,text)

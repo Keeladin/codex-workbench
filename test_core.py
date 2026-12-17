@@ -153,5 +153,46 @@ class MarkdownTests(unittest.TestCase):
         self.assertIn("<script>no</script>",plain)
         self.assertNotIn("**Bold**",plain)
 
+class GitActionTests(unittest.TestCase):
+    def test_stage_unstage_commit_and_local_push(self):
+        import subprocess
+        from git_actions import stage,unstage,commit_plan,commit,push_plan,push
+        from workspace_data import git_status
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/"repo";root.mkdir()
+            remote=Path(directory)/"remote.git"
+            def git(*args,cwd=root):
+                return subprocess.run(["git","-C",str(cwd),*args],check=True,capture_output=True).stdout
+            git("init","-b","main")
+            git("config","user.name","Fixture");git("config","user.email","fixture@example.invalid")
+            f=root/"file.txt";f.write_text("first\n")
+            e=git_status(root)[2][0]
+            stage(root,e);self.assertEqual(git_status(root)[2][0].status,"A ")
+            unstage(root,git_status(root)[2][0]);self.assertEqual(git_status(root)[2][0].status,"??")
+            self.assertEqual(f.read_text(),"first\n")
+            stage(root,git_status(root)[2][0])
+            fp,names=commit_plan(root);self.assertEqual(names,["file.txt"])
+            f.write_text("second\n");stage(root,git_status(root)[2][0])
+            with self.assertRaises(RuntimeError):commit(root,"stale",fp)
+            fp,_=commit_plan(root);commit(root,"fixture commit",fp)
+            self.assertEqual(git_status(root)[2],[])
+            git("init","--bare",str(remote),cwd=Path(directory))
+            git("remote","add","fixture",str(remote))
+            branch,head,remotes=push_plan(root)
+            self.assertEqual((branch,remotes),("main",["fixture"]))
+            push(root,"fixture",branch,head)
+            self.assertEqual(git("rev-parse","refs/heads/main",cwd=remote).decode().strip(),head)
+
+class HighlightTests(unittest.TestCase):
+    def test_preserves_code_and_colours_tokens(self):
+        from chat_markdown import syntax_runs,get_lexer_by_name
+        if not get_lexer_by_name:self.skipTest("Pygments unavailable")
+        code="def hello():\n    return 42 # comment\n"
+        runs=list(syntax_runs(code,"python"))
+        self.assertEqual("".join(t for t,_ in runs),code)
+        self.assertTrue(any("syntax_keyword" in tags for _,tags in runs))
+        self.assertTrue(any("syntax_number" in tags for _,tags in runs))
+        self.assertEqual(list(syntax_runs(code,"unknown-language")),[(code,())])
+
 if __name__ == "__main__":
     unittest.main()
