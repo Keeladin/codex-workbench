@@ -1,4 +1,4 @@
-# Install Codex Workbench 1.0.2
+# Install Codex Workbench 1.0.3
 
 ## First supported release
 Ubuntu 26.04 LTS GNOME, tested on Ubuntu 26.04.1 and Codex CLI 0.178.0. Architecture-independent Python package; APT supplies GTK4 (4.22+), Libadwaita (1.9+), GTK4 VTE, Python 3.12+, Git, markdown-it and Pygments. Other Debian-derived distributions with these versions may work but are untested. Windows, macOS, Flatpak and Snap packages are not included. Codex CLI has its own platform requirements and evolving app-server protocol.
@@ -7,7 +7,7 @@ Ubuntu 26.04 LTS GNOME, tested on Ubuntu 26.04.1 and Codex CLI 0.178.0. Architec
 Download the .deb and SHA256SUMS from an authorized release source into the same directory:
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-sudo apt install ./codex-workbench_1.0.2_all.deb
+sudo apt install ./codex-workbench_1.0.3_all.deb
 codex-workbench --version
 codex-workbench --check-dependencies
 ```

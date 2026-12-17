@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.3 — 2026-12-17
+
+Linux agent-supervision reliability patch:
+- Keep workspace and launch guards locked by unresolved execution identities, even when an older turn completes; permit Recheck until runtime evidence is coherent.
+- Store the original delegated turn separately from the current supervised turn. Only an acknowledged launch establishes assignment ownership; missing or legacy provenance permits exact interruption after Recheck, not steering or interactive responses.
+- Attribute automatic delegated-task checkpoints only to the exact original assignment, and suppress ambiguous mixed-turn observations.
+- Restore archived drafts with confirmation, or copy a draft and its attachments and skills to a separate verified read-only session without sending or moving the original.
+- Add targeted model, GTK and installed app-server regression checks.
+
 ## 1.0.2 — 2026-12-17
 
 Linux reliability maintenance:

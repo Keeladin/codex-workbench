@@ -43,6 +43,8 @@ class AgentStore(WorkflowStore):
             if item.get("submission","unknown") not in ("unknown","not-sent","attempted","rejected"):
                 raise ValueError("Invalid agent submission state.")
             if not isinstance(item.get("untracked_turn",False),bool):raise ValueError("Invalid turn provenance.")
+            assignment=item.get("assignment_turn","")
+            if not isinstance(assignment,str) or len(assignment)>256:raise ValueError("Invalid assignment turn identity.")
             pending=item.get("pending_turns",[])
             if (not isinstance(pending,list) or len(pending)>32 or any(not isinstance(t,str) or not t or len(t)>256 for t in pending)
                     or len(set(pending))!=len(pending) or not isinstance(item.get("pending_overflow",False),bool)):
@@ -60,7 +62,7 @@ def new_agent(name,role,origin,tree,sandbox,approval,task=None):
     return record(name=name,role=role,origin=str(origin),cwd=tree.path,thread="",turn="",status="creating",
                   sandbox=sandbox,approval=approval,task=task["id"] if task else "",
                   task_title=task["title"] if task else "",branch=tree.branch,head=tree.head,
-                  submission="not-sent",task_before={k:task[k] for k in ("status","agent") if k in task} if task else None)
+                  submission="not-sent",assignment_turn="",task_before={k:task[k] for k in ("status","agent") if k in task} if task else None)
 
 
 def verify_thread(result,job,known=()):
@@ -176,6 +178,11 @@ def reconcile_agent(status,turns,cursor,buffer,round_start,known,pending=()):
 class AgentJob:
     def __init__(self,entry):
         self.data=entry
+        # Legacy records never persisted proof of the original launch. Their
+        # current turn may have been adopted during Recheck, so retain it for
+        # exact Stop but do not retroactively grant assignment permissions.
+        entry.setdefault("assignment_turn","")
+        self.launch_pending=False
         self.activity=None
         self.output=""
         self.messages={}
@@ -192,7 +199,32 @@ class AgentJob:
         self.steer_draft=""
 
     @property
-    def active(self):return self.data["status"] in ACTIVE
+    def unresolved(self):return bool(self.data.get("pending_turns") or self.data.get("pending_overflow"))
+
+    @property
+    def active(self):return self.data["status"] in ACTIVE or self.unresolved
+
+    @property
+    def needs_recheck(self):return self.unresolved or self.data["status"]=="unverified"
+
+    @property
+    def assignment_verified(self):
+        return bool(self.data["turn"] and self.data["turn"]==self.data["assignment_turn"]
+                    and not self.unresolved and not self.data.get("untracked_turn")
+                    and self.live and self.policy_verified and not self.reconciling and not self.launch_pending
+                    and self.data["status"]=="running")
+
+    def acknowledge_launch(self,turn):
+        """Only the response to our original turn/start can establish ownership."""
+        ident=turn.get("id")
+        if not self.launch_pending or not isinstance(ident,str) or not ident or len(ident)>256:
+            return False
+        self.launch_pending=False
+        self.data["assignment_turn"]=ident
+        return True
+
+    def retire_evidence(self,ident):
+        self.data["pending_turns"]=[t for t in self.data.get("pending_turns",[]) if t!=ident]
 
     def started(self,turn):
         ident=turn.get("id")
@@ -200,7 +232,9 @@ class AgentJob:
             return False
         if not self.live and not self.reconciling and not self.data["turn"]:
             return False
-        if self.data["status"]!="interrupting":self.data["status"]="running" if self.policy_verified else "unverified"
+        self.retire_evidence(ident)
+        if self.data["status"]!="interrupting":
+            self.data["status"]="running" if self.policy_verified and not self.unresolved else "unverified"
         self.data["turn"]=ident;self.data["submission"]="attempted"
         if self.activity is None:self.activity=TurnActivity((self.data["cwd"],self.data["thread"]),observed=False)
         self.activity.bind(turn,"running")
@@ -213,7 +247,11 @@ class AgentJob:
             return False
         if not self.live and not self.reconciling and not self.data["turn"]:
             return False
-        self.data.update(turn=ident,status=turn["status"],submission="attempted")
+        self.retire_evidence(ident)
+        # A completion received outside verified live supervision or a coherent
+        # Recheck is only evidence about this identity, not thread quiescence.
+        safe_terminal=(self.live or self.reconciling) and not self.unresolved
+        self.data.update(turn=ident,status=turn["status"] if safe_terminal else "unverified",submission="attempted")
         if self.activity is None:self.activity=TurnActivity((self.data["cwd"],self.data["thread"]),observed=False)
         self.activity.bind(turn,turn["status"]);self.activity.hydrate_items(turn)
         return True

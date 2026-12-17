@@ -177,6 +177,7 @@ class Workbench(Adw.ApplicationWindow):
         self.pending = {}
         self.session = SessionController()
         self.drafts = DraftStore()
+        self.archived_draft_keys=set()
         self.draft_permissions = {}
         self.draft_models={};self.server_models={}
         self.pending_submission = None
@@ -971,6 +972,7 @@ class Workbench(Adw.ApplicationWindow):
             preview=" ".join(self.drafts.load(key).split())[:80] or "Attachments / skills"
             state=self.drafts.recovery.get(key)
             detail="New session" if key[1] is None else "Replacement needed" if state=="replacement" else "Empty session" if state in ("unsent","rejected") else "Session "+key[1][-8:]
+            if key in self.archived_draft_keys:detail="Archived · restore to open"
             attachments=len(self.attachment_drafts.get(key,()))
             if attachments:detail+=f" · {attachments} attachment(s)"
             btn=Gtk.Button();btn.add_css_class("flat")
@@ -978,13 +980,23 @@ class Workbench(Adw.ApplicationWindow):
             title=label(preview);title.set_ellipsize(3);title.set_max_width_chars(34);fields.append(title)
             subtitle=label(detail,"dim-label");subtitle.set_ellipsize(3);fields.append(subtitle)
             btn.set_child(fields);btn.connect("clicked",lambda _,k=key:self.open_unsent_draft(k))
-            rows.append(btn)
+            line=Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,spacing=2)
+            btn.set_hexpand(True);line.append(btn)
+            if key[1] is not None:
+                copy=Gtk.Button.new_from_icon_name("edit-copy-symbolic");copy.add_css_class("flat")
+                copy.set_tooltip_text("Copy draft to a new read-only session")
+                accessible(copy,"Copy draft to new session","Keep the original and its attachments; do not send")
+                copy.set_sensitive(self.ready)
+                copy.connect("clicked",lambda _,k=key:self.copy_unsent_draft(k));line.append(copy)
+            rows.append(line)
         sc=Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,max_content_height=260,propagate_natural_height=True)
         sc.set_child(rows);content.append(sc);self.unsent_popover.set_child(content)
 
     def open_unsent_draft(self,key):
         if self.busy or self.git_inspector.operation or key not in self.unsent_draft_keys():return
         self.unsent_popover.popdown()
+        if key in self.archived_draft_keys:
+            self.restore_unsent_draft(key);return
         if key==self.draft_key():self.prompt.grab_focus();return
         if key[1] is None:
             self.switch_thread(None);self.say("Unsent draft","Review this draft before sending.");self.update_controls()
@@ -993,6 +1005,31 @@ class Workbench(Adw.ApplicationWindow):
         elif self.ready:self.open_thread(key[1])
         else:self.set_status("Connect to Codex to reopen this draft. It is retained locally.")
         self.prompt.grab_focus()
+
+    def restore_unsent_draft(self,key):
+        if not self.ready or self.busy or self.git_inspector.operation or key not in self.unsent_draft_keys() or key not in self.archived_draft_keys:return
+        source=self.draft_key();generation=self.transport_generation
+        dialog=Adw.MessageDialog(transient_for=self,heading="Restore and open draft?",
+            body="Return the archived conversation to active sessions and open its retained draft. Nothing will be sent.")
+        dialog.add_response("cancel","Cancel");dialog.add_response("restore","Restore and open")
+        dialog.set_default_response("cancel");dialog.set_close_response("cancel")
+        dialog.set_response_appearance("restore",Adw.ResponseAppearance.SUGGESTED)
+        def response(_,action):
+            if (action!="restore" or source!=self.draft_key() or generation!=self.transport_generation
+                    or not self.ready or self.busy or self.git_inspector.operation
+                    or key not in self.unsent_draft_keys() or key not in self.archived_draft_keys):return
+            self.session.begin_operation("session-change");self.update_controls()
+            def done(_):
+                self.archived_draft_keys.discard(key)
+                self.session.end_operation();self.update_controls();self.refresh_sessions()
+                self.open_thread(key[1])
+            self.request("thread/unarchive",{"threadId":key[1]},done,lambda _:self.session.end_operation())
+        dialog.connect("response",response);dialog.present()
+
+    def copy_unsent_draft(self,key):
+        if not self.ready or self.busy or self.git_inspector.operation or key not in self.unsent_draft_keys() or key[1] is None:return
+        self.unsent_popover.popdown()
+        self.open_workflow_session(copy_key=key)
 
     def update_controls(self):
         git_busy=bool(getattr(self,"git_inspector",None) and self.git_inspector.operation)
@@ -2014,10 +2051,18 @@ class Workbench(Adw.ApplicationWindow):
             self.say("Codex error",text)
 
     def request_failed(self,record,message,kind):
+        # A session archived outside Workbench is discovered on an exact
+        # resume rejection; the restore action still needs user confirmation.
+        target=self.session.target
+        key=self.drafts.key(self.project,target) if target else None
+        archived=bool(record.method=="thread/resume" and kind=="rpc" and key in self.unsent_draft_keys()
+                      and "archived" in str(message).lower())
+        if archived:self.archived_draft_keys.add(key)
         if record.on_error:
             try:record.on_error(kind)
             except Exception as e:self.log("Error recovery failed: "+str(e)[:500])
         self.report_failure(record.method,message,kind,record.context)
+        if archived:self.set_status("Archived draft retained · use Drafts to restore and open, or copy to a new session.")
         self.update_controls()
 
     def request_timeout(self,ident,generation):
@@ -2246,6 +2291,12 @@ class Workbench(Adw.ApplicationWindow):
                 if not isinstance(thread,dict) or not isinstance(thread.get("id"),str):raise ValueError("Invalid session identity")
                 if thread.get("cwd") and Path(thread["cwd"])!=Path(cwd):continue
                 if thread["id"] not in known:values.append(thread);known.add(thread["id"])
+            # Only successful scoped results establish archive membership.
+            draft_keys=set(self.unsent_draft_keys())
+            for thread in values:
+                key=self.drafts.key(cwd,thread["id"])
+                if archived and key in draft_keys:self.archived_draft_keys.add(key)
+                elif not archived:self.archived_draft_keys.discard(key)
             self.session_data=values;self.session_cursor=result.get("nextCursor")
             self.session_results_scope=scope;self.session_results_state="ready"
             self.render_sessions()
@@ -2257,6 +2308,9 @@ class Workbench(Adw.ApplicationWindow):
         if not any(t.get("id")==params.get("threadId") for t in self.session_data):return
         self.session.begin_operation("session-change");self.update_controls()
         def done(_result):
+            key=self.drafts.key(self.project,params["threadId"])
+            if method=="thread/archive" and key in self.unsent_draft_keys():self.archived_draft_keys.add(key)
+            elif method in ("thread/unarchive","thread/delete"):self.archived_draft_keys.discard(key)
             if method in ("thread/archive","thread/delete") and self.thread_id==params["threadId"] and self.session.phase in ("idle","failed"):
                 old_key=self.draft_key()
                 self.switch_thread(None);self.reset_transcript()
@@ -2349,9 +2403,16 @@ class Workbench(Adw.ApplicationWindow):
         if choice[0]:params["model"]=choice[0]
         self.request("thread/start",params,done,lambda _:self.session.end_operation())
 
-    def open_workflow_session(self,draft=None,review=None):
+    def open_workflow_session(self,draft=None,review=None,copy_key=None):
         if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
         source=self.draft_key()
+        attachments=skills=()
+        if copy_key is not None:
+            if copy_key not in self.unsent_draft_keys() or copy_key[0]!=source[0] or review is not None:return
+            self.save_draft()
+            draft=self.drafts.load(copy_key)
+            attachments=self.attachment_drafts.get(copy_key,())
+            skills=self.skill_drafts.get(copy_key,())
         choice=resolve_model(self.preferences,self.models)[:2]
         self.session.begin_operation("start");self.update_controls()
         def done(result):
@@ -2365,23 +2426,32 @@ class Workbench(Adw.ApplicationWindow):
                     or (thread.get("status") or {}).get("type")!="idle"):
                 raise ValueError("Fresh read-only, network-disabled, idle session could not be verified. No turn sent.")
             if self.draft_key()!=source:raise ValueError("Source conversation changed. No turn sent.")
+            if copy_key is not None and (ident==copy_key[1] or thread.get("turns")
+                    or result.get("approvalsReviewer")!="user"
+                    or any(t.get("id")==ident for t in self.session_data)
+                    or any(j.data["thread"]==ident for j in self.agents.jobs.values())):
+                raise ValueError("Copy destination is not a verified fresh session. Original draft retained.")
             if self.drafts.load((source[0],ident)) or self.attachment_drafts.get((source[0],ident)) or self.skill_drafts.get((source[0],ident)):
                 raise ValueError("Destination has an existing draft. No turn sent.")
             self.switch_thread(ident,permissions=("read-only","never"))
             if not thread.get("turns"):self.session.mark_fresh()
             self.apply_model(*choice,inherit_effort=choice[1] is None)
             self.session.end_operation()
-            self.say("New session","Read-only · never ask. "+("Review conversation." if review else "Handover draft prepared; review it before sending."))
+            self.say("New session","Read-only · never ask. "+("Review conversation." if review else "Copied draft; review it before sending." if copy_key is not None else "Handover draft prepared; review it before sending."))
             self.history_view_context=self.draft_key()
             self.update_controls();self.refresh_sessions()
             if draft is not None:
+                if copy_key is not None:
+                    self.attachments=attachments;self.selected_skills=skills
+                    self.attachment_bar.render()
                 self.prompt.get_buffer().set_text(draft)
                 self.save_draft();self.update_controls()
-                self.set_status("Handover draft ready · not sent")
+                self.set_status("Copied draft ready · original preserved · not sent" if copy_key is not None else "Handover draft ready · not sent")
             elif review:
                 target,title=review
                 self.start_native_review(target,title,source[1])
         params={"cwd":source[0],"sandbox":"read-only","approvalPolicy":"never"}
+        if copy_key is not None:params["approvalsReviewer"]="user"
         if choice[0]:params["model"]=choice[0]
         self.request("thread/start",params,done,lambda _:self.session.end_operation())
 

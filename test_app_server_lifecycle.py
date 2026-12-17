@@ -188,6 +188,7 @@ stream_max_retries = 0
                     if message.get("method")=="turn/completed" and message["params"]["threadId"]==ident:
                         if controller.observe_completed(message["params"]["turn"]):break
                 assert not controller.busy,"Interrupt did not reach terminal state"
+                delayed_completion=message["params"]["turn"]
                 print("PASS installed app-server terminal interruption",flush=True)
                 resumed=request("thread/resume",{"threadId":ident,"excludeTurns":True})["thread"]
                 controller.hydrate(resumed)
@@ -225,6 +226,18 @@ stream_max_retries = 0
                         active_observation=request("thread/resume",{"threadId":ident,"excludeTurns":True})["thread"]
                         state,live_turn=reconcile_agent(active_observation["status"]["type"],race_list["data"],race_list.get("nextCursor"),[],0,turn["id"])
                         assert state=="active" and live_turn["id"]==new_turn["id"]
+                        # Replay a real earlier terminal notification while the
+                        # installed runtime demonstrably executes the newer turn.
+                        from agent_pool_model import AgentJob
+                        job=AgentJob({"thread":ident,"turn":turn["id"],"assignment_turn":turn["id"],
+                                      "cwd":str(project),"status":"unverified","submission":"attempted",
+                                      "pending_turns":[new_turn["id"]],"untracked_turn":True})
+                        assert job.completed(delayed_completion)
+                        assert job.active and job.needs_recheck and job.data["pending_turns"]==[new_turn["id"]]
+                        assert not job.assignment_verified
+                        verified=request("thread/turns/list",{"threadId":ident,"limit":10,"sortDirection":"desc","itemsView":"full"})
+                        assert any(t["id"]==new_turn["id"] and t["status"]=="inProgress" for t in verified["data"])
+                        print("PASS installed app-server delayed real terminal event preserves newer active identity and lock",flush=True)
                         assert images_seen.is_set(),"Native image not observed by offline provider"
                         print("PASS installed app-server native image input to isolated provider",flush=True)
                     if number==3:
@@ -264,6 +277,25 @@ stream_max_retries = 0
                 assert ids==list(reversed(turn_ids)), (ids,turn_ids)
                 assert 3<=len(prompts)<=4 and "fixture 3" in prompts[0] and "fixture 2" in prompts[1]
                 print("PASS installed app-server metadata-only resume and three distinct paged turns",flush=True)
+                # Exercise the real archive/restore API on the isolated thread.
+                request("thread/archive",{"threadId":ident})
+                for attempt in range(5):
+                    archived=request("thread/list",{"cwd":str(project),"archived":True,"limit":50,"sourceKinds":["cli","vscode","appServer"]})
+                    if any(t["id"]==ident for t in archived["data"]):break
+                    time.sleep(.1)
+                else:raise AssertionError("Archived fixture not listed: "+str([(t.get("id"),t.get("source")) for t in archived["data"]]))
+                try:
+                    request("thread/resume",{"threadId":ident,"excludeTurns":True})
+                except RuntimeError as exc:
+                    assert "archived" in str(exc).lower(),str(exc)
+                request("thread/unarchive",{"threadId":ident})
+                restored=request("thread/resume",{"threadId":ident,"excludeTurns":True})
+                assert restored["thread"]["id"]==ident and restored["thread"]["status"]["type"]=="idle"
+                copied=request("thread/start",{"cwd":str(project),"sandbox":"read-only","approvalPolicy":"never","approvalsReviewer":"user","model":"fixture-model"})
+                assert copied["thread"]["id"]!=ident and copied["thread"]["status"]["type"]=="idle"
+                assert copied["approvalsReviewer"]=="user" and verified_resume_policy(copied,project)==("read-only","never")
+                print("PASS installed app-server archive/restore and distinct read-only draft destination policy",flush=True)
+
                 # Native review uses a distinct verified read-only session and the supplied thread.
                 fresh=request("thread/start",{"cwd":str(project),"sandbox":"read-only","approvalPolicy":"never","model":"fixture-model"})
                 review_id=fresh["thread"]["id"]

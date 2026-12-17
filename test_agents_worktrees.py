@@ -83,6 +83,56 @@ class AgentTests(unittest.TestCase):
         b.usage({"tokenUsage":{"total":{"totalTokens":432}}});self.assertEqual(b.tokens,432)
         b.append("a"*40000);self.assertEqual(len(b.output),32000)
 
+    def test_delayed_completion_preserves_each_unresolved_identity(self):
+        from agent_pool_model import disconnected_status
+        tree=Worktree("/tmp/fixture","a"*40,"branch")
+        item=new_agent("A","Planner","/tmp/root",tree,"read-only","never")
+        item.update(thread="thread",turn="old",assignment_turn="old",status="unverified",
+                    submission="attempted",pending_turns=["old","new","another"])
+        job=AgentJob(item)
+        self.assertTrue(job.completed({"id":"old","status":"completed"}))
+        self.assertEqual(item["pending_turns"],["new","another"])
+        self.assertEqual(item["status"],"unverified")
+        self.assertTrue(job.active and job.needs_recheck)
+        self.assertFalse(job.assignment_verified)
+        self.assertFalse(job.completed({"id":"unknown","status":"completed"}))
+        # Even a terminal status accidentally persisted by an earlier version
+        # cannot override independently stored runtime evidence.
+        item["status"]="completed"
+        self.assertTrue(AgentJob(item).active)
+        self.assertEqual(disconnected_status(item),"unverified")
+        item["pending_turns"]=[];item["pending_overflow"]=True
+        self.assertTrue(AgentJob(item).active)
+        # A runtime-active hint without a turn ID must also survive a delayed
+        # completion for the old identity until the next coherent Recheck.
+        item.update(status="unverified",pending_overflow=False,untracked_turn=True)
+        job=AgentJob(item);job.active_hint=True
+        self.assertTrue(job.completed({"id":"old","status":"completed"}))
+        self.assertTrue(job.active and job.needs_recheck)
+        job.reconciling=True
+        self.assertTrue(job.completed({"id":"old","status":"completed"}))
+        self.assertFalse(job.active)
+
+    def test_assignment_identity_is_not_current_turn_identity(self):
+        tree=Worktree("/tmp/fixture","a"*40,"branch")
+        item=new_agent("A","Planner","/tmp/root",tree,"read-only","never")
+        item.update(thread="thread",status="starting",submission="attempted")
+        job=AgentJob(item);job.live=job.policy_verified=True
+        self.assertTrue(job.started({"id":"unknown","status":"inProgress"}))
+        self.assertFalse(job.assignment_verified)
+        self.assertFalse(job.acknowledge_launch({"id":"unknown"}))
+        job.launch_pending=True
+        self.assertTrue(job.acknowledge_launch({"id":"unknown"}))
+        self.assertTrue(job.assignment_verified)
+        item.update(turn="replacement",untracked_turn=True)
+        self.assertFalse(job.assignment_verified)
+        self.assertEqual(item["assignment_turn"],"unknown")
+        self.assertFalse(AgentJob(item).assignment_verified)
+        legacy=dict(item);legacy.pop("assignment_turn")
+        self.assertEqual(AgentJob(legacy).data["assignment_turn"],"")
+        legacy=dict(item,untracked_turn=False);legacy.pop("assignment_turn")
+        self.assertEqual(AgentJob(legacy).data["assignment_turn"],"")
+
     def test_recheck_conflicting_status_and_event_order(self):
         from agent_pool_model import reconcile_agent
         active={"id":"t","status":"inProgress"};terminal={"id":"t","status":"completed"}

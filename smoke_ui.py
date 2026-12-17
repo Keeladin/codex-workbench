@@ -460,6 +460,60 @@ def main():
         win.switch_thread(None);assert win.prompt_text()=="new conversation draft"
         assert recovered_key not in win.unsent_draft_keys()
         print("PASS draft menu, cross-workspace replacement, rejected first prompt, guarded task transfer and final checkpoint",flush=True)
+        # Archived local drafts: cancel is non-mutating; confirmation targets
+        # exactly the archived conversation. Copy never moves an existing draft.
+        win.cancel_pending()
+        win.switch_thread("archived-draft-fixture")
+        prompt.set_text("Archived fixture draft")
+        assert win.add_attachments([project/"tracked.txt"])
+        from integrations_model import SkillRef
+        skill=SkillRef("draft-fixture",str(project/"fixture-skill/SKILL.md"))
+        win.selected_skills=(skill,);win.attachment_bar.render()
+        archived_key=win.draft_key();original_attachments=win.attachments;original_skills=win.selected_skills
+        win.switch_thread(None);assert win.prompt_text()=="new conversation draft"
+        win.archived_toggle.set_active(True)
+        result("thread/list",{"data":[{"id":archived_key[1],"cwd":str(project)}],"nextCursor":None})
+        assert archived_key in win.archived_draft_keys
+        dialogs=[];original_present=Adw.MessageDialog.present
+        Adw.MessageDialog.present=lambda dialog:dialogs.append(dialog)
+        try:
+            before=len(rpc.calls)
+            win.open_unsent_draft(archived_key);assert dialogs[-1].get_default_response()=="cancel"
+            dialogs[-1].response("cancel");assert len(rpc.calls)==before
+            win.open_unsent_draft(archived_key);dialogs[-1].response("restore")
+            assert rpc.calls[-1][1:]==("thread/unarchive",{"threadId":archived_key[1]})
+            result("thread/unarchive",{})
+            assert rpc.calls[-1][1:]==("thread/resume",{"threadId":archived_key[1],"excludeTurns":True})
+            result("thread/resume",{"thread":{"id":archived_key[1],"cwd":str(project),"status":{"type":"idle"}}})
+            assert win.thread_id==archived_key[1] and win.prompt_text()=="Archived fixture draft" and win.attachments==original_attachments
+            assert win.selected_skills==original_skills
+        finally:
+            Adw.MessageDialog.present=original_present
+            for dialog in dialogs:dialog.destroy()
+        win.cancel_pending();win.switch_thread(None)
+        win.archived_toggle.set_active(False);result("thread/list",{"data":[],"nextCursor":None})
+        # A server-side archive unknown to this client is discovered from
+        # the precise resume failure, not an unverified or stale filter.
+        win.open_unsent_draft(archived_key)
+        rid=next(i for i,m,_ in reversed(rpc.calls) if m=="thread/resume" and i in win.pending)
+        win.handle_message({"id":rid,"error":{"message":"Thread is archived; restore it first"}})
+        assert archived_key in win.archived_draft_keys and win.thread_id is None and not win.busy
+        before=len([c for c in rpc.calls if c[1]=="turn/start"])
+        win.copy_unsent_draft(archived_key)
+        result("thread/start",{"thread":{"id":"invalid-copy","cwd":str(project),"status":{"type":"idle"}},
+                              "sandbox":{"type":"readOnly","networkAccess":False},"approvalPolicy":"never","approvalsReviewer":"not-user"})
+        assert win.thread_id is None and not win.busy and win.prompt_text()=="new conversation draft"
+        assert win.drafts.load(archived_key)=="Archived fixture draft"
+        win.copy_unsent_draft(archived_key)
+        result("thread/start",{"thread":{"id":"copied-draft","cwd":str(project),"status":{"type":"idle"},"turns":[]},
+                              "sandbox":{"type":"readOnly","networkAccess":False},"approvalPolicy":"never","approvalsReviewer":"user"})
+        assert win.thread_id=="copied-draft" and win.prompt_text()=="Archived fixture draft" and win.attachments==original_attachments
+        assert win.drafts.load(archived_key)=="Archived fixture draft" and win.attachment_drafts[archived_key]==original_attachments
+        assert win.selected_skills==original_skills and win.skill_drafts[archived_key]==original_skills
+        assert win.permission_selection()==("read-only","never") and len([c for c in rpc.calls if c[1]=="turn/start"])==before
+        win.switch_thread(None);assert win.prompt_text()=="new conversation draft"
+        print("PASS archived draft restore confirmation, external archive detection, isolated read-only copy and attachment retention",flush=True)
+
         win.cancel_pending()
         print("PASS critical agent lifecycle, approvals, errors, drafts, disconnect/recovery, absolute paths, empty-session replacement and stale replies",flush=True)
         # New history uses metadata-only resume and bounded newest-first pages.
@@ -981,8 +1035,16 @@ def main():
             a=next(j for j in pool.jobs.values() if j.data["thread"]=="agent-thread-a")
             assert rpc.calls[-1][1]=="turn/start" and rpc.calls[-1][2]["cwd"]==tree_a.path
             assert rpc.calls[-1][2]["sandboxPolicy"]["writableRoots"]==[tree_a.path] and rpc.calls[-1][2]["approvalsReviewer"]=="user"
+            before=len(rpc.responses)
+            early={"id":2199,"method":"item/commandExecution/requestApproval","params":{"threadId":a.data["thread"],"turnId":"agent-turn-a","itemId":"early","command":"echo fixture","cwd":tree_a.path}}
+            notification("turn/started",{"threadId":a.data["thread"],"turn":{"id":"agent-turn-a","status":"inProgress"}})
+            win.handle_message(early)
+            assert a.launch_pending and not a.requests and len(rpc.responses)==before and not a.assignment_verified
             pool_result("turn/start",{"turn":{"id":"agent-turn-a","status":"inProgress"}})
             assert a.data["status"]=="running" and wf.item("tasks") is not None
+            assert a.assignment_verified and a.data["assignment_turn"]=="agent-turn-a" and 2199 in a.requests
+            pool.decide(a,2199,"decline")
+            assert rpc.responses[-1]==(2199,{"decision":"decline"})
             assert win.busy and not win.new_btn.get_sensitive() and not win.git_inspector.commit_btn.get_sensitive()
             assert win.prompt_text()=="Foreground draft" and win.thread_id=="foreground-fixture"
             # A second agent can start despite the main composer being locked.
@@ -1139,6 +1201,69 @@ def main():
             notification("turn/completed",{"threadId":empty.data["thread"],"turn":{"id":"next-race","status":"interrupted"}})
             wait_for(lambda:not pool.blocking)
             print("PASS agent Recheck start/complete races, late activity, bounded conflict retry and fail-closed turn identity",flush=True)
+            # Delayed original completion after new execution on the same
+            # conversation: it must never release the other turn's lock.
+            original_checkpoints=list(wf.board["checkpoints"])
+            replacement={"id":"later-a","status":"inProgress","items":[]}
+            notification("turn/started",{"threadId":a.data["thread"],"turn":replacement})
+            notification("turn/completed",{"threadId":a.data["thread"],"turn":{"id":"agent-turn-a","status":"interrupted"}})
+            select_agent(a)
+            assert a.active and a.unresolved and a.data["pending_turns"]==["later-a"]
+            assert a.data["status"]=="unverified" and pool.blocking and win.busy
+            assert pool.buttons["recheck"].get_sensitive() and not pool.buttons["stop"].get_sensitive()
+            assert not pool.buttons["add"].get_sensitive() and not pool.buttons["remove"].get_sensitive()
+            persisted=next(j for j in pool.store.load()["agents"] if j["id"]==a.data["id"])
+            assert persisted["assignment_turn"]=="agent-turn-a" and persisted["pending_turns"]==["later-a"]
+            pool.disconnected();select_agent(a);pool.recheck()
+            pool_result("thread/resume",a_recovered)
+            pool_result("thread/turns/list",{"data":[replacement,{"id":"agent-turn-a","status":"interrupted"}],"nextCursor":None})
+            assert a.active and a.data["turn"]=="later-a" and pool.buttons["stop"].get_sensitive()
+            assert not a.assignment_verified and not pool.buttons["steer"].get_sensitive()
+            win.handle_message({**request,"id":2210,"params":{**request["params"],"turnId":"later-a"}})
+            assert rpc.responses[-1]==(2210,{"decision":"decline"}) and not a.requests
+            notification("turn/completed",{"threadId":a.data["thread"],"turn":{**replacement,"status":"completed"}})
+            wait_for(lambda:not pool.blocking)
+            assert wf.board["checkpoints"]==original_checkpoints
+            # Missing original launch acknowledgement: a newer active turn
+            # cannot inherit approvals, questions, steering or task attribution.
+            unknown_task=record(title="Unknown assignment fixture",notes="",status="To do",thread="")
+            assert wf.mutate(lambda board:board["tasks"].insert(0,unknown_task))
+            pool.launch(str(project),current_a,"Unknown assignment","Reviewer","read-only","on-request",unknown_task,"Fixture",{})
+            pool_result("thread/start",thread_payload("unknown-agent",current_a,"read-only","on-request"))
+            wait_for(lambda:any(m=="turn/start" and i in pool.pending for i,m,_ in rpc.calls))
+            unknown=next(j for j in pool.jobs.values() if j.data["thread"]=="unknown-agent")
+            pool.disconnected();assert unknown.data["assignment_turn"]=="" and not unknown.data["turn"] and pool.blocking
+            select_agent(unknown);pool.recheck()
+            resumed=thread_payload("unknown-agent",current_a,"read-only","on-request")
+            resumed["thread"]["status"]={"type":"active"}
+            pool_result("thread/resume",resumed)
+            win.handle_message({**request,"id":2211,"params":{**request["params"],"threadId":"unknown-agent","turnId":"unknown-new"}})
+            win.handle_message({**q,"id":2212,"params":{**q["params"],"threadId":"unknown-agent","turnId":"unknown-new"}})
+            pool_result("thread/turns/list",{"data":[{"id":"unknown-new","status":"inProgress"},{"id":"unknown-old","status":"interrupted"}],"nextCursor":None})
+            assert unknown.data["assignment_turn"]=="" and unknown.data["turn"]=="unknown-new" and not unknown.assignment_verified
+            assert pool.buttons["stop"].get_sensitive() and not pool.buttons["steer"].get_sensitive()
+            assert not unknown.requests and rpc.responses[-2:]==[(2211,{"decision":"decline"}),(2212,"rejected")]
+            notification("turn/completed",{"threadId":"unknown-agent","turn":{"id":"unknown-new","status":"completed"}})
+            wait_for(lambda:not pool.blocking)
+            assert wf.board["checkpoints"]==original_checkpoints
+            # An original assignment completed while disconnected, but another
+            # turn also ran before Recheck. Do not label their combined Git
+            # observation as a checkpoint for the original task.
+            mixed_task=record(title="Mixed history fixture",notes="",status="To do",thread="")
+            assert wf.mutate(lambda board:board["tasks"].insert(0,mixed_task))
+            pool.launch(str(project),current_a,"Mixed history","Reviewer","read-only","never",mixed_task,"Fixture",{})
+            pool_result("thread/start",thread_payload("mixed-agent",current_a,"read-only","never"))
+            wait_for(lambda:any(m=="turn/start" and i in pool.pending for i,m,_ in rpc.calls))
+            pool_result("turn/start",{"turn":{"id":"mixed-original","status":"inProgress"}})
+            mixed=next(j for j in pool.jobs.values() if j.data["thread"]=="mixed-agent")
+            pool.disconnected();select_agent(mixed);pool.recheck()
+            pool_result("thread/resume",thread_payload("mixed-agent",current_a,"read-only","never"))
+            pool_result("thread/turns/list",{"data":[{"id":"mixed-later","status":"completed"},{"id":"mixed-original","status":"completed"}],"nextCursor":None})
+            wait_for(lambda:not pool.blocking)
+            assert mixed.data["assignment_turn"]=="mixed-original" and mixed.data["untracked_turn"]
+            assert wf.board["checkpoints"]==original_checkpoints
+            print("PASS delayed completion lock, persisted unresolved IDs, unknown assignment controls and exact delegated checkpoint ownership",flush=True)
+
             win.cancel_pending()
         finally:Adw.MessageDialog.present=original_present
         win.tabs.set_visible_child_name("reference")
