@@ -65,5 +65,32 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertEqual(selected_options(options[1],"high"),{"model":"beta"})
         self.assertEqual(selected_options(None,"high"),{})
 
+class PermissionPolicyTests(unittest.TestCase):
+    def test_sandbox_defaults_and_workspace_write(self):
+        from permission_policy import turn_permissions
+        self.assertEqual(turn_permissions("read-only","never","/tmp/project"),
+                         {"approvalPolicy":"never","sandboxPolicy":{"type":"readOnly","networkAccess":False}})
+        p=turn_permissions("workspace-write","on-request","/tmp/project")
+        self.assertEqual(p["approvalPolicy"],"on-request")
+        self.assertEqual(p["sandboxPolicy"]["type"],"workspaceWrite")
+        self.assertEqual(p["sandboxPolicy"]["writableRoots"],["/tmp/project"])
+        self.assertFalse(p["sandboxPolicy"]["networkAccess"])
+        with self.assertRaises(ValueError):
+            turn_permissions("danger-full-access","never","/tmp/project")
+
+    def test_review_exact_operation_and_fail_closed(self):
+        from permission_policy import approval_preview,COMMAND_APPROVAL,FILE_APPROVAL
+        p={"threadId":"t","turnId":"u","itemId":"i","command":"printf test","cwd":"/tmp/project"}
+        _,text,allow,_=approval_preview(COMMAND_APPROVAL,p,None)
+        self.assertTrue(allow)
+        self.assertIn("printf test",text)
+        self.assertFalse(approval_preview(COMMAND_APPROVAL,{**p,"kind":"stdin"},None)[2])
+        self.assertFalse(approval_preview(COMMAND_APPROVAL,{**p,"availableDecisions":["cancel"]},None)[2])
+        self.assertFalse(approval_preview(COMMAND_APPROVAL,{**p,"command":None},None)[2])
+        changes={"changes":[{"path":"/tmp/project/f","kind":{"type":"add"},"diff":"+hello"}]}
+        self.assertTrue(approval_preview(FILE_APPROVAL,p,changes)[2])
+        self.assertFalse(approval_preview(FILE_APPROVAL,{**p,"grantRoot":"/home"},changes)[2])
+        self.assertFalse(approval_preview(FILE_APPROVAL,p,None)[2])
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,8 +14,10 @@ import threading
 from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
 from catalog import STARTER, discover
 from model_catalog import normalize_models, preferred_model, selected_options
+from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
+    COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 HOME = Path.home()
 PROJECTS = HOME / "Workspace/Projects"
 STATE = DATA / "workspaces.json"
@@ -85,6 +87,11 @@ class Workbench(Adw.ApplicationWindow):
         self.models=[]
         self.efforts=[]
         self.updating_picker=False
+        self.approvals={}
+        self.reviewed_request_ids=set()
+        self.review_items={}
+        self.active_approval_policy="never"
+        self.active_sandbox_mode="read-only"
         self.session_data = []
         self.build()
         self.connect("close-request", self.quit_client)
@@ -134,7 +141,7 @@ class Workbench(Adw.ApplicationWindow):
         self.session_list.add_css_class("navigation-sidebar")
         self.session_list.connect("row-activated", self.resume_session)
         side.append(scroll(self.session_list))
-        self.new_btn=button("New session",self.new_session,"Start a new read-only session")
+        self.new_btn=button("New session",self.new_session,"Start a new session with the selected sandbox and approval policy")
         side.append(self.new_btn)
         self.right_drawer=Adw.OverlaySplitView()
         self.right_drawer.set_sidebar_position(Gtk.PackType.END)
@@ -169,10 +176,21 @@ class Workbench(Adw.ApplicationWindow):
         self.effort_dropdown.connect("notify::selected",self.effort_changed)
         choices.append(self.effort_dropdown)
         composer.append(choices)
+        permission_row=box(Gtk.Orientation.HORIZONTAL,spacing=10)
+        permission_row.append(label("Sandbox","dim-label"))
+        self.sandbox_dropdown=Gtk.DropDown.new_from_strings(["Read-only","Workspace write"])
+        self.sandbox_dropdown.set_hexpand(True)
+        permission_row.append(self.sandbox_dropdown)
+        permission_row.append(label("Approvals","dim-label"))
+        self.approval_dropdown=Gtk.DropDown.new_from_strings(["Never ask","On request","Untrusted"])
+        permission_row.append(self.approval_dropdown)
+        composer.append(permission_row)
+        self.sandbox_dropdown.connect("notify::selected",self.permissions_changed)
+        self.approval_dropdown.connect("notify::selected",self.permissions_changed)
         self.prompt=Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
         self.prompt.set_size_request(-1,105);composer.append(self.prompt)
         ctr=box(Gtk.Orientation.HORIZONTAL)
-        self.mode=label("Read-only sandbox · approvals not granted","dim-label",True);self.mode.set_hexpand(True);ctr.append(self.mode)
+        self.mode=label("Read-only · No escalation","dim-label",True);self.mode.set_hexpand(True);ctr.append(self.mode)
         ctr.append(button("Terminal",self.open_terminal,"Open terminal in selected workspace"))
         self.stop_btn=button("Stop",self.stop_turn);ctr.append(self.stop_btn)
         self.send_btn=button("Send",self.send_prompt);self.send_btn.add_css_class("suggested-action");ctr.append(self.send_btn)
@@ -200,12 +218,20 @@ class Workbench(Adw.ApplicationWindow):
         act=box();act.append(label("SESSION ACTIVITY","section-label"))
         self.activity=Gtk.TextView(editable=False,cursor_visible=False,wrap_mode=Gtk.WrapMode.WORD_CHAR);act.append(scroll(self.activity))
         self.tabs.add_titled(act,"activity","Activity")
+        approval_panel=box()
+        approval_panel.append(label("APPROVAL QUEUE","section-label"))
+        self.approval_summary=label("No pending approvals.","dim-label",True)
+        approval_panel.append(self.approval_summary)
+        self.approval_rows=box(spacing=12)
+        approval_panel.append(scroll(self.approval_rows))
+        self.approval_page=self.tabs.add_titled(approval_panel,"approvals","Approvals")
         self.tabs.set_visible_child_name("reference")
         self.configure_drawers()
         foot=box(Gtk.Orientation.HORIZONTAL);foot.add_css_class("statusbar")
         self.status=label("Not connected");self.status.set_hexpand(True);foot.append(self.status)
         foot.append(label("Codex Workbench "+VERSION,"dim-label"));root.append(foot)
         self.say("Welcome to Codex Workbench", "Choose a workspace and connect your local Codex CLI. The reference library works offline.")
+        self.permissions_changed()
         self.update_controls()
 
     def configure_drawers(self):
@@ -254,6 +280,120 @@ class Workbench(Adw.ApplicationWindow):
         self.session_list.set_sensitive(not self.busy)
         self.model_dropdown.set_sensitive(self.ready and not self.busy and bool(self.models))
         self.effort_dropdown.set_sensitive(self.ready and not self.busy and bool(self.efforts))
+        self.sandbox_dropdown.set_sensitive(not self.busy)
+        self.approval_dropdown.set_sensitive(not self.busy)
+
+    def permission_selection(self):
+        si=self.sandbox_dropdown.get_selected()
+        ai=self.approval_dropdown.get_selected()
+        sandbox=SANDBOX_MODES[si] if si<len(SANDBOX_MODES) else "read-only"
+        approval=APPROVAL_POLICIES[ai] if ai<len(APPROVAL_POLICIES) else "never"
+        return sandbox,approval
+
+    def permissions_changed(self,*_):
+        sandbox,approval=self.permission_selection()
+        descriptions={
+            "read-only":"Files are read-only. A separately approved exception may allow more access.",
+            "workspace-write":"Project and normal temporary directories are writable without individual approval. Network is restricted by default.",
+        }
+        policies={
+            "never":"No escalation approval requests will be accepted.",
+            "on-request":"Codex may request explicit approval when it needs additional access.",
+            "untrusted":"Codex asks for review of commands outside its trusted command policy.",
+        }
+        self.sandbox_dropdown.set_tooltip_text(descriptions[sandbox])
+        self.approval_dropdown.set_tooltip_text(policies[approval])
+        self.mode.set_text(("Read-only" if sandbox=="read-only" else "Workspace write")+
+                           " · "+("No escalation" if approval=="never" else "Review required when requested"))
+        self.mode.set_tooltip_text(descriptions[sandbox]+" "+policies[approval])
+
+    def reset_permissions(self):
+        self.sandbox_dropdown.set_selected(0)
+        self.approval_dropdown.set_selected(0)
+        self.permissions_changed()
+
+    def render_approvals(self, show=False):
+        while (child:=self.approval_rows.get_first_child()):
+            self.approval_rows.remove(child)
+        count=len(self.approvals)
+        self.approval_summary.set_text(f"{count} request(s) awaiting your decision." if count else "No pending approvals.")
+        self.approval_page.set_title(f"Approvals ({count})" if count else "Approvals")
+        for request_id,record in self.approvals.items():
+            entry=box(margin=6,spacing=8);entry.add_css_class("composer")
+            entry.append(label(record["title"],"heading",True))
+            entry.append(label(record["warning"],"dim-label",True))
+            preview=Gtk.TextView(editable=False,cursor_visible=False,monospace=True,wrap_mode=Gtk.WrapMode.WORD_CHAR)
+            preview.get_buffer().set_text(record["preview"])
+            preview_scroll=Gtk.ScrolledWindow()
+            preview_scroll.set_policy(Gtk.PolicyType.AUTOMATIC,Gtk.PolicyType.AUTOMATIC)
+            preview_scroll.set_min_content_height(160)
+            preview_scroll.set_max_content_height(260)
+            preview_scroll.set_propagate_natural_height(True)
+            preview_scroll.set_child(preview)
+            entry.append(preview_scroll)
+            actions=box(Gtk.Orientation.HORIZONTAL)
+            allow=button("Approve once",lambda _,rid=request_id:self.decide_approval(rid,"accept"),
+                         "Approve this exact request only; no persistent policy change")
+            allow.set_sensitive(record["accept"])
+            actions.append(allow)
+            decline=button("Decline",lambda _,rid=request_id:self.decide_approval(rid,"decline"),"Decline this request, continue the turn")
+            actions.append(decline)
+            cancel=button("Cancel turn",lambda _,rid=request_id:self.decide_approval(rid,"cancel"),"Decline and interrupt this turn")
+            actions.append(cancel)
+            entry.append(actions)
+            self.approval_rows.append(entry)
+        if show and count:
+            self.right_drawer.set_show_sidebar(True)
+            self.tabs.set_visible_child_name("approvals")
+
+    def decide_approval(self,request_id,decision):
+        record=self.approvals.get(request_id)
+        if not record or decision not in ("accept","decline","cancel"):return
+        if decision=="accept" and not record["accept"]:return
+        if record["threadId"]!=self.thread_id or record["turnId"]!=self.turn_id or not self.busy:return
+        if decision=="accept" and self.active_approval_policy=="never":return
+        # Remove before sending to make the callback one-shot; never replay an uncertain result.
+        self.approvals.pop(request_id,None)
+        self.reviewed_request_ids.add(request_id)
+        self.render_approvals()
+        try:
+            if not self.rpc:raise RuntimeError("App-server disconnected")
+            self.rpc.respond(request_id,{"decision":decision})
+            self.log("Approval decision sent: "+decision+" · "+record["title"])
+        except Exception:
+            self.log("Approval delivery failed or uncertain. Do not retry automatically.")
+
+    def clear_turn_reviews(self):
+        self.approvals.clear()
+        self.reviewed_request_ids.clear()
+        self.review_items.clear()
+        self.render_approvals()
+
+    def handle_server_request(self,message):
+        method=message["method"]; ident=message["id"];params=message.get("params") or {}
+        # No implicit grants. Only exact requests belonging to the current active turn can wait for review.
+        if method==PERMISSION_APPROVAL:
+            self.rpc.respond(ident,{"permissions":{},"scope":"turn"})
+            self.log("Additional permission profile declined: no automatic or broad grants")
+        elif method in REVIEWABLE:
+            if ident in self.reviewed_request_ids:return
+            active=(self.busy and self.thread_id and self.turn_id and
+                    params.get("threadId")==self.thread_id and params.get("turnId")==self.turn_id)
+            if not active or self.active_approval_policy=="never":
+                self.reviewed_request_ids.add(ident)
+                self.rpc.respond(ident,{"decision":"decline"})
+                self.log("Approval declined by policy or inactive turn")
+            elif ident not in self.approvals:
+                key=(params.get("threadId"),params.get("turnId"),params.get("itemId"))
+                title,preview,allow,warning=approval_preview(method,params,self.review_items.get(key))
+                self.approvals[ident]={"title":title,"preview":preview,"accept":allow,"warning":warning,
+                                       "threadId":params["threadId"],"turnId":params["turnId"],
+                                       "method":method,"params":dict(params),"item_key":key}
+                self.log("Approval awaiting review: "+title)
+                self.render_approvals(show=True)
+        else:
+            self.rpc.reject(ident)
+            self.log("Unsupported server request declined: "+method)
 
     def current_model(self):
         i=self.model_dropdown.get_selected()
@@ -410,6 +550,8 @@ class Workbench(Adw.ApplicationWindow):
     def select_project(self,_,row):
         if not row: return
         self.project=row.path;self.thread_id=None;self.turn_id=None
+        self.reset_permissions()
+        self.clear_turn_reviews()
         self.project_title.set_text(self.project.name)
         self.project_path.set_text(str(self.project))
         self.buffer.set_text("")
@@ -480,6 +622,8 @@ class Workbench(Adw.ApplicationWindow):
 
     def disconnected(self):
         self.ready=False;self.rpc=None;self.busy=False;self.pending.clear();self.thread_id=None;self.turn_id=None
+        self.clear_turn_reviews()
+        self.reset_permissions()
         self.set_status("App-server disconnected");self.update_controls()
         return False
 
@@ -502,10 +646,12 @@ class Workbench(Adw.ApplicationWindow):
         self.busy=True;self.update_controls()
         def done(result):
             self.thread_id=result["thread"]["id"];self.busy=False
-            self.buffer.set_text("");self.say("New session", "Read-only workspace. Send a message to begin.")
+            self.buffer.set_text("")
+            self.say("New session","Sandbox: "+sandbox+" · approvals: "+approval+". Send a message to begin.")
             self.update_controls();self.refresh_sessions()
             if after:after()
-        params={"cwd":str(self.project),"sandbox":"read-only","approvalPolicy":"never"}
+        sandbox,approval=self.permission_selection()
+        params={"cwd":str(self.project),"sandbox":sandbox,"approvalPolicy":approval}
         selected=self.selection_options()
         if "model" in selected:params["model"]=selected["model"]
         self.request("thread/start",params,done)
@@ -526,7 +672,8 @@ class Workbench(Adw.ApplicationWindow):
                         self.say("You","\n".join(x.get("text","") for x in item.get("content",[]) if x.get("type")=="text"))
                     elif item.get("type")=="agentMessage":self.say("Codex",item.get("text",""))
             self.busy=False;self.update_controls()
-        self.request("thread/resume",{"threadId":row.thread["id"],"cwd":str(self.project),"sandbox":"read-only","approvalPolicy":"never"},done)
+        sandbox,approval=self.permission_selection()
+        self.request("thread/resume",{"threadId":row.thread["id"],"cwd":str(self.project),"sandbox":sandbox,"approvalPolicy":approval},done)
 
     def send_prompt(self,*_):
         if not self.ready or self.busy:return
@@ -536,18 +683,22 @@ class Workbench(Adw.ApplicationWindow):
             self.say("Workbench","Slash commands are not sent as prompts in 0.1. Use the integrated reference and terminal for these commands.")
             return
         def send():
-            self.busy=True;self.streamed.clear();self.update_controls()
+            self.busy=True;self.streamed.clear();self.clear_turn_reviews();self.update_controls()
             self.say("You",text);buf.set_text("")
             options=self.selection_options()
-            params={"threadId":self.thread_id,"input":[{"type":"text","text":text}],"cwd":str(self.project),"approvalPolicy":"never","sandboxPolicy":{"type":"readOnly"}}
+            self.active_sandbox_mode,self.active_approval_policy=self.permission_selection()
+            params={"threadId":self.thread_id,"input":[{"type":"text","text":text}],"cwd":str(self.project)}
+            params.update(turn_permissions(self.active_sandbox_mode,self.active_approval_policy,self.project))
             params.update(options)
+            self.log("Turn permissions: "+self.active_sandbox_mode+" · "+self.active_approval_policy)
             if options:self.log("Turn settings: "+options["model"]+" · "+options.get("effort","default"))
             self.request("turn/start",params,lambda r:self.turn_started(r.get("turn",{})))
         if self.thread_id:send()
         else:self.new_session(after=send)
 
     def turn_started(self,turn):
-        self.turn_id=turn.get("id");self.update_controls()
+        if self.busy:self.turn_id=turn.get("id")
+        self.update_controls()
 
     def stop_turn(self,*_):
         if self.turn_id and self.thread_id:
@@ -555,11 +706,9 @@ class Workbench(Adw.ApplicationWindow):
 
     def handle_message(self,m):
         if "id" in m and "method" in m:
-            method=m["method"]
-            self.log("Server request: "+method+" · denied in read-only prototype")
-            if "requestApproval" in method and method in ("item/commandExecution/requestApproval","item/fileChange/requestApproval"):
-                self.rpc.respond(m["id"],{"decision":"decline"})
-            else:self.rpc.reject(m["id"])
+            try:self.handle_server_request(m)
+            except Exception:
+                self.log("Server request handling failed. No approval was granted.")
             return False
         if "id" in m:
             callback=self.pending.pop(m["id"],None)
@@ -573,7 +722,13 @@ class Workbench(Adw.ApplicationWindow):
             return False
         method=m.get("method","");p=m.get("params",{})
         if p.get("threadId") and p["threadId"]!=self.thread_id:return False
-        if method=="item/agentMessage/delta":
+        if method=="turn/started":
+            if self.busy:self.turn_started(p.get("turn",{}))
+        elif method=="serverRequest/resolved":
+            self.approvals.pop(p.get("requestId"),None)
+            self.reviewed_request_ids.add(p.get("requestId"))
+            self.render_approvals()
+        elif method=="item/agentMessage/delta":
             ident=p.get("itemId")
             if ident not in self.streamed:
                 self.streamed.add(ident);self.buffer.insert_with_tags_by_name(self.buffer.get_end_iter(),"Codex\n","speaker")
@@ -585,9 +740,23 @@ class Workbench(Adw.ApplicationWindow):
                 else:self.append_text("\n\n")
             self.log("Completed: "+str(item.get("type","item")))
         elif method=="item/started":
-            self.log("Started: "+str(p.get("item",{}).get("type","item")))
+            item=p.get("item",{})
+            if item.get("type") in ("commandExecution","fileChange"):
+                self.review_items[(p.get("threadId"),p.get("turnId"),item.get("id"))]=item
+            self.log("Started: "+str(item.get("type","item")))
+        elif method=="item/fileChange/patchUpdated":
+            key=(p.get("threadId"),p.get("turnId"),p.get("itemId"))
+            if key in self.review_items and isinstance(p.get("changes"),list):
+                self.review_items[key]["changes"]=p["changes"]
+                updated=False
+                for review in self.approvals.values():
+                    if review["method"]==FILE_APPROVAL and review["item_key"]==key:
+                        title,preview,allow,warning=approval_preview(FILE_APPROVAL,review["params"],self.review_items[key])
+                        review.update(title=title,preview=preview,accept=allow,warning="Proposed changes updated. Review the latest preview. "+warning)
+                        updated=True
+                if updated:self.render_approvals()
         elif method=="turn/completed":
-            self.busy=False;self.turn_id=None;self.update_controls();self.refresh_sessions()
+            self.busy=False;self.turn_id=None;self.clear_turn_reviews();self.update_controls();self.refresh_sessions()
             self.log("Turn completed: "+str(p.get("turn",{}).get("status","unknown")))
         return False
 
