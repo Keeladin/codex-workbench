@@ -1,4 +1,4 @@
-# Codex Workbench 0.1.4
+# Codex Workbench 0.1.5
 
 A local native Ubuntu client using Python 3, GTK4, Libadwaita and Codex app-server.
 Run: `/usr/bin/python3 workbench.py`
@@ -10,7 +10,7 @@ Use Getting Started to detect the official CLI, install it in your user-local ap
 ## Implemented in 0.1
 
 - Auto-discover project folders under ~/Workspace/Projects, open additional folders and persist them.
-- Native workspace navigator, conversation surface and Git status/activity panels. Independent animated workspace and inspector drawers remember visibility across launches. Ctrl+B toggles workspaces; Ctrl+Shift+B toggles inspector; Ctrl+K opens command search.
+- Native workspace navigator, conversation surface and Git status/activity panels. Compact composer with expandable turn-settings popover, visible permission summary, growing input and Ctrl+Enter to send. Independent animated workspace and inspector drawers remember visibility across launches. Ctrl+B toggles workspaces; Ctrl+Shift+B toggles inspector; Ctrl+K opens command search.
 - Searchable offline starter reference with row tooltips, status, copy buttons, and a scan of installed CLI help (up to 50 command nodes).
 - Local app-server client: initialize, list, start and resume conversations, turn events and interrupt. Model and reasoning-effort pickers query the authenticated app-server catalog and apply supported choices to the next turn.
 - Read-only (default) or workspace-write sandbox, with Never ask (default), On request and Untrusted approval policies. Workspace-write enables workspace and standard temporary writes; network is restricted by default. Explicit one-time command/file/network reviews appear in the inspector approval queue; incomplete or broad grants are declined. Configured tools/MCP may have separate capabilities and their own access controls.

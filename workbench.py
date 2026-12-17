@@ -17,7 +17,7 @@ from model_catalog import normalize_models, preferred_model, selected_options
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.1.4"
+VERSION = "0.1.5"
 HOME = Path.home()
 PROJECTS = HOME / "Workspace/Projects"
 STATE = DATA / "workspaces.json"
@@ -31,6 +31,12 @@ window { background: @window_bg_color; }
 .heading { font-size: 19px; font-weight: 650; }
 .statusbar { padding: 6px 12px; background: @headerbar_bg_color; }
 .composer { padding: 12px; border-radius: 12px; background: @card_bg_color; }
+.message-composer { padding: 8px; border-radius: 14px; background: @card_bg_color; border: 1px solid alpha(@window_fg_color, 0.12); }
+textview.prompt-input, textview.prompt-input text { background-color: transparent; }
+.composer-toolbar { margin-top: 2px; }
+.composer-toolbar .permission-write { color: @warning_color; font-weight: 600; }
+.turn-settings { padding: 14px; }
+
 .command { font-family: monospace; font-size: 12px; font-weight: 600; }
 .transcript { padding: 12px; }
 .brand { color: @accent_color; font-weight: 700; }
@@ -162,39 +168,85 @@ class Workbench(Adw.ApplicationWindow):
         self.buffer.create_tag("speaker",weight=700)
         self.buffer.create_tag("dim",foreground="#8b98a8")
         center.append(scroll(self.transcript))
-        composer=box(margin=6);composer.add_css_class("composer")
-        choices=box(Gtk.Orientation.HORIZONTAL,spacing=10)
-        choices.append(label("Model","dim-label"))
+        self.composer=box(margin=6,spacing=4);self.composer.add_css_class("message-composer")
+        composer=self.composer
+        # Compact, growing input: the message takes priority over controls.
+        self.prompt=Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.prompt.add_css_class("prompt-input")
+        self.prompt.set_top_margin(6);self.prompt.set_bottom_margin(6)
+        self.prompt.set_left_margin(8);self.prompt.set_right_margin(8)
+        prompt_scroll=Gtk.ScrolledWindow()
+        prompt_scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC)
+        prompt_scroll.set_min_content_height(60)
+        prompt_scroll.set_max_content_height(165)
+        prompt_scroll.set_propagate_natural_height(True)
+        prompt_scroll.set_child(self.prompt)
+        prompt_overlay=Gtk.Overlay()
+        prompt_overlay.set_child(prompt_scroll)
+        self.prompt_placeholder=label("Ask Codex…","dim-label")
+        self.prompt_placeholder.set_halign(Gtk.Align.START)
+        self.prompt_placeholder.set_valign(Gtk.Align.START)
+        self.prompt_placeholder.set_margin_start(8)
+        self.prompt_placeholder.set_margin_top(6)
+        self.prompt_placeholder.set_can_target(False)
+        prompt_overlay.add_overlay(self.prompt_placeholder)
+        composer.append(prompt_overlay)
+
+        # One understated button opens all four turn settings.
+        ctr=box(Gtk.Orientation.HORIZONTAL,spacing=6);ctr.add_css_class("composer-toolbar")
+        self.settings_btn=Gtk.MenuButton(label="Session default",has_frame=False)
+        self.settings_btn.set_direction(Gtk.ArrowType.UP)
+        self.settings_btn.set_always_show_arrow(True)
+        self.settings_btn.set_tooltip_text("Turn settings: model, reasoning, sandbox and approvals")
+        self.settings_btn.add_css_class("flat")
+        self.settings_popover=Gtk.Popover()
+        self.settings_popover.set_position(Gtk.PositionType.TOP)
+        settings=box(spacing=10);settings.add_css_class("turn-settings")
+        settings.set_size_request(290,-1)
+        settings.append(label("Turn settings","heading"))
+        grid=Gtk.Grid(column_spacing=12,row_spacing=10)
+        settings.append(grid)
         self.model_dropdown=Gtk.DropDown.new_from_strings(["Session default"])
         self.model_dropdown.set_hexpand(True)
         self.model_dropdown.set_tooltip_text("Model used for the next turn; populated from your authenticated Codex account")
-        self.model_dropdown.connect("notify::selected",self.model_changed)
-        choices.append(self.model_dropdown)
-        choices.append(label("Reasoning","dim-label"))
         self.effort_dropdown=Gtk.DropDown.new_from_strings(["Default"])
+        self.effort_dropdown.set_hexpand(True)
         self.effort_dropdown.set_tooltip_text("Choose reasoning depth supported by the selected model")
-        self.effort_dropdown.connect("notify::selected",self.effort_changed)
-        choices.append(self.effort_dropdown)
-        composer.append(choices)
-        permission_row=box(Gtk.Orientation.HORIZONTAL,spacing=10)
-        permission_row.append(label("Sandbox","dim-label"))
         self.sandbox_dropdown=Gtk.DropDown.new_from_strings(["Read-only","Workspace write"])
         self.sandbox_dropdown.set_hexpand(True)
-        permission_row.append(self.sandbox_dropdown)
-        permission_row.append(label("Approvals","dim-label"))
         self.approval_dropdown=Gtk.DropDown.new_from_strings(["Never ask","On request","Untrusted"])
-        permission_row.append(self.approval_dropdown)
-        composer.append(permission_row)
+        self.approval_dropdown.set_hexpand(True)
+        for i,(title,control) in enumerate((
+            ("Model",self.model_dropdown),("Reasoning",self.effort_dropdown),
+            ("Sandbox",self.sandbox_dropdown),("Approvals",self.approval_dropdown))):
+            grid.attach(label(title,"dim-label"),0,i,1,1)
+            grid.attach(control,1,i,1,1)
+        settings.append(label("Changes apply to the next turn. Network access is restricted by default.","dim-label",True))
+        self.settings_popover.set_child(settings)
+        self.settings_btn.set_popover(self.settings_popover)
+        ctr.append(self.settings_btn)
+        # Keep the actual permission posture visible even when settings are closed.
+        self.mode=label("Read-only · Never ask","dim-label")
+        self.mode.set_hexpand(True)
+        self.mode.set_ellipsize(3)
+        ctr.append(self.mode)
+        terminal_btn=button("",self.open_terminal,"Open terminal in selected workspace","utilities-terminal-symbolic")
+        terminal_btn.add_css_class("flat");ctr.append(terminal_btn)
+        self.stop_btn=button("",self.stop_turn,"Stop the current turn","media-playback-stop-symbolic")
+        self.stop_btn.add_css_class("flat");ctr.append(self.stop_btn)
+        self.send_btn=button("",self.send_prompt,"Send message (Ctrl+Enter)","go-up-symbolic")
+        self.send_btn.add_css_class("suggested-action")
+        self.send_btn.add_css_class("circular")
+        ctr.append(self.send_btn)
+        composer.append(ctr);center.append(composer)
+        self.model_dropdown.connect("notify::selected",self.model_changed)
+        self.effort_dropdown.connect("notify::selected",self.effort_changed)
         self.sandbox_dropdown.connect("notify::selected",self.permissions_changed)
         self.approval_dropdown.connect("notify::selected",self.permissions_changed)
-        self.prompt=Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
-        self.prompt.set_size_request(-1,105);composer.append(self.prompt)
-        ctr=box(Gtk.Orientation.HORIZONTAL)
-        self.mode=label("Read-only · No escalation","dim-label",True);self.mode.set_hexpand(True);ctr.append(self.mode)
-        ctr.append(button("Terminal",self.open_terminal,"Open terminal in selected workspace"))
-        self.stop_btn=button("Stop",self.stop_turn);ctr.append(self.stop_btn)
-        self.send_btn=button("Send",self.send_prompt);self.send_btn.add_css_class("suggested-action");ctr.append(self.send_btn)
-        composer.append(ctr);center.append(composer)
+        self.prompt.get_buffer().connect("changed",self.prompt_changed)
+        keys=Gtk.EventControllerKey.new()
+        keys.connect("key-pressed",self.prompt_key)
+        self.prompt.add_controller(keys)
         inspect=box(margin=12);inspect.add_css_class("inspector")
         self.right_drawer.set_sidebar(inspect)
         self.tabs=Gtk.Stack();self.tabs.set_vexpand(True)
@@ -274,14 +326,36 @@ class Workbench(Adw.ApplicationWindow):
     def update_controls(self):
         self.connect_btn.set_sensitive(not self.ready and self.rpc is None and self.auth_state == "authenticated")
         self.new_btn.set_sensitive(self.ready and not self.busy)
-        self.send_btn.set_sensitive(self.ready and not self.busy)
+        prompt_buffer=self.prompt.get_buffer()
+        has_text=bool(prompt_buffer.get_text(prompt_buffer.get_start_iter(),prompt_buffer.get_end_iter(),False).strip())
+        self.send_btn.set_sensitive(self.ready and not self.busy and has_text)
+        self.send_btn.set_visible(not self.busy)
         self.stop_btn.set_sensitive(self.busy and bool(self.turn_id))
+        self.stop_btn.set_visible(self.busy)
+        self.settings_btn.set_sensitive(not self.busy)
         self.project_list.set_sensitive(not self.busy)
         self.session_list.set_sensitive(not self.busy)
         self.model_dropdown.set_sensitive(self.ready and not self.busy and bool(self.models))
         self.effort_dropdown.set_sensitive(self.ready and not self.busy and bool(self.efforts))
         self.sandbox_dropdown.set_sensitive(not self.busy)
         self.approval_dropdown.set_sensitive(not self.busy)
+
+    def prompt_changed(self,buffer):
+        self.prompt_placeholder.set_visible(buffer.get_char_count()==0)
+        self.update_controls()
+
+    def prompt_key(self,_controller,keyval,_keycode,state):
+        if keyval in (Gdk.KEY_Return,Gdk.KEY_KP_Enter) and state & Gdk.ModifierType.CONTROL_MASK:
+            if self.send_btn.get_sensitive():self.send_prompt()
+            return True
+        return False
+
+    def update_composer_summary(self):
+        model=self.current_model()
+        effort=self.current_effort()
+        text=model["label"] if model else "Session default"
+        if effort:text+=" · "+effort.capitalize()
+        self.settings_btn.set_label(text)
 
     def permission_selection(self):
         si=self.sandbox_dropdown.get_selected()
@@ -303,9 +377,15 @@ class Workbench(Adw.ApplicationWindow):
         }
         self.sandbox_dropdown.set_tooltip_text(descriptions[sandbox])
         self.approval_dropdown.set_tooltip_text(policies[approval])
-        self.mode.set_text(("Read-only" if sandbox=="read-only" else "Workspace write")+
-                           " · "+("No escalation" if approval=="never" else "Review required when requested"))
+        policy_label={"never":"Never ask","on-request":"On request","untrusted":"Untrusted"}
+        self.mode.set_text(("Read-only" if sandbox=="read-only" else "Workspace write")+" · "+policy_label[approval])
         self.mode.set_tooltip_text(descriptions[sandbox]+" "+policies[approval])
+        if sandbox=="workspace-write":
+            self.mode.remove_css_class("dim-label")
+            self.mode.add_css_class("permission-write")
+        else:
+            self.mode.remove_css_class("permission-write")
+            self.mode.add_css_class("dim-label")
 
     def reset_permissions(self):
         self.sandbox_dropdown.set_selected(0)
@@ -413,6 +493,7 @@ class Workbench(Adw.ApplicationWindow):
         i=self.effort_dropdown.get_selected()
         tip=self.efforts[i-1]["description"] if 1<=i<=len(self.efforts) else "Use the model's default reasoning depth"
         self.effort_dropdown.set_tooltip_text(tip)
+        self.update_composer_summary()
 
     def populate_efforts(self,desired=None,inherit=False):
         model=self.current_model()
