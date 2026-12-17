@@ -511,5 +511,92 @@ class SessionControllerTests(unittest.TestCase):
         self.assertTrue(is_reference_slash_command("/status",STARTER))
         self.assertTrue(is_reference_slash_command("/plan fix this",STARTER))
 
+
+class AgentActivityTests(unittest.TestCase):
+    def setUp(self):
+        from agent_activity import TurnActivity
+        self.m=TurnActivity(("/tmp/project","thread"),"Review project",observed=True)
+        self.m.bind({"id":"turn","startedAt":10},"running")
+
+    def event(self,method,**params):
+        return self.m.event(method,{"threadId":"thread","turnId":"turn",**params})
+
+    def test_scoping_and_terminal_output(self):
+        from agent_activity import MAX_OUTPUT
+        self.assertFalse(self.event("item/started",threadId="other",item={"id":"bad","type":"commandExecution"}))
+        self.assertFalse(self.event("item/started",turnId="old",item={"id":"bad","type":"commandExecution"}))
+        self.event("item/started",item={"id":"c","type":"commandExecution","command":"echo fixture","status":"inProgress"})
+        self.event("item/commandExecution/outputDelta",itemId="c",delta="x"*(MAX_OUTPUT+10)+"tail")
+        op=self.m.operations["c"]
+        self.assertEqual(len(op.output),MAX_OUTPUT);self.assertTrue(op.output_truncated)
+        self.assertTrue(op.output.endswith("tail"))
+        self.event("item/completed",item={"id":"c","type":"commandExecution","status":"completed","aggregatedOutput":"finished","exitCode":0,"durationMs":100})
+        self.event("item/commandExecution/outputDelta",itemId="c",delta="late")
+        self.m.hydrate_items({"id":"turn","items":[{"id":"c","type":"commandExecution","aggregatedOutput":"stale"}]})
+        self.assertEqual(op.output,"finished");self.assertEqual(op.duration(),.1)
+        self.assertEqual(self.m.command_counts(),(1,1,0))
+        self.event("item/completed",item={"id":"bad","type":"commandExecution","status":"failed","exitCode":2})
+        self.assertEqual(self.m.command_counts(),(2,1,1))
+        self.event("item/completed",item={"id":"private","type":"reasoning","content":["must not retain"]})
+        self.assertNotIn("private",self.m.operations)
+        self.m.bind({"id":"turn","startedAt":10,"completedAt":15},"completed")
+        self.assertEqual(self.m.elapsed(),5)
+
+    def test_plan_and_reported_diff_are_snapshots(self):
+        from agent_activity import diff_summary
+        self.event("turn/plan/updated",plan=[{"step":"Inspect","status":"inProgress"}])
+        self.event("turn/plan/updated",plan=[{"step":"Inspect","status":"completed"},{"step":"Edit","status":"pending"}])
+        self.assertEqual(self.m.plan,[("Inspect","completed"),("Edit","pending")])
+        diff="diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n"
+        self.event("turn/diff/updated",diff=diff+"+extra\n")
+        self.event("turn/diff/updated",diff=diff)
+        self.assertEqual(self.m.diff,diff);self.assertEqual(diff_summary(diff),(["a"],1,1))
+        changes=[{"path":"a","kind":{"type":"update"},"diff":diff}]
+        self.event("item/started",item={"id":"p","type":"fileChange","status":"inProgress","changes":changes})
+        self.assertEqual(self.m.reported_paths(),{"/tmp/project/a"})
+        self.assertFalse(self.m.reported_paths(completed_only=True))
+        self.event("item/fileChange/patchUpdated",itemId="p",changes=[{"path":"b","kind":{"type":"add"},"diff":"+b"}])
+        self.event("item/completed",item={"id":"p","type":"fileChange","status":"completed","changes":changes})
+        self.assertEqual(self.m.reported_paths(completed_only=True),{"/tmp/project/a"})
+        self.event("item/fileChange/patchUpdated",itemId="p",changes=[])
+        self.assertEqual(self.m.reported_paths(completed_only=True),{"/tmp/project/a"})
+
+    def test_interrupted_turn_does_not_confirm_unfinished_patch(self):
+        changes=[{"path":"possibly-unapplied","kind":{"type":"add"},"diff":"+proposal"}]
+        self.event("item/started",item={"type":"fileChange","id":"proposal","status":"inProgress","changes":changes})
+        self.m.bind({"id":"turn","status":"interrupted"},"interrupted")
+        self.assertEqual(self.m.operations["proposal"].status,"uncertain")
+        self.assertFalse(self.m.reported_paths(completed_only=True))
+        self.m.hydrate_items({"id":"turn","status":"interrupted","items":[{"type":"fileChange","id":"proposal","status":"inProgress","changes":changes}]})
+        self.assertFalse(self.m.reported_paths(completed_only=True))
+        self.m.hydrate_items({"id":"turn","status":"interrupted","items":[{"type":"fileChange","id":"proposal","status":"completed","changes":changes}]})
+        self.assertEqual(self.m.reported_paths(completed_only=True),{"/tmp/project/possibly-unapplied"})
+
+    def test_workspace_observations_distinguish_preexisting_and_unattributed_changes(self):
+        import subprocess
+        from agent_snapshot import snapshot_workspace,compare_snapshots
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            def git(*args):subprocess.run(["git","-C",d,*args],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            git("init");git("config","user.name","Fixture");git("config","user.email","fixture@example.invalid")
+            for name in ("pre","same","clear"):(root/name).write_text("base")
+            git("add",".");git("commit","-m","baseline")
+            for name in ("pre","same","clear"):(root/name).write_text("dirty")
+            before=snapshot_workspace(root)
+            self.assertTrue(before.available);self.assertFalse(before.partial)
+            (root/"pre").write_text("other");(root/"agent").write_text("agent reported")
+            (root/"unknown").write_text("unknown");(root/"clear").write_text("base")
+            current=snapshot_workspace(root)
+            self.assertTrue(current.available);self.assertFalse(current.partial)
+            c=compare_snapshots(before,current,{str(root/"agent"),str(root/"pre")})
+            self.assertTrue(c.comparable)
+            self.assertEqual(set(c.changed),{str(root/"agent"),str(root/"pre")})
+            self.assertEqual(c.unchanged,[str(root/"same")]);self.assertEqual(c.cleared,[str(root/"clear")])
+            self.assertEqual(c.unattributed,[str(root/"unknown")])
+            self.assertFalse(compare_snapshots(None,current,{str(root/"agent")}).comparable)
+            before.partial=True
+            c=compare_snapshots(before,current,{str(root/"agent")})
+            self.assertIn(str(root/"agent"),c.uncertain);self.assertNotIn(str(root/"agent"),c.changed)
+
 if __name__ == "__main__":
     unittest.main()

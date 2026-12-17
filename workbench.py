@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Codex Workbench 0.1 — native GTK4 desktop client."""
+"""Codex Workbench — native GTK4 desktop client."""
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -11,9 +11,13 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
 from session_controller import SessionController, DraftStore, PendingRequest, is_reference_slash_command, TERMINAL
 from session_history import HistoryPager, PAGE_SIZE, page_messages, message_text
+from agent_activity import TurnActivity
+from agent_inspector import AgentInspector
+from agent_snapshot import snapshot_workspace, WorkspaceSnapshot
 from catalog import STARTER, discover, merge_reference
 from model_catalog import normalize_models, preferred_model, selected_options
 from inspector_views import FileExplorer, GitInspector
@@ -22,7 +26,7 @@ from chat_markdown import configure_markdown, insert_markdown
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.1.15"
+VERSION = "0.2.0"
 APP_ID = "za.co.jacomvp.CodexWorkbench"
 ICON_NAME = "codex-workbench"
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
@@ -66,6 +70,12 @@ textview.prompt-input, textview.prompt-input text { background-color: transparen
 .side-grip-bar { background: alpha(@window_fg_color, 0.26); border-radius: 2px; }
 .session-tools button { min-width: 0; padding: 4px; }
 .brand { color: @accent_color; font-weight: 700; }
+.agent-subtabs > button { padding: 4px 8px; min-width: 0; }
+.agent-ok { color: @success_color; }
+.agent-error { color: @error_color; }
+.agent-warning { color: @warning_color; }
+.agent-running { color: @accent_color; }
+.agent-muted { opacity: .65; }
 """
 def label(text="", css=None, wrap=False):
     w = Gtk.Label(label=text, xalign=0)
@@ -126,6 +136,7 @@ class Workbench(Adw.ApplicationWindow):
         self.history_boundary = None
         self.history_view_context = None
         self.reference_scanning = False
+        self.agent_activity = None
         self.executable = locate_codex()
         self.auth_state = "unknown"
         self.auth_generation = 0
@@ -149,6 +160,7 @@ class Workbench(Adw.ApplicationWindow):
         self.refresh_reference()
         self.check_cli(connect_after=True)
         self.git_poll=GLib.timeout_add_seconds(8,self.poll_git)
+        self.agent_poll=GLib.timeout_add_seconds(5,self.poll_activity_snapshot)
 
     @property
     def thread_id(self):return self.session.thread_id
@@ -183,6 +195,7 @@ class Workbench(Adw.ApplicationWindow):
         old=self.draft_key()
         self.save_draft()
         self.session.select(ident)
+        self.reset_agent_activity()
         self.reset_transcript()
         self.clear_turn_reviews()
         if migrate:self.drafts.move(old,self.draft_key())
@@ -381,9 +394,9 @@ class Workbench(Adw.ApplicationWindow):
         self.tabs.add_titled(self.file_explorer,"files","Files").set_icon_name("folder-symbolic")
         self.tabs.add_titled(self.git_inspector,"git","Git").set_icon_name("document-edit-symbolic")
         self.tabs.add_titled(ref,"reference","Reference").set_icon_name("help-browser-symbolic")
-        act=box();act.append(label("SESSION ACTIVITY","section-label"))
-        self.activity=Gtk.TextView(editable=False,cursor_visible=False,wrap_mode=Gtk.WrapMode.WORD_CHAR);act.append(scroll(self.activity))
-        self.tabs.add_titled(act,"activity","Activity").set_icon_name("view-list-symbolic")
+        self.agent_inspector=AgentInspector(self)
+        self.activity=self.agent_inspector.diagnostic_view
+        self.tabs.add_titled(self.agent_inspector,"activity","Activity").set_icon_name("view-list-symbolic")
         approval_panel=box()
         approval_panel.append(label("APPROVAL QUEUE","section-label"))
         self.approval_summary=label("No pending approvals.","dim-label",True)
@@ -623,7 +636,7 @@ class Workbench(Adw.ApplicationWindow):
                                     self.session.operation is None and self.session.phase!="interrupting")
         self.stop_btn.set_visible(self.session.phase in ("starting","running","interrupting","uncertain"))
         self.stop_btn.set_tooltip_text("Interrupt current turn" if self.turn_id else "Waiting for server to confirm the turn identity")
-        self.prompt.set_editable(self.session.phase!="starting" and self.session.operation not in ("start","resume","reconcile"))
+        self.prompt.set_editable(self.session.phase!="starting" and self.session.operation not in ("start","resume","reconcile","snapshot"))
         if hasattr(self,"reconnect_btn"):
             uncertain=self.session.phase=="uncertain"
             self.reconnect_btn.set_label("Recheck session" if self.ready else "Reconnect")
@@ -1051,12 +1064,137 @@ class Workbench(Adw.ApplicationWindow):
             if not isinstance(turns,list):raise ValueError("Invalid history response")
             self.render_history(turns,token.mode)
             self.history.accept(token,self.draft_key(),result)
+            self.observe_saved_activity(turns,token.mode)
             self.update_history_controls()
         self.request("thread/turns/list",params,done,failed)
 
     def log(self,message):
-        buf=self.activity.get_buffer();buf.insert(buf.get_end_iter(),str(message)+"\n")
+        buf=self.activity.get_buffer();buf.insert(buf.get_end_iter(),str(message)[:5000]+"\n")
+        if buf.get_char_count()>60000:
+            buf.delete(buf.get_start_iter(),buf.get_iter_at_offset(buf.get_char_count()-40000))
         self.activity.scroll_to_iter(buf.get_end_iter(),0.0,False,0,0)
+
+    def reset_agent_activity(self):
+        self.agent_activity=None
+        if hasattr(self,"agent_inspector"):
+            self.agent_inspector.set_model(None)
+            self.activity.get_buffer().set_text("")
+
+    def set_agent_activity(self,model):
+        self.agent_activity=model
+        self.agent_inspector.set_model(model)
+
+    def ensure_agent_turn(self,turn,phase="running"):
+        ident=turn.get("id")
+        if not ident or not self.thread_id:return None
+        context=self.draft_key()
+        model=self.agent_activity
+        if model is None or model.context!=context or model.turn_id not in (None,ident):
+            objective=self.pending_submission[3] if self.pending_submission else ""
+            model=TurnActivity(context,objective,observed=False)
+            self.set_agent_activity(model)
+        if model.turn_id==ident and model.phase in TERMINAL and phase not in TERMINAL:
+            model.hydrate_items(turn);return model
+        if model.bind(turn,phase):
+            model.hydrate_items(turn)
+            return model
+        return None
+
+    def observe_agent_event(self,method,params):
+        if not self.thread_id or params.get("threadId")!=self.thread_id or not params.get("turnId"):return
+        ident=params["turnId"]
+        if self.session.operation=="snapshot":return
+        # An event may arrive while the resume response is being reconciled.
+        # Telemetry never confirms agent lifecycle or unlocks the composer.
+        active=self.turn_id==ident
+        hinted=(not self.turn_id and self.session.phase in ("starting","uncertain") and self.session.active_hint)
+        if not (active or hinted):return
+        model=self.agent_activity
+        if model is None or model.context!=self.draft_key() or model.turn_id!=ident:
+            model=self.ensure_agent_turn({"id":ident},"running" if active else "uncertain")
+        if model and model.event(method,params):
+            if method=="turn/diff/updated" or method=="item/fileChange/patchUpdated" or (
+                method=="item/completed" and (params.get("item") or {}).get("type")=="fileChange"):
+                self.request_activity_snapshot()
+
+    def observe_saved_activity(self,turns,mode):
+        if mode=="older" or not self.thread_id or not turns:return
+        model=self.agent_activity
+        if self.turn_id:
+            turn=next((t for t in turns if t.get("id")==self.turn_id),None)
+            if turn:
+                model=self.ensure_agent_turn(turn,"running" if self.session.phase=="running" else self.session.phase)
+                if model:self.request_activity_snapshot()
+            return
+        if self.session.phase=="uncertain" and self.session.active_hint and self.session.operation!="snapshot":
+            active=[t for t in turns if t.get("status")=="inProgress"]
+            if len(active)==1:self.ensure_agent_turn(active[0],"uncertain")
+            return
+        if self.session.phase=="uncertain" or self.session.busy:return
+        # Only the newest saved turn; older-page reads remain history-only.
+        turn=turns[0]
+        if turn.get("status") not in TERMINAL:return
+        if model and model.context==self.draft_key() and model.turn_id==turn.get("id") and model.phase in TERMINAL:
+            model.hydrate_items(turn);return
+        model=self.ensure_agent_turn(turn,turn["status"])
+        if model:self.request_activity_snapshot(force=True)
+
+    def poll_activity_snapshot(self):
+        model=self.agent_activity
+        if self.ready and model and model.context==self.draft_key() and model.phase in ("running","uncertain"):
+            self.request_activity_snapshot()
+        return True
+
+    def request_activity_snapshot(self,force=False):
+        model=self.agent_activity
+        if not model or model.context!=self.draft_key() or self.closing:return
+        if model.phase=="preparing":return  # baseline worker must finish before issuing a turn
+        if model.snapshot_busy:
+            if force:model.snapshot_again=True
+            return
+        now=time.monotonic()
+        if not force and now-model.last_snapshot_request<1.5:return
+        model.last_snapshot_request=now;model.snapshot_busy=True;model.changed()
+        def work():
+            try:snapshot=snapshot_workspace(model.context[0])
+            except Exception:snapshot=WorkspaceSnapshot(model.context[0],note="Workspace observation failed.")
+            def done():
+                model.snapshot_busy=False
+                if self.closing or self.agent_activity is not model or self.draft_key()!=model.context:return False
+                model.current=snapshot;model.changed()
+                if model.snapshot_again:
+                    model.snapshot_again=False;self.request_activity_snapshot(force=True)
+                return False
+            GLib.idle_add(done)
+        threading.Thread(target=work,daemon=True).start()
+
+    def prepare_agent_submission(self,text,raw,callback):
+        context=self.draft_key();transport=self.transport_generation
+        model=TurnActivity(context,text,observed=True)
+        self.set_agent_activity(model)
+        self.session.begin_operation("snapshot")
+        model.snapshot_busy=True;model.changed()
+        self.set_status("Recording pre-turn workspace state…");self.update_controls()
+        def work():
+            try:baseline=snapshot_workspace(context[0])
+            except Exception:baseline=WorkspaceSnapshot(context[0],note="Pre-turn observation failed.")
+            def done():
+                model.snapshot_busy=False
+                if self.closing or self.draft_key()!=context or self.transport_generation!=transport or self.session.operation!="snapshot":
+                    if self.agent_activity is model:model.changed()
+                    return False
+                self.session.end_operation()
+                if self.agent_activity is not model:
+                    self.update_controls();return False
+                model.snapshot_busy=False;model.baseline=baseline;model.current=baseline
+                model.last_snapshot_request=time.monotonic();model.changed()
+                if not self.ready or self.busy or self.prompt_text()!=raw:
+                    model.phase="unknown";model.changed();self.update_controls();return False
+                model.phase="starting";model.changed()
+                callback()
+                return False
+            GLib.idle_add(done)
+        threading.Thread(target=work,daemon=True).start()
 
     def set_status(self,text):
         self.status.set_text(text);self.status.set_tooltip_text(text)
@@ -1176,6 +1314,7 @@ class Workbench(Adw.ApplicationWindow):
             return
         self.save_draft()
         self.project=row.path;self.workspace_selected=True;self.session.select(None)
+        self.reset_agent_activity()
         self.pending_submission=None
         self.restore_draft()
         self.clear_turn_reviews()
@@ -1311,9 +1450,13 @@ class Workbench(Adw.ApplicationWindow):
         previous=self.thread_id
         self.session.disconnected()
         if previous!=self.thread_id:
+            self.reset_agent_activity()
             self.restore_draft();self.reset_transcript()
             self.say("Workbench","Connection lost while opening this conversation. Reconnect to restore its history.")
         self.deferred_events.clear();self.clear_turn_reviews()
+        if self.agent_activity and self.agent_activity.phase not in TERMINAL:
+            self.agent_activity.phase="uncertain" if self.thread_id else "unknown"
+            self.agent_activity.changed()
         self.set_status("Disconnected · conversation retained; reconnect before sending" if self.thread_id else "App-server disconnected")
         self.log("App-server disconnected. No pending request will be replayed.")
         self.update_controls()
@@ -1547,7 +1690,9 @@ class Workbench(Adw.ApplicationWindow):
             self.apply_model(model_id,effort,inherit_effort=not bool(effort))
             # Older servers may still return inline turns despite excludeTurns.
             if thread.get("turns"):
-                self.render_history(list(reversed(thread["turns"])),"catchup" if preserve else "initial")
+                turns=list(reversed(thread["turns"]))
+                self.render_history(turns,"catchup" if preserve else "initial")
+                self.observe_saved_activity(turns,"catchup" if preserve else "initial")
             if recover and self.pending_submission:
                 self.say("Workbench","A previous prompt had uncertain delivery. Its draft was preserved; check this conversation before sending it again. Workbench did not retry.")
                 self.pending_submission=None
@@ -1560,6 +1705,7 @@ class Workbench(Adw.ApplicationWindow):
                     params=event.get("params") or {}
                     if event.get("method") in REVIEWABLE and params.get("turnId") and params["turnId"] not in self.session.finished:
                         self.session.observe_started({"id":params["turnId"],"status":"inProgress"})
+                        self.ensure_agent_turn({"id":params["turnId"]},"running")
                         break
             for event in queued:self.handle_message(event)
             if self.session.phase=="uncertain" and self.session.active_hint:
@@ -1569,9 +1715,12 @@ class Workbench(Adw.ApplicationWindow):
                     if self.thread_id!=ident or self.session.generation!=generation or self.session.phase!="uncertain":return
                     active=[t for t in result.get("data",[]) if t.get("status")=="inProgress"]
                     if len(active)==1 and self.session.observe_started(active[0]):
+                        self.ensure_agent_turn(active[0],"running")
                         self.set_status("Active turn recovered · Stop is available")
+                        self.request_activity_snapshot()
                     self.update_controls()
                 self.request("thread/turns/list",{"threadId":ident,"limit":10,"sortDirection":"desc","itemsView":"notLoaded"},latest)
+            if self.turn_id:self.ensure_agent_turn({"id":self.turn_id},self.session.phase)
             self.render_approvals()
             self.update_controls()
             self.load_history()
@@ -1588,6 +1737,9 @@ class Workbench(Adw.ApplicationWindow):
             return
         workspace=self.project
         def send():
+            if self.project!=workspace or not self.thread_id or self.prompt_text()!=raw:return
+            self.prepare_agent_submission(text,raw,submit)
+        def submit():
             if self.project!=workspace or not self.thread_id or self.prompt_text()!=raw:return
             generation=self.session.begin_turn()
             self.pending_submission=(generation,self.draft_key(),raw,text)
@@ -1610,6 +1762,8 @@ class Workbench(Adw.ApplicationWindow):
                 self.session.start_failed(generation,kind=="rpc")
                 if self.session.phase=="failed":self.pending_submission=None
                 elif self.session.phase=="uncertain":self.log("Prompt delivery uncertain; draft preserved. Recheck session; never automatically resend.")
+                if self.agent_activity and self.agent_activity.turn_id is None:
+                    self.agent_activity.phase=self.session.phase;self.agent_activity.changed()
             self.request("turn/start",params,done,failed)
         if self.thread_id:send()
         else:self.new_session(after=send)
@@ -1630,6 +1784,11 @@ class Workbench(Adw.ApplicationWindow):
             self.active_approval_policy="never"
             self.active_sandbox_mode="unknown"
         if self.session.observe_started(turn):
+            # An externally started turn must cancel a baseline capture that has not submitted.
+            if self.session.operation=="snapshot":
+                self.session.end_operation();self.reset_agent_activity()
+                self.log("An active turn was observed before submission; the unsent draft was preserved.")
+            self.ensure_agent_turn(turn,"running")
             self.accept_submission(turn.get("id"))
             self.set_status("Agent running")
         self.update_controls()
@@ -1651,6 +1810,12 @@ class Workbench(Adw.ApplicationWindow):
 
     def complete_turn(self,turn):
         if not self.session.observe_completed(turn):return
+        if self.session.operation=="snapshot":
+            self.session.end_operation();self.reset_agent_activity()
+            self.log("An external turn completed before submission; the unsent draft was preserved.")
+        model=self.ensure_agent_turn(turn,turn.get("status","completed"))
+        if model:
+            model.changed();self.request_activity_snapshot(force=True)
         self.accept_submission(turn.get("id"));self.finish_streams()
         self.clear_turn_reviews()
         status=turn.get("status","unknown")
@@ -1697,6 +1862,7 @@ class Workbench(Adw.ApplicationWindow):
         if p.get("threadId") and p["threadId"]!=self.thread_id:return False
         if p.get("turnId") and (p["turnId"] in self.session.finished or
                                (self.turn_id and p["turnId"]!=self.turn_id)):return False
+        self.observe_agent_event(method,p)
         if method=="turn/started":
             if p.get("threadId")==self.thread_id and self.thread_id:self.turn_started(p.get("turn",{}))
         elif method=="thread/status/changed":
@@ -1714,6 +1880,8 @@ class Workbench(Adw.ApplicationWindow):
             self.show_agent_error(p.get("error") or {},retry)
             if not retry and self.session.phase in ("starting","running","interrupting"):
                 self.session.phase="uncertain"
+                if self.agent_activity and self.agent_activity.phase not in TERMINAL:
+                    self.agent_activity.phase="uncertain";self.agent_activity.changed()
                 self.render_approvals();self.update_controls()
         elif method=="serverRequest/resolved":
             self.approvals.pop(p.get("requestId"),None)
@@ -1869,6 +2037,8 @@ class Workbench(Adw.ApplicationWindow):
     def quit_client(self,*_):
         self.closing=True;self.cancel_pending();self.history.cancel();self.transport_generation+=1
         if getattr(self,"git_poll",0):GLib.source_remove(self.git_poll);self.git_poll=0
+        if getattr(self,"agent_poll",0):GLib.source_remove(self.agent_poll);self.agent_poll=0
+        self.agent_inspector.close()
         self.file_explorer.stop_monitors();self.terminal_panel.close();self.git_inspector.repo_controls.close()
         if self.rpc:self.rpc.close()
         return False

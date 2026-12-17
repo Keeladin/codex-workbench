@@ -296,9 +296,11 @@ def main():
             win.handle_message({"id":ident,"error":{"message":"fixture rejected request"}})
         def notification(method,params):
             win.handle_message({"method":method,"params":{"threadId":win.thread_id,**params}})
+        def send_prompt():
+            win.send_prompt();wait_for(lambda:win.session.operation!="snapshot")
         prompt=win.prompt.get_buffer()
         prompt.set_text("/home/jaco/project inspect")
-        win.send_prompt()
+        send_prompt()
         assert rpc.calls[-1][1]=="turn/start" and win.busy and win.prompt_text()=="/home/jaco/project inspect"
         result("turn/start",{"turn":{"id":"turn-1","status":"inProgress"}})
         assert win.turn_id=="turn-1" and win.busy and win.stop_btn.get_sensitive() and win.prompt_text()==""
@@ -318,9 +320,9 @@ def main():
         notification("turn/completed",{"turn":{"id":"turn-1","status":"failed","error":{"message":"fixture agent failed"}}})
         assert not win.busy and win.turn_id is None and "fixture agent failed" in names(win.buffer)
         prompt.set_text("/srv/app inspect")
-        win.send_prompt();error("turn/start")
+        send_prompt();error("turn/start")
         assert not win.busy and win.prompt_text()=="/srv/app inspect"
-        rpc.fail="turn/start";win.send_prompt()
+        rpc.fail="turn/start";send_prompt()
         assert win.busy and win.session.phase=="uncertain" and win.reconnect_btn.get_visible()
         assert win.prompt_text()=="/srv/app inspect";rpc.fail=None
         win.recover_session()
@@ -356,14 +358,14 @@ def main():
         notification("turn/completed",{"turn":{"id":"resumed-turn","status":"completed"}})
         assert not win.busy and win.thread_id=="fixture-thread" and win.prompt_text()=="draft A"
         # A late response after completion cannot revive the old turn.
-        win.send_prompt();start_id=rpc.calls[-1][0]
+        send_prompt();start_id=rpc.calls[-1][0]
         notification("turn/started",{"turn":{"id":"fast","status":"inProgress"}})
         notification("turn/completed",{"turn":{"id":"fast","status":"completed"}})
         win.handle_message({"id":start_id,"result":{"turn":{"id":"fast","status":"inProgress"}}})
         assert not win.busy and win.turn_id is None
         # Request timeout does not unlock an already confirmed active turn.
         prompt.set_text("timeout fixture")
-        win.send_prompt()
+        send_prompt()
         notification("turn/started",{"turn":{"id":"slow","status":"inProgress"}})
         ident=next(i for i,m,_ in reversed(rpc.calls) if m=="turn/start" and i in win.pending)
         GLib.source_remove(win.pending[ident].timeout);win.pending[ident].timeout=0
@@ -372,7 +374,7 @@ def main():
         notification("turn/completed",{"turn":{"id":"slow","status":"interrupted"}})
         # Failed initial thread creation preserves its draft and releases the opening lock.
         win.switch_thread(None);prompt.set_text("new conversation draft")
-        rpc.fail="thread/start";win.send_prompt();rpc.fail=None
+        rpc.fail="thread/start";send_prompt();rpc.fail=None
         assert not win.busy and win.thread_id is None and win.prompt_text()=="new conversation draft"
         # Failed resume leaves the old conversation attached.
         win.open_thread("fixture-thread");error("thread/resume")
@@ -447,7 +449,7 @@ def main():
         assert plain.count("Question live")==1 and plain.count("Answer three")==1 and "Question two" in plain
         # A disconnected partial stream is replaced by the saved completed message,
         # not repeated alongside it. Local prompt acknowledgements are also deduped.
-        prompt.set_text("Partial fixture prompt");win.send_prompt()
+        prompt.set_text("Partial fixture prompt");send_prompt()
         result("turn/start",{"turn":{"id":"partial-turn","status":"inProgress"}})
         user_item={"type":"userMessage","id":"u-partial","content":[{"type":"text","text":"Partial fixture prompt"}]}
         notification("item/started",{"turnId":"partial-turn","item":user_item})
@@ -465,6 +467,57 @@ def main():
         assert "Partial fixture response finished" in plain and "Answer three" in plain
         win.cancel_pending()
         print("PASS paginated history chronology, retry, overlap, Markdown, stale-page guard, active supervision and reconnect",flush=True)
+
+        # Turn-scoped live telemetry, independent of the Git inspector.
+        win.switch_thread("activity-fixture")
+        prompt.set_text("Inspect and edit fixture")
+        send_prompt()
+        activity=win.agent_activity;inspector=win.agent_inspector
+        assert activity.baseline and activity.baseline.available and rpc.calls[-1][1]=="turn/start"
+        result("turn/start",{"turn":{"id":"activity-turn","status":"inProgress"}})
+        assert activity.turn_id=="activity-turn" and inspector.model is activity
+        def live(method,**params):notification(method,{"turnId":"activity-turn",**params})
+        live("turn/plan/updated",plan=[{"step":"Inspect","status":"completed"},{"step":"Edit","status":"inProgress"},{"step":"Check","status":"pending"}])
+        live("item/started",item={"id":"activity-command","type":"commandExecution","command":"echo fixture","cwd":str(project),"status":"inProgress"})
+        live("item/commandExecution/outputDelta",itemId="activity-command",delta="fixture output")
+        inspector.stack.set_visible_child_name("timeline");inspector.render(force=True)
+        operation=inspector.rows["activity-command"];operation.widget.set_expanded(True)
+        assert "fixture output" in operation.text
+        live("item/completed",item={"id":"activity-command","type":"commandExecution","status":"completed","aggregatedOutput":"fixture output complete","exitCode":0,"durationMs":140})
+        inspector.render(force=True)
+        assert "Exit code: 0" in operation.text and operation.text.count("fixture output")==1
+        inspector.stack.set_visible_child_name("plan");inspector.render(force=True)
+        assert abs(inspector.plan_progress.get_fraction()-1/3)<.01
+        assert "1 of 3" in inspector.plan_caption.get_text()
+        patch="diff --git a/agent-change.txt b/agent-change.txt\n--- /dev/null\n+++ b/agent-change.txt\n@@ -0,0 +1 @@\n+fixture change\n"
+        changes=[{"path":str(project/"agent-change.txt"),"kind":{"type":"add"},"diff":patch}]
+        live("item/started",item={"type":"fileChange","id":"activity-patch","status":"inProgress","changes":changes})
+        inspector.stack.set_visible_child_name("changes");inspector.render(force=True)
+        assert "not confirmed applied" in inspector.patch_provenance.get_text()
+        (project/"agent-change.txt").write_text("fixture change\n")
+        (project/"other-change.txt").write_text("other origin\n")
+        live("item/fileChange/patchUpdated",itemId="activity-patch",changes=changes)
+        live("item/completed",item={"type":"fileChange","id":"activity-patch","status":"completed","changes":changes})
+        live("turn/diff/updated",diff=patch)
+        win.request_activity_snapshot(force=True)
+        wait_for(lambda:activity.current and str(project/"agent-change.txt") in activity.current.files and not activity.snapshot_busy)
+        inspector.render(force=True)
+        assert "+1" in inspector.change_summary.get_text() and "+fixture change" in inspector.patch_text
+        assert "overlaps completed agent patch" in inspector.comparison_text and "other-change.txt" in inspector.comparison_text
+        assert "origin unknown" in inspector.comparison_text
+        revision=activity.revision
+        notification("turn/plan/updated",{"turnId":"stale","plan":[]})
+        notification("turn/diff/updated",{"threadId":"elsewhere","turnId":"activity-turn","diff":"bad"})
+        assert activity.revision==revision
+        notification("turn/completed",{"turn":{"id":"activity-turn","status":"completed","durationMs":1000}})
+        assert activity.phase=="completed" and not win.busy
+        win.request_activity_snapshot(force=True)
+        win.switch_thread("activity-other")
+        wait_for(lambda:not activity.snapshot_busy)
+        assert win.agent_activity is None and inspector.model is None
+        assert inspector.patch_dropdown.get_model().get_string(0)=="No reported patches"
+        win.cancel_pending()
+        print("PASS live agent timeline, command output, plan, patch provenance, workspace comparison and stale-event isolation",flush=True)
         win.reset_transcript()
         win.append_stream("a","Code:\n\n")
         markdown="Code:\n\n"+chr(96)*3+"python\ndef answer():\n    return 42\n"+chr(96)*3
