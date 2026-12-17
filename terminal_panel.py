@@ -25,6 +25,21 @@ class TerminalPanel(Gtk.Box):
         self.owner=owner;self.project=Path.home();self.shell_project=None
         self.pid=None;self.starting=False;self.cancel=None
         self.add_css_class("terminal-drawer")
+        self.grip=Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.grip.add_css_class("terminal-grip")
+        self.grip.set_cursor_from_name("row-resize")
+        self.grip.set_tooltip_text("Drag to resize terminal height (Up/Down when focused)")
+        self.grip.set_focusable(True)
+        bar=Gtk.Box();bar.add_css_class("terminal-grip-bar")
+        bar.set_size_request(42,3);bar.set_halign(Gtk.Align.CENTER);bar.set_valign(Gtk.Align.CENTER)
+        bar.set_hexpand(True);self.grip.append(bar);self.append(self.grip)
+        resize_keys=Gtk.EventControllerKey.new()
+        def resize_key(_ctrl,key,_code,_mods):
+            if key==Gdk.KEY_Up:owner.resize_terminal(self.body_height+24);return True
+            if key==Gdk.KEY_Down:owner.resize_terminal(self.body_height-24);return True
+            return False
+        resize_keys.connect("key-pressed",resize_key);self.grip.add_controller(resize_keys)
+        self.body_height=225;self.terminal_scroll=None
         header=Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,spacing=3)
         self.title=Gtk.Label(label="Terminal",xalign=0,hexpand=True,ellipsize=3)
         self.title.add_css_class("dim-label");header.append(self.title)
@@ -47,11 +62,16 @@ class TerminalPanel(Gtk.Box):
             keys=Gtk.EventControllerKey.new();keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
             keys.connect("key-pressed",self.keypress);self.term.add_controller(keys)
             sc=Gtk.ScrolledWindow();sc.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC)
-            sc.set_min_content_height(225);sc.set_child(self.term);self.append(sc)
+            sc.set_min_content_height(self.body_height);sc.set_propagate_natural_height(False)
+            sc.set_child(self.term);self.append(sc);self.terminal_scroll=sc
         else:
             msg=Gtk.Label(label="Native VTE bindings unavailable. Use the external terminal button.",wrap=True,xalign=0)
             self.append(msg);self.start.set_sensitive(False);self.copy.set_sensitive(False);self.paste.set_sensitive(False)
+            self.grip.set_visible(False)
         self.update_title()
+    def set_body_height(self,height):
+        self.body_height=int(height)
+        if self.terminal_scroll:self.terminal_scroll.set_min_content_height(self.body_height)
     def keypress(self,_keys,key,_code,mods):
         mask=Gdk.ModifierType.CONTROL_MASK|Gdk.ModifierType.SHIFT_MASK
         if mods&mask==mask:

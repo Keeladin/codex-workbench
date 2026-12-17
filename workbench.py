@@ -20,7 +20,10 @@ from chat_markdown import configure_markdown, insert_markdown
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.1.8"
+VERSION = "0.1.9"
+DEFAULT_TERMINAL_HEIGHT = 225
+MIN_TERMINAL_HEIGHT = 96
+MAX_TERMINAL_HEIGHT = 1200
 HOME = Path.home()
 PROJECTS = HOME / "Workspace/Projects"
 STATE = DATA / "workspaces.json"
@@ -44,6 +47,9 @@ textview.prompt-input, textview.prompt-input text { background-color: transparen
 .command { font-family: monospace; font-size: 12px; font-weight: 600; }
 .transcript { padding: 12px; }
 .terminal-drawer { background: @sidebar_bg_color; padding: 4px 10px 6px; }
+.terminal-grip { min-height: 10px; border-radius: 4px; }
+.terminal-grip:hover, .terminal-grip:focus-visible { background: alpha(@window_fg_color, 0.09); }
+.terminal-grip-bar { background: alpha(@window_fg_color, 0.35); border-radius: 2px; }
 .session-tools button { min-width: 0; padding: 4px; }
 .brand { color: @accent_color; font-weight: 700; }
 """
@@ -302,12 +308,20 @@ class Workbench(Adw.ApplicationWindow):
         self.approval_page=self.tabs.add_titled(approval_panel,"approvals","Approvals")
         self.approval_page.set_icon_name("security-high-symbolic")
         self.tabs.set_visible_child_name("reference")
+        self.terminal_height=DEFAULT_TERMINAL_HEIGHT;self.terminal_drag_origin=None
         self.terminal_panel=TerminalPanel(self)
         self.terminal_drawer=Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP,transition_duration=180)
         self.terminal_drawer.set_child(self.terminal_panel)
         self.terminal_drawer.set_vexpand(False);self.terminal_drawer.set_visible(False)
         self.terminal_drawer.connect("notify::child-revealed",self.terminal_reveal_finished)
         root.append(self.terminal_drawer)
+        # Track drag coordinates on the stable root rather than the moving grip.
+        drag=Gtk.GestureDrag();drag.set_button(1)
+        drag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        drag.connect("drag-begin",self.terminal_drag_begin,root)
+        drag.connect("drag-update",self.terminal_drag_update)
+        drag.connect("drag-end",self.terminal_drag_end)
+        root.add_controller(drag)
         self.tabs.connect("notify::visible-child-name",lambda *_:self.poll_git_once())
         self.configure_drawers()
         foot=box(Gtk.Orientation.HORIZONTAL,spacing=8);foot.add_css_class("statusbar")
@@ -333,6 +347,9 @@ class Workbench(Adw.ApplicationWindow):
             if not isinstance(state,dict):state={}
         except (OSError,ValueError):
             state={}
+        height=state.get("terminal_height",DEFAULT_TERMINAL_HEIGHT)
+        if type(height) is int:self.terminal_height=max(MIN_TERMINAL_HEIGHT,min(MAX_TERMINAL_HEIGHT,height))
+        self.apply_terminal_height()
         pairs=((self.left_drawer,self.left_toggle,"workspaces"),(self.right_drawer,self.right_toggle,"inspector"))
         for drawer,toggle,key in pairs:
             visible=state.get(key,True) is not False
@@ -344,18 +361,56 @@ class Workbench(Adw.ApplicationWindow):
     def drawer_changed(self,drawer,toggle):
         if toggle.get_active()!=drawer.get_show_sidebar():
             toggle.set_active(drawer.get_show_sidebar())
+        self.save_layout()
+
+    def save_layout(self):
         try:
             LAYOUT_STATE.parent.mkdir(parents=True,exist_ok=True)
             temp=LAYOUT_STATE.with_name(LAYOUT_STATE.name+".tmp")
-            temp.write_text(json.dumps({"workspaces":self.left_drawer.get_show_sidebar(),"inspector":self.right_drawer.get_show_sidebar()},indent=2))
+            temp.write_text(json.dumps({"workspaces":self.left_drawer.get_show_sidebar(),"inspector":self.right_drawer.get_show_sidebar(),"terminal_height":self.terminal_height},indent=2))
             temp.replace(LAYOUT_STATE)
         except OSError:
             pass
 
+    def terminal_height_limit(self):
+        # Leave space for the composer and main workspace on smaller displays.
+        window_height=self.get_height() or self.get_default_size()[1]
+        return max(MIN_TERMINAL_HEIGHT,min(MAX_TERMINAL_HEIGHT,window_height-340))
+
+    def apply_terminal_height(self):
+        effective=max(MIN_TERMINAL_HEIGHT,min(self.terminal_height,self.terminal_height_limit()))
+        self.terminal_panel.set_body_height(effective)
+
+    def resize_terminal(self,height,save=True):
+        self.terminal_height=max(MIN_TERMINAL_HEIGHT,min(int(height),self.terminal_height_limit()))
+        self.apply_terminal_height()
+        if save:self.save_layout()
+
+    def terminal_drag_begin(self,gesture,x,y,root):
+        self.terminal_drag_origin=None
+        if not self.terminal_drawer.get_reveal_child() or not self.terminal_panel.grip.get_visible():
+            gesture.set_state(Gtk.EventSequenceState.DENIED);return
+        ok,bounds=self.terminal_panel.grip.compute_bounds(root)
+        if not ok or not (bounds.get_x()<=x<=bounds.get_x()+bounds.get_width()
+                          and bounds.get_y()<=y<=bounds.get_y()+bounds.get_height()):
+            gesture.set_state(Gtk.EventSequenceState.DENIED);return
+        self.terminal_drag_origin=self.terminal_panel.body_height
+        self.terminal_panel.grip.grab_focus()
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+
+    def terminal_drag_update(self,_gesture,_x,dy):
+        if self.terminal_drag_origin is not None:
+            self.resize_terminal(self.terminal_drag_origin-dy,save=False)
+
+    def terminal_drag_end(self,_gesture,_x,_dy):
+        if self.terminal_drag_origin is not None:
+            self.terminal_drag_origin=None;self.save_layout()
+
     def set_terminal_visible(self,visible):
         if visible and not self.workspace_selected:
             self.set_status("Choose a workspace first in Getting Started");return
-        if visible:self.terminal_drawer.set_visible(True)
+        if visible:
+            self.apply_terminal_height();self.terminal_drawer.set_visible(True)
         self.terminal_drawer.set_reveal_child(visible)
         if not visible and not self.terminal_drawer.get_child_revealed():self.terminal_drawer.set_visible(False)
         self.terminal_chevron.set_from_icon_name("pan-down-symbolic" if visible else "pan-up-symbolic")

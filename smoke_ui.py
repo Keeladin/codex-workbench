@@ -104,17 +104,33 @@ def main():
         win.set_terminal_visible(True)
         wait_for(lambda:bool(win.terminal_panel.pid))
         pid=win.terminal_panel.pid
+        old_measure=win.terminal_panel.measure(Gtk.Orientation.VERTICAL,-1)[0]
+        win.resize_terminal(340)
+        assert win.terminal_panel.terminal_scroll.get_min_content_height()==340
+        assert win.terminal_panel.measure(Gtk.Orientation.VERTICAL,-1)[0]>old_measure
+        win.terminal_drag_origin=340
+        win.terminal_drag_update(None,0,-60)
+        assert win.terminal_panel.body_height==400
+        win.terminal_drag_end(None,0,-60)
+        win.resize_terminal(340)
+        assert '"terminal_height": 340' in w.LAYOUT_STATE.read_text()
         assert Path("/proc").joinpath(str(pid),"cwd").resolve()==project
         win.set_terminal_visible(False)
         wait_for(lambda:not win.terminal_drawer.get_visible())
         assert win.terminal_panel.pid==pid and win.left_drawer.get_vexpand()
         win.set_terminal_visible(True);assert win.terminal_panel.pid==pid
+        assert win.terminal_panel.body_height==340
         # Exit only the smoke fixture's own shell.
         win.terminal_panel.term.feed_child(b"exit\n")
         wait_for(lambda:win.terminal_panel.pid is None)
         win.set_terminal_visible(False)
         print("PASS native terminal, workspace cwd, collapse/reopen and shell lifetime",flush=True)
         win.quit_client();win.destroy()
+        restored=w.Workbench(app)
+        assert restored.terminal_height==340 and restored.terminal_panel.body_height==340
+        assert not restored.terminal_drawer.get_visible()
+        restored.quit_client();restored.destroy()
+        print('PASS terminal height resize, measured layout and saved preference',flush=True)
     print("GTK smoke passed",flush=True)
 
 if __name__=="__main__":main()
