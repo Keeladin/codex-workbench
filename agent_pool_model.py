@@ -2,7 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
-from workflow_model import WorkflowStore, record
+from workflow_model import WorkflowStore, record, STATES
 from session_controller import TERMINAL
 from agent_activity import TurnActivity
 
@@ -40,6 +40,11 @@ class AgentStore(WorkflowStore):
                 raise ValueError("Invalid agent permissions or role.")
             if not Path(item["cwd"]).is_absolute() or not Path(item["origin"]).is_absolute():
                 raise ValueError("Invalid agent workspace.")
+            if item.get("submission","unknown") not in ("unknown","not-sent","attempted","rejected"):
+                raise ValueError("Invalid agent submission state.")
+            before=item.get("task_before")
+            if before is not None and (not isinstance(before,dict) or before.get("status") not in STATES or ("agent" in before and not isinstance(before["agent"],str))):
+                raise ValueError("Invalid prior task assignment.")
             seen.add(item["id"])
             if item["thread"]:threads.add(item["thread"])
         self.revision=hashlib.sha256(data).digest()
@@ -49,7 +54,8 @@ class AgentStore(WorkflowStore):
 def new_agent(name,role,origin,tree,sandbox,approval,task=None):
     return record(name=name,role=role,origin=str(origin),cwd=tree.path,thread="",turn="",status="creating",
                   sandbox=sandbox,approval=approval,task=task["id"] if task else "",
-                  task_title=task["title"] if task else "",branch=tree.branch,head=tree.head)
+                  task_title=task["title"] if task else "",branch=tree.branch,head=tree.head,
+                  submission="not-sent",task_before={k:task[k] for k in ("status","agent") if k in task} if task else None)
 
 
 def verify_thread(result,job,known=()):
@@ -69,6 +75,29 @@ def verify_thread(result,job,known=()):
         if not isinstance(roots,list) or any(not isinstance(r,str) or not Path(r).is_absolute() or not Path(r).resolve().is_relative_to(Path(job["cwd"])) for r in roots):
             raise ValueError("Thread reports unexpected writable roots. No prompt sent.")
     return ident
+
+
+def restore_failed_delegation(board,entry):
+    """Restore only the exact assignment still owned by a demonstrably unsent/rejected launch."""
+    if entry.get("submission") not in ("not-sent","rejected") or entry.get("turn"):
+        return False
+    before=entry.get("task_before")
+    if not before:return False
+    task=next((t for t in board["tasks"] if t["id"]==entry["task"]),None)
+    if not task or task.get("agent")!=entry["id"] or task["status"]!="In progress" or task["thread"]:
+        return False
+    task["status"]=before["status"]
+    if "agent" in before:task["agent"]=before["agent"]
+    else:task.pop("agent",None)
+    return True
+
+
+def disconnected_status(entry,active_hint=False):
+    if not entry["thread"]:return "not-started"
+    if not entry["turn"] and not active_hint:
+        if entry.get("submission")=="not-sent":return "not-started"
+        if entry.get("submission")=="rejected":return "failed"
+    return "unverified"
 
 
 class AgentJob:
@@ -99,7 +128,7 @@ class AgentJob:
         if not self.live and not self.reconciling and not self.data["turn"]:
             return False
         if self.data["status"]!="interrupting":self.data["status"]="running" if self.policy_verified else "unverified"
-        self.data["turn"]=ident
+        self.data["turn"]=ident;self.data["submission"]="attempted"
         if self.activity is None:self.activity=TurnActivity((self.data["cwd"],self.data["thread"]),observed=False)
         self.activity.bind(turn,"running")
         self.activity.hydrate_items(turn)
@@ -111,7 +140,7 @@ class AgentJob:
             return False
         if not self.live and not self.reconciling and not self.data["turn"]:
             return False
-        self.data.update(turn=ident,status=turn["status"])
+        self.data.update(turn=ident,status=turn["status"],submission="attempted")
         if self.activity is None:self.activity=TurnActivity((self.data["cwd"],self.data["thread"]),observed=False)
         self.activity.bind(turn,turn["status"]);self.activity.hydrate_items(turn)
         return True

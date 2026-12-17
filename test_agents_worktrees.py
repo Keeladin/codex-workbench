@@ -83,6 +83,28 @@ class AgentTests(unittest.TestCase):
         b.usage({"tokenUsage":{"total":{"totalTokens":432}}});self.assertEqual(b.tokens,432)
         b.append("a"*40000);self.assertEqual(len(b.output),32000)
 
+    def test_unsent_marker_survives_registry_roundtrip_and_legacy_is_uncertain(self):
+        from agent_pool_model import disconnected_status,restore_failed_delegation
+        with tempfile.TemporaryDirectory() as d:
+            task=record(title="Fixture",notes="",status="Blocked",thread="",agent="prior")
+            entry=new_agent("A","Planner",d,Worktree(d,"a"*40,"branch"),"read-only","never",task)
+            entry.update(thread="empty",status="starting")
+            store=AgentStore(Path(d)/"agents");board=store.load();board["agents"].append(entry);store.save(board)
+            item=store.load()["agents"][0]
+            self.assertEqual(disconnected_status(item),"not-started")
+            self.assertEqual(disconnected_status(item,True),"unverified")
+            task.update(agent=item["id"],status="In progress")
+            tasks={"tasks":[task]}
+            self.assertTrue(restore_failed_delegation(tasks,item))
+            self.assertEqual((task["status"],task["agent"]),("Blocked","prior"))
+            self.assertFalse(restore_failed_delegation(tasks,item))
+            item["submission"]="attempted";task.update(agent=item["id"],status="In progress")
+            self.assertEqual(disconnected_status(item),"unverified")
+            self.assertFalse(restore_failed_delegation(tasks,item))
+            item["submission"]="rejected";self.assertTrue(restore_failed_delegation(tasks,item))
+            item.pop("submission");self.assertEqual(disconnected_status(item),"unverified")
+            item["submission"]="not-sent";item["turn"]="observed";self.assertEqual(disconnected_status(item),"unverified")
+
     def test_verified_policy_and_private_registry(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);tree=Worktree(d,"a"*40,"branch")

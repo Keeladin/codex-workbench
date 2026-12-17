@@ -62,6 +62,25 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn("Check fixtures",wrong["text"])
             self.assertIn("task-only",wrong["text"])
 
+    def test_final_checkpoint_update_exact_identity_and_no_recreation(self):
+        from workflow_model import refresh_checkpoint
+        with tempfile.TemporaryDirectory() as d:
+            task=record(title="Fixture",notes="",status="In progress",thread="t")
+            model=TurnActivity((d,"t"));model.bind({"id":"turn"},"completed")
+            model.current=WorkspaceSnapshot(d,head="before",available=True)
+            entry=checkpoint(task,d,"t","turn","completed",model)
+            board={"checkpoints":[entry.copy(),checkpoint(task,d,"other","turn","completed",None)]}
+            model.current=WorkspaceSnapshot(d,head="after",available=True);model.final_snapshot_done=True
+            updated=checkpoint(task,d,"t","turn","completed",model)
+            self.assertTrue(refresh_checkpoint(board,entry,updated))
+            self.assertEqual(board["checkpoints"][0]["id"],entry["id"])
+            self.assertIn("Post-turn Git observation",board["checkpoints"][0]["text"])
+            self.assertIn("HEAD after",board["checkpoints"][0]["text"])
+            self.assertNotIn("HEAD after",board["checkpoints"][1]["text"])
+            board["checkpoints"].pop(0)
+            self.assertFalse(refresh_checkpoint(board,entry,updated))
+            self.assertEqual(len(board["checkpoints"]),1)
+
     def test_git_review_targets_and_scope(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)

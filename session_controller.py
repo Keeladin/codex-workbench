@@ -22,6 +22,8 @@ class SessionController:
         self.target = None
         self.generation = 0
         self.finished = set()
+        self.fresh_unsent = False
+        self.replacement_required = False
 
     @property
     def busy(self):
@@ -36,6 +38,26 @@ class SessionController:
         self.operation = self.target = None
         self.generation += 1
         self.finished.clear()
+        self.fresh_unsent = False
+        self.replacement_required = False
+
+    def mark_fresh(self):
+        """Only a locally created, verified idle thread is known never submitted."""
+        self.fresh_unsent = bool(self.thread_id and not self.turn_id and self.phase == "idle")
+
+    def abandon_unsent(self):
+        """Keep its draft identity, but require a new thread before sending."""
+        if not self.fresh_unsent or self.turn_id or self.active_hint:
+            return False
+        self.end_operation()
+        self.phase = "idle"
+        self.replacement_required = True
+        self.generation += 1
+        return True
+
+    def observe_activity(self):
+        self.fresh_unsent = False
+        self.replacement_required = False
 
     def begin_operation(self, operation, target=None):
         self.operation, self.target = operation, target
@@ -44,11 +66,12 @@ class SessionController:
         self.operation = self.target = None
 
     def begin_turn(self):
-        if self.busy or not self.thread_id:
+        if self.busy or not self.thread_id or self.replacement_required:
             raise RuntimeError("Conversation is not ready for a new turn")
         self.generation += 1
         self.turn_id = None
         self.phase = "starting"
+        self.observe_activity()
         self.active_hint = False
         return self.generation
 
@@ -60,6 +83,7 @@ class SessionController:
             return False
         if turn.get("status") in TERMINAL:
             return False
+        self.observe_activity()
         self.turn_id = ident
         self.active_hint = True
         if self.phase != "interrupting":
@@ -74,6 +98,7 @@ class SessionController:
             return False
         if not self.turn_id and self.phase not in ("starting", "uncertain"):
             return False
+        self.observe_activity()
         self.finished.add(ident)
         self.phase = "failed" if turn["status"] == "failed" else "idle"
         self.turn_id = None
@@ -92,7 +117,7 @@ class SessionController:
         if self.target and self.target != self.thread_id:
             self.select(self.target)
         self.end_operation()
-        self.phase = "uncertain" if self.thread_id else "idle"
+        self.phase = "uncertain" if self.thread_id and not self.replacement_required else "idle"
         self.active_hint = False
         self.generation += 1
 
@@ -111,6 +136,8 @@ class SessionController:
                   and t["id"] not in self.finished]
         status = thread.get("status") or {}
         status = status.get("type") if isinstance(status, dict) else status
+        if turns or status != "idle":self.observe_activity()
+        else:self.replacement_required = False
         self.active_hint = status=="active" or bool(active) and status not in ("idle","systemError")
         if status in ("idle", "systemError"):
             self.turn_id = None

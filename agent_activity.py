@@ -132,6 +132,9 @@ class TurnActivity:
         self.current=None
         self.snapshot_busy=False
         self.snapshot_again=False
+        self.final_snapshot_pending=False
+        self.final_snapshot_done=False
+        self.final_checkpoint=None
         self.last_snapshot_request=0
         self.observed=observed
         self.revision=0

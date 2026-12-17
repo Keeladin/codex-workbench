@@ -1,4 +1,4 @@
-# Codex Workbench 1.0.0
+# Codex Workbench 1.0.1
 
 A native Ubuntu desktop client using Python 3, GTK4, Libadwaita, VTE and Codex app-server.
 

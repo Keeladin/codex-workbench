@@ -302,6 +302,20 @@ def main():
         def send_prompt():
             win.send_prompt();wait_for(lambda:win.session.operation!="snapshot")
         prompt=win.prompt.get_buffer()
+        # Regression: an archived-filter failure must not retain actionable active rows.
+        win.refresh_sessions();result("thread/list",{"data":[thread],"nextCursor":"next"})
+        stale_row=win.session_list.get_row_at_index(0)
+        win.refresh_sessions();stale_id=rpc.calls[-1][0]
+        win.archived_toggle.set_active(True);error("thread/list")
+        win.handle_message({"id":stale_id,"result":{"data":[thread],"nextCursor":None}})
+        assert not win.session_data and not win.session_actions_available()
+        assert not win.session_menu.get_sensitive() and not win.session_list.get_sensitive()
+        assert win.archived_toggle.get_sensitive()
+        before=len(rpc.calls);win.session_change("thread/unarchive",{"threadId":thread["id"]});win.resume_session(None,stale_row)
+        assert len(rpc.calls)==before
+        win.archived_toggle.set_active(False);result("thread/list",{"data":[thread],"nextCursor":None})
+        assert win.session_actions_available()
+        print("PASS failed archive filter and stale list-response guards",flush=True)
         prompt.set_text("/home/jaco/project inspect")
         send_prompt()
         assert rpc.calls[-1][1]=="turn/start" and win.busy and win.prompt_text()=="/home/jaco/project inspect"
@@ -388,8 +402,25 @@ def main():
         # Failed resume leaves the old conversation attached.
         win.open_thread("fixture-thread");error("thread/resume")
         assert not win.busy and win.thread_id is None and win.prompt_text()=="new conversation draft"
+        # Regression: fresh empty sessions can be replaced, never replayed.
+        win.new_session()
+        result("thread/start",{"thread":{"id":"empty-foreground","cwd":str(project),"status":{"type":"idle"},"turns":[]}})
+        prompt.set_text("Unsent recovery fixture")
+        assert win.add_attachments([project/"tracked.txt"])
+        win.session.begin_operation("snapshot")
+        win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session()
+        error("thread/resume")
+        assert not win.busy and win.session.replacement_required and win.prompt_text()=="Unsent recovery fixture"
+        assert win.attachments and not any(m=="turn/start" for _,m,_ in rpc.calls)
+        win.send_prompt()
+        result("thread/start",{"thread":{"id":"replacement-foreground","cwd":str(project),"status":{"type":"idle"},"turns":[]}})
+        wait_for(lambda:win.session.operation!="snapshot")
+        assert rpc.calls[-1][1]=="turn/start" and rpc.calls[-1][2]["threadId"]=="replacement-foreground"
+        assert win.prompt_text()=="Unsent recovery fixture" and win.attachments
+        error("turn/start")
+        win.switch_thread(None);assert win.prompt_text()=="new conversation draft"
         win.cancel_pending()
-        print("PASS critical agent lifecycle, approvals, errors, drafts, disconnect/recovery, absolute paths and stale replies",flush=True)
+        print("PASS critical agent lifecycle, approvals, errors, drafts, disconnect/recovery, absolute paths, empty-session replacement and stale replies",flush=True)
         # New history uses metadata-only resume and bounded newest-first pages.
         def history_turn(ident,number,status="completed"):
             return {"id":ident,"status":status,"items":[
@@ -792,8 +823,13 @@ def main():
             prompt.set_text("Task fixture prompt");send_prompt()
             result("turn/start",{"turn":{"id":"task-turn","status":"inProgress"}})
             notification("turn/plan/updated",{"turnId":"task-turn","plan":[{"step":"Check fixture","status":"pending"}]})
+            git("commit","--allow-empty","-m","Final checkpoint fixture")
+            final_head=subprocess.check_output(["git","-C",str(project),"rev-parse","HEAD"],text=True).strip()
             notification("turn/completed",{"turn":{"id":"task-turn","status":"completed"}})
             assert len(wf.board["checkpoints"])==1 and "Check fixture" in wf.board["checkpoints"][0]["text"]
+            provisional=wf.board["checkpoints"][0]["id"]
+            wait_for(lambda:"Post-turn Git observation" in wf.board["checkpoints"][0]["text"])
+            assert wf.board["checkpoints"][0]["id"]==provisional and "HEAD "+final_head in wf.board["checkpoints"][0]["text"]
             assert wf.item("tasks")["status"]=="In progress"
             assert wf.store.load()==wf.board
             prompt.set_text("Unsent source draft")
@@ -935,6 +971,36 @@ def main():
             card=pool.request_widgets[2202];card.fields["choice"][0][0][1].set_active(True);card.fields["secret"][2].set_text("fixture-secret")
             card.submit.emit("clicked")
             assert not b.requests and card.fields["secret"][2].get_text()=="" and rpc.responses[-1][0]==2202
+            # Regression: preserve requests received before resume and turn listing confirm identity.
+            pool.disconnected();assert a.data["status"]==b.data["status"]=="unverified"
+            select_agent(a);pool.recheck()
+            a_recovered=thread_payload(a.data["thread"],tree_a,"workspace-write","on-request")
+            a_recovered["thread"]["status"]={"type":"active"}
+            before=len(rpc.responses)
+            win.handle_message({**request,"id":2203})
+            pool_result("thread/resume",a_recovered)
+            win.handle_message({**q,"id":2204,"params":{**q["params"],"threadId":a.data["thread"],"turnId":"agent-turn-a"}})
+            win.handle_message({**request,"id":2205})
+            notification("serverRequest/resolved",{"threadId":a.data["thread"],"turnId":"agent-turn-a","requestId":2205})
+            assert len(rpc.responses)==before and not a.requests
+            pool_result("thread/turns/list",{"data":[{"id":"agent-turn-a","status":"inProgress","items":[]}],"nextCursor":None})
+            assert set(a.requests)=={2203,2204} and len(rpc.responses)==before and pool.can_answer_questions(2204)
+            pool.decide(a,2203,"decline");pool.answer_questions(2204,{},skip=True)
+            assert not a.requests and rpc.responses[-2:]==[(2203,{"decision":"decline"}),(2204,{"answers":{}})]
+            # A different effective policy is not eligible to present or accept approvals.
+            pool.disconnected();select_agent(a);pool.recheck()
+            win.handle_message({**request,"id":2206})
+            changed_policy={**a_recovered,"approvalPolicy":"never"}
+            pool_result("thread/resume",changed_policy)
+            pool_result("thread/turns/list",{"data":[{"id":"agent-turn-a","status":"inProgress","items":[]}],"nextCursor":None})
+            assert a.data["status"]=="unverified" and not a.requests and rpc.responses[-1]==(2206,{"decision":"decline"})
+            select_agent(a);pool.recheck();pool_result("thread/resume",a_recovered)
+            pool_result("thread/turns/list",{"data":[{"id":"agent-turn-a","status":"inProgress","items":[]}],"nextCursor":None})
+            assert a.data["status"]=="running"
+            select_agent(b);pool.recheck()
+            b_recovered=thread_payload(b.data["thread"],tree_b,"read-only","never");b_recovered["thread"]["status"]={"type":"active"}
+            pool_result("thread/resume",b_recovered)
+            pool_result("thread/turns/list",{"data":[{"id":"agent-turn-b","status":"inProgress","items":[]}],"nextCursor":None})
             select_agent(a);pool.steer_dialog();widgets(pool.dialog.get_extra_child(),Gtk.Entry)[0].set_text("Check the fixture")
             pool.dialog.response("apply")
             assert rpc.calls[-1][1]=="turn/steer" and rpc.calls[-1][2]["expectedTurnId"]=="agent-turn-a"
@@ -958,6 +1024,28 @@ def main():
             wait_for(lambda:not pool.blocking)
             assert not pool.active and not win.busy and win.prompt_text()=="Foreground draft"
             assert not pool.pending and not pool.store.load()["agents"][0]["status"] in ("running","unverified")
+            # Regression: definitive launch rejection restores the exact task; a
+            # disconnect before dispatch retires a provably unsent agent.
+            rejected_task=record(title="Rejected fixture",notes="",status="Blocked",thread="")
+            assert wf.mutate(lambda board:board["tasks"].insert(0,rejected_task))
+            current_a=next(t for t in wt.inventory(project) if t.path==tree_a.path)
+            pool.launch(str(project),current_a,"Rejected fixture","Reviewer","read-only","never",rejected_task,"Fixture",{})
+            pool_result("thread/start",thread_payload("rejected-agent",current_a,"read-only","never"))
+            wait_for(lambda:any(m=="turn/start" and i in pool.pending for i,m,_ in rpc.calls))
+            failed_job=next(j for j in pool.jobs.values() if j.data["thread"]=="rejected-agent")
+            rid=next(i for i,m,_ in reversed(rpc.calls) if m=="turn/start" and i in pool.pending)
+            win.handle_message({"id":rid,"error":{"message":"fixture rejected start"}})
+            actual=next(t for t in wf.board["tasks"] if t["id"]==rejected_task["id"])
+            assert actual==rejected_task and failed_job.data["status"]=="failed" and failed_job.data["submission"]=="rejected" and not pool.blocking
+            pool.launch(str(project),current_a,"Empty fixture","Reviewer","read-only","never",None,"Never send",{})
+            pool_result("thread/start",thread_payload("empty-agent",current_a,"read-only","never"))
+            empty=next(j for j in pool.jobs.values() if j.data["thread"]=="empty-agent")
+            before=len([c for c in rpc.calls if c[1]=="turn/start"])
+            pool.disconnected()
+            assert empty.data["status"]=="not-started" and not pool.blocking
+            assert next(d for d in pool.store.load()["agents"] if d["id"]==empty.data["id"])["submission"]=="not-sent"
+            wait_for(lambda:not pool.blocking)
+            assert len([c for c in rpc.calls if c[1]=="turn/start"])==before
             win.cancel_pending()
         finally:Adw.MessageDialog.present=original_present
         win.tabs.set_visible_child_name("reference")
@@ -1102,7 +1190,7 @@ def main():
         result("thread/list",{"data":[{"id":"private-fixture-session","preview":"private-fixture-message"}]})
         assert "Responded" in settings.probe_result
         report=settings.report_text()
-        assert str(project) not in report and "private-fixture" not in report and "Workbench: 1.0.0" in report
+        assert str(project) not in report and "private-fixture" not in report and ("Workbench: "+w.VERSION) in report
         # Closing invalidates diagnostic callbacks and leaves the parent's conversation intact.
         settings.close_window();settings.destroy()
         assert win.settings_window is None and not settings.timer

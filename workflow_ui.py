@@ -7,7 +7,7 @@ from gi.repository import Adw, Gtk, GLib
 from inspector_views import column, row, label, action, scrolled, clear_list, expanded_preview
 from agent_activity import TurnActivity
 from workflow_model import (WorkflowStore, STATES, TERMINAL, record, active_task, link_task,
-                            review_target, report_text, checkpoint, add_checkpoint)
+                            review_target, report_text, checkpoint, add_checkpoint, refresh_checkpoint)
 
 
 class WorkflowPanel(Gtk.Box):
@@ -473,7 +473,25 @@ class WorkflowPanel(Gtk.Box):
                 return True
             return added
         if self.mutate(change):
+            if model and not recovery and any(c["id"]==entry["id"] for c in self.board["checkpoints"]):
+                model.final_checkpoint=(copy.deepcopy(entry),copy.deepcopy(task),turn["status"])
             self.message("Task checkpoint saved." if not recovery else "Recovered task checkpoint from saved history.")
+
+    def refresh_task_checkpoint(self,model):
+        if self.closed or not model.final_checkpoint:return
+        original,task,phase=model.final_checkpoint
+        workspace,thread=model.context
+        if original["thread"]!=thread or original["turn"]!=model.turn_id:return
+        updated=checkpoint(task,workspace,thread,model.turn_id,phase,model)
+        local=self.board is not None and self.store.workspace==workspace
+        try:
+            if local:self.mutate(lambda b:refresh_checkpoint(b,original,updated))
+            else:
+                store=WorkflowStore(self.directory,workspace);board=store.load()
+                if refresh_checkpoint(board,original,updated):store.save(board)
+        except Exception:
+            self.message("Final checkpoint observation could not be saved. Recheck Git state.")
+        finally:model.final_checkpoint=None
 
     def review_item(self, turn, item):
         entry = self.review_record(turn, pending=False)

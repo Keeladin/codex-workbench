@@ -213,6 +213,7 @@ class Workbench(Adw.ApplicationWindow):
         self.active_sandbox_mode="read-only"
         self.session_data = []
         self.session_generation=0;self.session_cursor=None
+        self.session_results_scope=None;self.session_results_state="unloaded"
         self.build()
         self.apply_accessibility()
         self.connect("close-request", self.quit_client)
@@ -1693,7 +1694,7 @@ class Workbench(Adw.ApplicationWindow):
     def request_activity_snapshot(self,force=False):
         model=self.agent_activity
         if not model or model.context!=self.draft_key() or self.closing:return
-        if model.phase=="preparing":return  # baseline worker must finish before issuing a turn
+        if model.phase=="preparing" or model.final_snapshot_pending or model.final_snapshot_done:return
         if model.snapshot_busy:
             if force:model.snapshot_again=True
             return
@@ -1704,11 +1705,29 @@ class Workbench(Adw.ApplicationWindow):
             try:snapshot=snapshot_workspace(model.context[0])
             except Exception:snapshot=WorkspaceSnapshot(model.context[0],note="Workspace observation failed.")
             def done():
+                if model.final_snapshot_pending or model.final_snapshot_done:return False
                 model.snapshot_busy=False
                 if self.closing or self.agent_activity is not model or self.draft_key()!=model.context:return False
                 model.current=snapshot;model.changed()
                 if model.snapshot_again:
                     model.snapshot_again=False;self.request_activity_snapshot(force=True)
+                return False
+            GLib.idle_add(done)
+        threading.Thread(target=work,daemon=True).start()
+
+    def final_activity_snapshot(self,model):
+        # Independent of the current inspector selection and any in-flight pre-completion
+        # poll. Always capture after completion, and update only this checkpoint.
+        if model.final_snapshot_pending or model.final_snapshot_done:return
+        model.final_snapshot_pending=True;model.snapshot_busy=True;model.changed()
+        def work():
+            try:snapshot=snapshot_workspace(model.context[0])
+            except Exception:snapshot=WorkspaceSnapshot(model.context[0],note="Post-turn observation failed.")
+            def done():
+                model.final_snapshot_pending=False;model.final_snapshot_done=True;model.snapshot_busy=False
+                if self.closing:return False
+                model.current=snapshot;model.changed()
+                self.workflow.refresh_task_checkpoint(model)
                 return False
             GLib.idle_add(done)
         threading.Thread(target=work,daemon=True).start()
@@ -1877,7 +1896,7 @@ class Workbench(Adw.ApplicationWindow):
         self.reset_transcript()
         self.say("Workspace ready", "Start a new session or select a saved conversation.")
         self.file_explorer.set_root(self.project);self.terminal_panel.set_project(self.project)
-        self.session_data=[];self.session_cursor=None;self.render_sessions()
+        self.session_data=[];self.session_cursor=None;self.session_results_scope=None;self.session_results_state="unloaded";self.render_sessions()
         self.persist_projects();self.refresh_git();self.refresh_sessions();self.update_controls()
 
     def refresh_git(self,*_):
@@ -2033,6 +2052,7 @@ class Workbench(Adw.ApplicationWindow):
         health=getattr(self.rpc,"health",None)
         if health:self.last_transport_health=health.snapshot()
         self.ready=False;self.rpc=None;self.cancel_pending();self.history.cancel()
+        self.session_results_scope=None;self.session_results_state="unloaded"
         self.integrations.disconnected()
         self.workflow.disconnected()
         self.agents.disconnected()
@@ -2060,15 +2080,21 @@ class Workbench(Adw.ApplicationWindow):
         else:self.check_cli(connect_after=True)
 
     def recover_session(self):
-        if not self.ready or not self.thread_id or self.session.operation:return
+        if not self.ready or not self.thread_id or self.session.operation or self.session.replacement_required:return
         self.open_thread(self.thread_id,recover=True)
 
     def selected_session(self):
         row=self.session_list.get_selected_row()
         return row.thread if row else None
 
-    def session_actions_available(self):
+    def session_filters_available(self):
         return bool(self.ready and self.workspace_selected and not self.busy and not (getattr(self,"git_inspector",None) and self.git_inspector.operation))
+
+    def session_filter_scope(self):
+        return (str(self.project),self.archived_toggle.get_active(),self.session_search.get_text().strip())
+
+    def session_actions_available(self):
+        return bool(self.session_filters_available() and self.session_results_state=="ready" and self.session_results_scope==self.session_filter_scope())
 
     def make_session_menu(self,thread=None):
         """Labelled commands; a row menu targets that exact session."""
@@ -2104,8 +2130,12 @@ class Workbench(Adw.ApplicationWindow):
         archive_icon.set_from_icon_name("edit-undo-symbolic" if archived else "folder-download-symbolic")
         self.session_more.set_visible(bool(self.session_cursor))
         self.session_more.set_sensitive(available and bool(self.session_cursor))
-        self.session_search.set_sensitive(available);self.archived_toggle.set_sensitive(available)
-        self.session_hint.set_text(("Archived" if archived else "Active")+" · "+str(len(self.session_data)))
+        filters=self.session_filters_available()
+        self.session_search.set_sensitive(filters);self.archived_toggle.set_sensitive(filters)
+        self.session_list.set_sensitive(available)
+        state=self.session_results_state
+        hint=str(len(self.session_data)) if state=="ready" and self.session_results_scope==self.session_filter_scope() else "Loading…" if state=="loading" else "Refresh failed · retry" if state=="failed" else "Refresh needed"
+        self.session_hint.set_text(("Archived" if archived else "Active")+" · "+hint)
         row=self.session_list.get_first_child()
         while row:
             if hasattr(row,"session_menu"):row.session_menu.set_sensitive(available)
@@ -2134,26 +2164,39 @@ class Workbench(Adw.ApplicationWindow):
 
     def refresh_sessions(self,*_,more=False):
         if not self.ready or not self.workspace_selected:return
-        cwd=str(self.project);archived=self.archived_toggle.get_active()
+        scope=self.session_filter_scope();cwd,archived,query=scope
+        if more and not (self.session_actions_available() and self.session_cursor):return
         self.session_generation+=1;generation=self.session_generation
-        query=self.session_search.get_text().strip()
         params={"cwd":cwd,"limit":50,"archived":archived,"sourceKinds":["cli","vscode","appServer"]}
         if query:params["searchTerm"]=query
-        if more and self.session_cursor:params["cursor"]=self.session_cursor
-        else:self.session_cursor=None
+        if more:params["cursor"]=self.session_cursor
+        else:
+            self.session_cursor=None;self.session_data=[]
+        self.session_results_scope=None;self.session_results_state="loading"
+        self.render_sessions()
+        def current():
+            return generation==self.session_generation and scope==self.session_filter_scope()
+        def failed(_):
+            if not current():return
+            self.session_results_state="failed"
+            self.update_session_actions()
         def done(result):
-            if generation!=self.session_generation or cwd!=str(self.project):return
-            if not more:self.session_data=[]
+            if not current():return
+            data=result.get("data")
+            if not isinstance(data,list):raise ValueError("Invalid session list")
             known={t["id"] for t in self.session_data}
-            for thread in result.get("data",[]):
+            values=list(self.session_data)
+            for thread in data:
+                if not isinstance(thread,dict) or not isinstance(thread.get("id"),str):raise ValueError("Invalid session identity")
                 if thread.get("cwd") and Path(thread["cwd"])!=Path(cwd):continue
-                if thread.get("id") not in known:self.session_data.append(thread);known.add(thread["id"])
-            self.session_cursor=result.get("nextCursor")
+                if thread["id"] not in known:values.append(thread);known.add(thread["id"])
+            self.session_data=values;self.session_cursor=result.get("nextCursor")
+            self.session_results_scope=scope;self.session_results_state="ready"
             self.render_sessions()
-        self.request("thread/list",params,done)
+        self.request("thread/list",params,done,failed)
 
-    def session_change(self,method,params):
-        if not self.session_actions_available():return
+    def session_change(self,method,params,generation=None):
+        if not self.session_actions_available() or (generation is not None and generation!=self.session_generation):return
         if method not in ("thread/name/set","thread/archive","thread/unarchive","thread/delete"):return
         if not any(t.get("id")==params.get("threadId") for t in self.session_data):return
         self.session.begin_operation("session-change");self.update_controls()
@@ -2178,7 +2221,7 @@ class Workbench(Adw.ApplicationWindow):
     def rename_session(self,*_,thread=None):
         thread=thread or self.selected_session()
         if not thread or self.archived_toggle.get_active() or not self.session_actions_available():return
-        ident=thread["id"]
+        ident=thread["id"];generation=self.session_generation
         dialog=Adw.MessageDialog(transient_for=self,heading="Rename session")
         entry=Gtk.Entry(text=thread.get("name") or "",placeholder_text="Session name")
         dialog.set_extra_child(entry)
@@ -2187,25 +2230,25 @@ class Workbench(Adw.ApplicationWindow):
         dialog.set_close_response("cancel");dialog.set_default_response("cancel")
         dialog.set_response_enabled("rename",bool(entry.get_text().strip()))
         entry.connect("changed",lambda *_:dialog.set_response_enabled("rename",bool(entry.get_text().strip())))
-        dialog.connect("response",lambda _d,r:self.session_change("thread/name/set",{"threadId":ident,"name":entry.get_text().strip()}) if r=="rename" else None)
+        dialog.connect("response",lambda _d,r:self.session_change("thread/name/set",{"threadId":ident,"name":entry.get_text().strip()},generation) if r=="rename" else None)
         dialog.present()
 
     def archive_session(self,*_,thread=None):
         thread=thread or self.selected_session()
         if not thread or not self.session_actions_available():return
-        ident=thread["id"];restore=self.archived_toggle.get_active()
+        ident=thread["id"];restore=self.archived_toggle.get_active();generation=self.session_generation
         verb="Restore" if restore else "Archive"
         title=thread.get("name") or thread.get("preview") or "Untitled session"
         dialog=Adw.MessageDialog(transient_for=self,heading=verb+" session?",body=title+"\n\n"+("Return this conversation to active sessions." if restore else "Hide this conversation from active sessions. It can be restored later."))
         dialog.add_response("cancel","Cancel");dialog.add_response("confirm",verb)
         dialog.set_default_response("cancel");dialog.set_close_response("cancel")
-        dialog.connect("response",lambda _d,r:self.session_change("thread/unarchive" if restore else "thread/archive",{"threadId":ident}) if r=="confirm" else None)
+        dialog.connect("response",lambda _d,r:self.session_change("thread/unarchive" if restore else "thread/archive",{"threadId":ident},generation) if r=="confirm" else None)
         dialog.present()
 
     def delete_session(self,*_,thread=None):
         thread=thread or self.selected_session()
         if not thread or not self.session_actions_available():return
-        ident=thread["id"]
+        ident=thread["id"];generation=self.session_generation
         title=thread.get("name") or thread.get("preview") or "Untitled session"
         # Use the official single-session delete operation; never edit Codex history files.
         dialog=Adw.MessageDialog(transient_for=self,heading="Permanently delete session?",
@@ -2213,19 +2256,22 @@ class Workbench(Adw.ApplicationWindow):
         dialog.add_response("cancel","Cancel");dialog.add_response("delete","Delete permanently")
         dialog.set_default_response("cancel");dialog.set_close_response("cancel")
         dialog.set_response_appearance("delete",Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.connect("response",lambda _d,r:self.session_change("thread/delete",{"threadId":ident}) if r=="delete" else None)
+        dialog.connect("response",lambda _d,r:self.session_change("thread/delete",{"threadId":ident},generation) if r=="delete" else None)
         dialog.present()
 
     def new_session(self,*_,after=None):
         if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
-        choice=self.model_choice() if not self.thread_id or after else resolve_model(self.preferences,self.models)[:2]
+        replacing=self.session.replacement_required
+        choice=self.model_choice() if not self.thread_id or after or replacing else resolve_model(self.preferences,self.models)[:2]
         self.session.begin_operation("start");self.update_controls()
         sandbox,approval=self.permission_selection()
         def done(result):
             thread=result["thread"];ident=thread["id"]
             if Path(thread.get("cwd") or self.project).resolve()!=Path(self.project).resolve():
                 raise RuntimeError("Server returned a different workspace")
-            self.switch_thread(ident,migrate=after is not None,permissions=(sandbox,approval))
+            if ident==self.thread_id:raise ValueError("Fresh session identity was reused")
+            self.switch_thread(ident,migrate=after is not None or replacing,permissions=(sandbox,approval))
+            if thread.get("cwd") and (thread.get("status") or {}).get("type")=="idle" and not thread.get("turns"):self.session.mark_fresh()
             self.apply_model(*choice,inherit_effort=choice[1] is None)
             self.session.end_operation()
             self.reset_transcript()
@@ -2256,6 +2302,7 @@ class Workbench(Adw.ApplicationWindow):
             if self.drafts.load((source[0],ident)) or self.attachment_drafts.get((source[0],ident)) or self.skill_drafts.get((source[0],ident)):
                 raise ValueError("Destination has an existing draft. No turn sent.")
             self.switch_thread(ident,permissions=("read-only","never"))
+            if not thread.get("turns"):self.session.mark_fresh()
             self.apply_model(*choice,inherit_effort=choice[1] is None)
             self.session.end_operation()
             self.say("New session","Read-only · never ask. "+("Review conversation." if review else "Handover draft prepared; review it before sending."))
@@ -2310,6 +2357,7 @@ class Workbench(Adw.ApplicationWindow):
         self.request("review/start",{"threadId":context[1],"target":target,"delivery":"inline"},done,failed)
 
     def resume_session(self,_,row):
+        if not self.session_actions_available() or not any(t is row.thread for t in self.session_data):return
         if self.archived_toggle.get_active():
             self.set_status("Restore the archived session before resuming.")
             return
@@ -2324,6 +2372,9 @@ class Workbench(Adw.ApplicationWindow):
         self.deferred_events.clear()
         self.update_controls()
         def failed(kind):
+            if recover and kind=="rpc" and not self.deferred_events and ident==self.thread_id and self.session.abandon_unsent():
+                self.say("Workbench","The empty session could not be resumed. Your unsent draft and attachments are retained; Send or New session will create a replacement. Nothing was replayed.")
+                return
             if recover or kind!="rpc" or self.deferred_events:
                 self.switch_thread(ident)
                 self.session.phase="uncertain"
@@ -2441,7 +2492,7 @@ class Workbench(Adw.ApplicationWindow):
                 if self.agent_activity and self.agent_activity.turn_id is None:
                     self.agent_activity.phase=self.session.phase;self.agent_activity.changed()
             self.request("turn/start",params,done,failed)
-        if self.thread_id:send()
+        if self.thread_id and not self.session.replacement_required:send()
         else:self.new_session(after=send)
 
     def accept_submission(self,turn_id=None):
@@ -2540,9 +2591,8 @@ class Workbench(Adw.ApplicationWindow):
             self.session.end_operation();self.reset_agent_activity()
             self.log("An external turn completed before submission; the unsent draft was preserved.")
         model=self.ensure_agent_turn(turn,turn.get("status","completed"))
-        if model:
-            model.changed();self.request_activity_snapshot(force=True)
         self.workflow.turn_completed(turn,model)
+        if model:self.final_activity_snapshot(model)
         self.accept_submission(turn.get("id"));self.finish_streams()
         self.clear_turn_reviews()
         status=turn.get("status","unknown")
@@ -2568,6 +2618,8 @@ class Workbench(Adw.ApplicationWindow):
         if hasattr(self,"agents") and self.agents.message(m):return False
         p=m.get("params") or {}
         if self.session.operation in ("resume","reconcile") and p.get("threadId")==self.session.target:
+            if self.session.target==self.thread_id and (p.get("turnId") or m.get("method") in ("turn/started","turn/completed") or (p.get("status") or {}).get("type")=="active"):
+                self.session.observe_activity()
             if len(self.deferred_events)<500:
                 self.deferred_events.append(m);return False
             raise ProtocolError("Resume event buffer full")
@@ -2638,6 +2690,7 @@ class Workbench(Adw.ApplicationWindow):
             if p.get("threadId")==self.thread_id and self.thread_id:self.turn_started(p.get("turn",{}))
         elif method=="thread/status/changed":
             status=p.get("status") or {}
+            if isinstance(status,dict) and status.get("type")=="active":self.session.observe_activity()
             if isinstance(status,dict) and status.get("type")=="active" and self.session.phase in ("idle","failed","starting") and not self.turn_id:
                 self.session.active_hint=True
                 if self.session.phase!="starting":

@@ -190,10 +190,11 @@ def checkpoint(task, workspace, thread, turn="", phase="manual", model=None):
             lines += ["Reported file changes (not independently verified):"] + ["- " + p[:300] for p in sorted(set(paths))[:40]]
         observation = model.current
         if observation and observation.available:
-            lines += [f"Latest Git observation {datetime.fromtimestamp(observation.captured, timezone.utc).isoformat(timespec='seconds')} (may precede completion): HEAD {observation.head or 'unknown'}; "
+            timing="Post-turn Git observation" if model.final_snapshot_done else "Latest Git observation (may precede completion)"
+            lines += [f"{timing} {datetime.fromtimestamp(observation.captured, timezone.utc).isoformat(timespec='seconds')}: HEAD {observation.head or 'unknown'}; "
                       f"{len(observation.files)} observed paths{' (partial)' if observation.partial else ''}."]
         else:
-            lines += ["Git state not verified in this checkpoint."]
+            lines += ["Post-turn Git observation unavailable; Git state not verified." if model.final_snapshot_done else "Git state not verified in this checkpoint."]
     else:
         lines += ["", "No matching turn activity was available; this is a task-only checkpoint."]
     lines += ["", "## Before continuing",
@@ -208,4 +209,14 @@ def add_checkpoint(board, entry):
     if entry["turn"] and any((c["task"], c["thread"], c["turn"]) == (entry["task"], entry["thread"], entry["turn"]) for c in board["checkpoints"]):
         return False
     board["checkpoints"].insert(0, entry)
+    return True
+
+
+def refresh_checkpoint(board,original,updated):
+    """Replace only a matching persisted auto-checkpoint; keep its stable identity."""
+    keys=("id","task","thread","turn")
+    item=next((c for c in board["checkpoints"] if all(c[k]==original[k] for k in keys)),None)
+    if not item or any(item[k]!=updated[k] for k in ("task","thread","turn")):return False
+    if item["text"]==updated["text"]:return False
+    item["text"]=updated["text"]
     return True

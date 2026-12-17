@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.1 — 2026-12-17
+
+Reliability maintenance release:
+- Recover newly created empty foreground sessions without replaying prompts; preserve drafts and attachments. Persist the independent-agent submission boundary so known unsent records can safely release their locks. Legacy or attempted deliveries remain unverified until reconciled.
+- Buffer independent-agent server requests during reconciliation. Restore them only after verification of the exact turn and original permissions; fail closed otherwise.
+- Restore the original task status and previous agent association on a definitively rejected or unsent delegated launch.
+- Prevent session actions on failed, pending or stale filter results.
+- Refresh the exact saved task checkpoint with a post-completion workspace observation, even if the inspector selection changes.
+- Add offline regression and GTK failure-path tests for each correction.
+
 ## 1.0.0 — 2026-12-17
 
 First packaged release:

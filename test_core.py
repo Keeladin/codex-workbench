@@ -492,6 +492,20 @@ class SessionControllerTests(unittest.TestCase):
         c.begin_operation("reconcile","thread");c.disconnected()
         self.assertEqual(c.thread_id,"thread");self.assertTrue(c.busy)
 
+    def test_unsent_recovery_requires_fresh_identity_and_no_delivery_attempt(self):
+        from session_controller import SessionController
+        c=SessionController();c.select("fresh");c.mark_fresh()
+        c.begin_operation("snapshot");c.disconnected()
+        self.assertTrue(c.busy);self.assertTrue(c.abandon_unsent())
+        self.assertFalse(c.busy);self.assertTrue(c.replacement_required)
+        with self.assertRaises(RuntimeError):c.begin_turn()
+        c.select("replacement");c.mark_fresh()
+        c.begin_turn();c.disconnected()
+        self.assertFalse(c.abandon_unsent());self.assertTrue(c.busy)
+        c.select("legacy");c.disconnected();self.assertFalse(c.abandon_unsent())
+        c.select("external");c.mark_fresh();c.observe_activity()
+        c.disconnected();self.assertFalse(c.abandon_unsent())
+
     def test_drafts_and_absolute_paths(self):
         from session_controller import DraftStore,is_reference_slash_command
         from catalog import STARTER
