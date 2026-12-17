@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.pre-*
+*.bak
+*.tmp
+.env
+.env.*
+*.pem
+*.key
+node_modules/
+.DS_Store
