@@ -184,6 +184,30 @@ class AgentTests(unittest.TestCase):
             self.assertTrue(restarted.completed({"id":"old","status":"completed"}))
             self.assertFalse(restarted.active)
 
+    def test_terminal_history_cannot_revive_an_execution(self):
+        from agent_pool_model import terminal_conflict,reconcile_agent
+        from session_controller import TERMINAL
+        running={"id":"A","status":"inProgress"}
+        for outcome in TERMINAL:
+            prior={"id":"A","status":outcome}
+            finished={"method":"turn/completed","params":{"turn":prior}}
+            self.assertTrue(terminal_conflict([running],[],prior))
+            self.assertTrue(terminal_conflict([running],[],prior,withheld=True))
+            mixed=[dict(running,id="B"),dict(prior,status="completed")]
+            self.assertFalse(terminal_conflict(mixed,[],prior,withheld=True))
+            self.assertTrue(terminal_conflict([running],[finished]))
+            self.assertEqual(reconcile_agent("active",[running],None,[finished],1,"A"),("retry",None))
+            # A launch acknowledgment can be delivered after completion.
+            self.assertFalse(terminal_conflict([running],[finished],fresh=False))
+            self.assertFalse(terminal_conflict([prior,dict(running,id="B")],[],prior))
+            self.assertFalse(terminal_conflict([prior],[finished],prior))
+            data=dict(status="running",turn="A",assignment_turn="A",observed_terminal=prior)
+            job=AgentJob(data);job.live=job.policy_verified=True
+            self.assertFalse(job.assignment_verified)
+            self.assertFalse(job.started(running))
+            self.assertTrue(job.needs_recheck and not job.live and not job.policy_verified)
+            self.assertEqual(data["observed_terminal"],prior)
+
     def test_conflicting_terminal_evidence_is_never_last_writer_wins(self):
         from agent_pool_model import reconcile_agent
         for first in ("failed","interrupted","completed"):

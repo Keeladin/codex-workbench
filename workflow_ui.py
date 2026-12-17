@@ -431,6 +431,23 @@ class WorkflowPanel(Gtk.Box):
             return pending
         return None
 
+    def pending_outcomes(self,thread):
+        if not self.board:return {}
+        return {p["turn"]:p["outcome"] for task in self.board["tasks"]
+                if (p:=task.get("pending")) and p["thread"]==thread and p.get("outcome")}
+
+    def retain_outcome(self,thread,ident,status):
+        """Persist only the status on the exact pending task, never the event."""
+        if not self.board:return
+        def matches(task):
+            p=task.get("pending") or {}
+            return p.get("thread")==thread and p.get("turn")==ident and "outcome" not in p
+        if any(matches(task) for task in self.board["tasks"]):
+            def store(board):
+                for task in board["tasks"]:
+                    if matches(task):task["pending"]["outcome"]=status
+            self.mutate(store)
+
     def exclude_ambiguous_turns(self):
         """Retire only interrupted checkpoint captures, keeping the task link."""
         thread=self.owner.thread_id
@@ -485,7 +502,9 @@ class WorkflowPanel(Gtk.Box):
 
     def save_task_checkpoint(self,turn,model,recovery=False):
         ident=turn["id"]
-        if self.owner.session.unbound_activity or ident in self.owner.session.excluded_turns:return
+        if not self.owner.session.can_checkpoint(turn):return
+        expected=self.pending_outcomes(self.owner.thread_id).get(ident)
+        if expected and expected!=turn["status"]:return
         task=self.capture.pop((self.owner.thread_id,ident),None) or self.pending_task(ident)
         if task is None and not recovery:
             task=active_task(self.board,self.owner.thread_id)

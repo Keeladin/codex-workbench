@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.6 — 2026-12-17
+
+- Treat early approval and question requests as execution evidence before dispatch. Keep the workspace locked when an older completion arrives and verify the new identity before enabling Stop.
+- Preserve foreground terminal outcomes across interrupted checks and retain the status on the exact pending task. Recover consistent failures once and withhold disputed checkpoints.
+- Reject history that reports a finished execution as running. Preserve background failure evidence through repeated checks and registry reloads while allowing independent turns to recover.
+- Exercise reordered lifecycle events, repeated disconnects, task storage and control permissions with offline, GTK and installed CLI tests.
+
 ## 1.0.5 — 2026-12-17
 
 - Keep the foreground workspace locked when a new turn or runtime transition precedes an older completion. Verify execution history before enabling Stop and exclude ambiguous turns from task checkpoints.

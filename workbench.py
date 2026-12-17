@@ -39,7 +39,7 @@ from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
 from rpc_protocol import ProtocolError
 from private_state import read_json, write_json, private_directory
 from session_controller import (SessionController, DraftStore, PendingRequest, is_reference_slash_command,
-                                archived_resume_error, TERMINAL)
+                                archived_resume_error, disputed_outcomes, execution_identity, TERMINAL)
 from session_history import HistoryPager, PAGE_SIZE, page_messages, message_text
 from interaction import (QUESTION_METHOD,attachment,validate_attachments,build_input,display_input,parse_questions,question_response)
 from interaction_ui import AttachmentBar,QuestionCard
@@ -2588,6 +2588,7 @@ class Workbench(Adw.ApplicationWindow):
                     except Exception:pass
             self.deferred_events.clear()
         attempts=0
+        previously_excluded=set(self.session.excluded_turns) if self.thread_id==ident else set()
         def check():
             nonlocal attempts
             attempts+=1
@@ -2597,6 +2598,12 @@ class Workbench(Adw.ApplicationWindow):
                 thread=result["thread"]
                 if thread["id"]!=ident or Path(thread.get("cwd") or self.project).resolve()!=Path(self.project).resolve():
                     raise RuntimeError("Server returned a different conversation or workspace")
+                saved=self.workflow.pending_outcomes(ident)
+                if saved:
+                    self.switch_thread(ident)
+                    self.session.begin_operation("reconcile",ident)
+                    for turn_id,outcome in saved.items():
+                        self.session.retain_terminal(turn_id,outcome)
                 same=self.thread_id==ident
                 known=self.turn_id if same else None
                 inline=thread.get("turns") or []
@@ -2604,15 +2611,12 @@ class Workbench(Adw.ApplicationWindow):
                 if known:active.add(known)
                 events=self.deferred_events
                 for event in events:
-                    params=event.get("params") or {}
-                    if event.get("method")=="turn/started":
-                        active.add((params.get("turn") or {}).get("id"))
-                    elif "id" in event and params.get("turnId"):
-                        active.add(params["turnId"])
+                    observed=execution_identity(event)
+                    if observed:active.add(observed)
                 status=(thread.get("status") or {}).get("type")
                 # Keep routine resumes lightweight. Once a newer execution is
                 # possible, metadata alone can no longer settle the lock.
-                if not ((same and self.session.unbound_activity) or len(active)>1
+                if not ((same and (self.session.unbound_activity or self.session.awaiting_history)) or len(active)>1
                         or terminal_conflict(inline,events)
                         or any(e.get("method") in ("turn/started","turn/completed") for e in events)
                         or (known and status=="active" and not inline)
@@ -2635,10 +2639,16 @@ class Workbench(Adw.ApplicationWindow):
                     else:incomplete("conflict")
                 def classify(history):
                     if not thread.get("cwd") or self.session.runtime_epoch!=epoch:return "retry",None
-                    if terminal_conflict(history.turns,events):
-                        self.session.require_recheck()
+                    # A later manual check may prove idle for a disputed turn,
+                    # but can never restore its privileges or create a handover.
+                    disputes=disputed_outcomes(history.turns,events,self.session.terminal_outcomes,
+                                                withheld=previously_excluded)
+                    if disputes:
+                        self.session.dispute(disputes)
                         self.hold_foreground()
                         return "retry",None
+                    if self.session.awaiting_history-history.ids:
+                        return ("scan" if history.cursor else "retry"),None
                     if any(t["status"]=="inProgress" and t["id"] in self.session.finished for t in history.turns):
                         return "retry",None
                     return reconcile_agent(status,history.turns,history.cursor,events,round_start,known,self.session.pending_turns)
@@ -2649,13 +2659,16 @@ class Workbench(Adw.ApplicationWindow):
                     if self.session.unbound_activity:
                         if not self.workflow.exclude_ambiguous_turns():incomplete("workflow");return
                         self.session.confirm_runtime(history.turns)
+                    verified=[t for t in history.turns if t["id"] in self.session.awaiting_history]
+                    self.session.awaiting_history.clear()
                     # Lifecycle evidence has already been reconciled. Replaying it
                     # here would replay the stale transition we just ruled out.
                     self.deferred_events=[e for e in events if e.get("method") not in
                                           ("turn/started","turn/completed","thread/status/changed")]
                     finish(result,{**thread,"turns":[turn] if state=="active" else []})
+                    if verified and state!="active":self.workflow.observe_history(verified)
                 def request_page(params,listed,error):
-                    if not mixed:params["itemsView"]="notLoaded"
+                    if not mixed and not self.session.awaiting_history:params["itemsView"]="notLoaded"
                     self.request("thread/turns/list",params,listed,error)
                 inspect_turn_history(ident,request_page,current,classify,commit,retry,incomplete,self.set_status)
             self.request("thread/resume",{"threadId":ident,"excludeTurns":True},resumed,failed)
@@ -2898,25 +2911,40 @@ class Workbench(Adw.ApplicationWindow):
                 (m.get("method")=="thread/status/changed" and (p.get("status") or {}).get("type")=="active")):
             for key in tuple(self.drafts.recovery):
                 if key[1]==p["threadId"]:self.drafts.remember_recovery(key,None)
-        if self.session.operation in ("resume","reconcile") and p.get("threadId")==self.session.target:
-            if self.session.target==self.thread_id and (p.get("turnId") or m.get("method") in ("turn/started","turn/completed") or (p.get("status") or {}).get("type")=="active"):
-                self.session.observe_activity()
-            # Keep new identity evidence even if this round disconnects before
-            # the list response. Matching requests stay buffered for verification.
-            if self.session.target==self.thread_id and (self.turn_id or self.session.unbound_activity):
-                method=m.get("method")
-                observed=(p.get("turn") or {}).get("id") if method=="turn/started" else p.get("turnId") if "id" in m else None
-                if observed and observed!=self.turn_id and observed not in self.session.finished:
-                    self.session.require_recheck(observed)
+        deferred=(self.session.operation in ("resume","reconcile") and p.get("threadId")==self.session.target)
+        request="id" in m and "method" in m
+        method=m.get("method")
+        # Inspect identity before dispatch, including a question or approval
+        # which precedes both the turn/start notice and the runtime edge.
+        if self.thread_id and p.get("threadId")==self.thread_id and (request or deferred):
+            observed=execution_identity(m)
+            if observed:
+                observed=self.workflow.canonical_review_turn(observed)
+                if request and observed in self.session.finished:
+                    # A stale request cannot identify a second execution during resume.
+                    deferred=False
+                if observed not in self.session.finished:self.session.observe_activity()
+                if self.session.observe_identity(observed,request=request):
                     self.hold_foreground()
-                elif method=="thread/status/changed":
-                    self.session.observe_runtime((p.get("status") or {}).get("type"))
-                    if self.session.unbound_activity:self.hold_foreground()
+            elif deferred and method=="thread/status/changed" and (self.turn_id or self.session.unbound_activity):
+                self.session.observe_runtime((p.get("status") or {}).get("type"))
+                if self.session.unbound_activity:self.hold_foreground()
+        if deferred:
+            if self.session.target==self.thread_id and (p.get("turnId") or method in ("turn/started","turn/completed") or (p.get("status") or {}).get("type")=="active"):
+                self.session.observe_activity()
+            if method=="turn/completed":
+                turn=p.get("turn") or {}
+                ident,status=turn.get("id"),turn.get("status")
+                if isinstance(ident,str) and ident and status in TERMINAL:
+                    if self.session.target==self.thread_id:
+                        ident=self.workflow.canonical_review_turn(ident)
+                        self.session.retain_terminal(ident,status)
+                        if self.session.unbound_activity:self.hold_foreground()
+                    self.workflow.retain_outcome(self.session.target,ident,status)
             if len(self.deferred_events)<500:
                 self.deferred_events.append(m);return False
             raise ProtocolError("Resume event buffer full")
-        if "id" in m and "method" in m:
-            if p.get("threadId")==self.thread_id and p.get("turnId"):self.session.observe_activity()
+        if request:
             try:self.handle_server_request(m)
             except Exception:
                 self.log("Server request handling failed. No approval was granted.")

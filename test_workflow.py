@@ -30,6 +30,19 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaises(ValueError):a.load()
             self.assertEqual(a.path.read_text(),"damaged")
 
+    def test_pending_checkpoint_outcome_is_optional_and_validated(self):
+        with tempfile.TemporaryDirectory() as d:
+            store=WorkflowStore(Path(d)/"state",d);board=store.load()
+            pending=dict(thread="session",turn="turn",title="Task",notes="",status="In progress")
+            board["tasks"].append(record(title="Task",notes="",thread="session",status="In progress",pending=pending))
+            store.save(board)
+            self.assertEqual(store.load(),board)
+            pending["outcome"]="failed";store.save(board)
+            self.assertEqual(store.load(),board)
+            for invalid in ("inProgress","unknown",42,{}):
+                pending["outcome"]=invalid;store.save(board)
+                with self.assertRaisesRegex(ValueError,"checkpoint outcome"):store.load()
+
     def test_task_link_exclusive_and_status(self):
         board={"tasks":[record(title="First",notes="",status="To do",thread=""),record(title="Second",notes="",status="Blocked",thread="")]}
         one,two=board["tasks"]

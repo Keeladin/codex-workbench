@@ -83,6 +83,8 @@ class WorkflowStore:
                     pending=item["pending"]
                     if not isinstance(pending,dict) or any(not isinstance(pending.get(k),str) for k in ("thread","turn","title","notes","status")):
                         raise ValueError("Invalid pending checkpoint.")
+                    if "outcome" in pending and (not isinstance(pending["outcome"],str) or pending["outcome"] not in TERMINAL):
+                        raise ValueError("Invalid checkpoint outcome.")
                 if key=="reviews" and not isinstance(item.get("event_turn",""),str):
                     raise ValueError("Invalid review event identity.")
                 seen.add(item["id"])

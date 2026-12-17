@@ -513,6 +513,81 @@ def main():
         notification("turn/completed",{"turn":{**newer,"status":"completed"}})
         assert not win.busy and not any(c["turn"].startswith("between-") for c in wf.board["checkpoints"])
         print("PASS foreground delayed completions, status-only edge, interrupted Recheck, exact Stop and linked task isolation",flush=True)
+        # The only evidence of B is an interactive request. No transient
+        # unlock is permissible while A's delayed completion is dispatched.
+        for i,method in enumerate(("item/commandExecution/requestApproval","item/tool/requestUserInput",
+                                   "item/fileChange/requestApproval","item/permissions/requestApproval")):
+            first=f"prior-{i}";later=f"early-{i}"
+            win.session.begin_turn()
+            notification("turn/started",{"turn":{"id":first,"status":"inProgress"}})
+            win.active_sandbox_mode="read-only";win.active_approval_policy="on-request"
+            message={"id":6000+i,"method":method,"params":{"threadId":win.thread_id,"turnId":later,
+                     "itemId":"item","command":"echo fixture","cwd":str(project)}}
+            win.handle_message({**message,"id":6100+i,"params":{**message["params"],"threadId":"elsewhere"}})
+            assert win.turn_id==first and not win.session.unbound_activity
+            win.handle_message(message)
+            assert win.busy and not win.turn_id and win.session.unbound_activity
+            assert not win.approvals and not win.questions and not win.can_steer()
+            assert rpc.responses[-1]==(6000+i,("rejected" if i==1 else
+                    {"permissions":{},"scope":"turn"} if i==3 else {"decision":"decline"}))
+            old={"id":first,"status":"completed"};active={"id":later,"status":"inProgress"}
+            for event,params in (("turn/completed",{"turn":old}),("turn/started",{"turn":active})):
+                notification(event,params)
+                assert win.busy and not win.agents.can_launch() and not win.project_list.get_sensitive()
+                assert not win.session_list.get_sensitive() and not win.stop_btn.get_sensitive()
+                assert not wf.pending_task(first)
+            win.recover_session();result("thread/resume",{"thread":payload})
+            result("thread/turns/list",{"data":[active,old]})
+            assert win.turn_id==later and win.stop_btn.get_sensitive() and not win.can_steer()
+            win.stop_turn();assert rpc.calls[-1][2]["turnId"]==later
+            result("turn/interrupt",{})
+            notification("turn/completed",{"turn":{**active,"status":"interrupted"}})
+            assert not win.busy and not any(c["turn"] in (first,later) for c in wf.board["checkpoints"])
+        print("PASS early approval, permission and question evidence, foreign-thread isolation and exact Stop",flush=True)
+
+        idle_payload={**payload,"status":{"type":"idle"}}
+        for outcome in ("failed","completed","inProgress"):
+            ident="interrupted-recheck-"+outcome
+            win.session.begin_turn()
+            notification("turn/started",{"turn":{"id":ident,"status":"inProgress"}})
+            win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session()
+            result("thread/resume",{"thread":payload})
+            failure={"id":ident,"status":"failed","items":[]}
+            notification("turn/completed",{"turn":{**failure,"error":{"message":"private fixture"}}})
+            win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True
+            assert wf.pending_outcomes(win.thread_id)=={ident:"failed"}
+            assert "private fixture" not in wf.store.path.read_text()
+            if outcome=="completed":
+                # Pending checkpoint metadata must also work after a fresh selection.
+                win.session.select(win.thread_id)
+            win.recover_session()
+            reported={**failure,"status":outcome}
+            for attempt in range(1 if outcome=="failed" else 3):
+                result("thread/resume",{"thread":payload if outcome=="inProgress" else idle_payload})
+                assert win.busy and not win.can_steer()
+                result("thread/turns/list",{"data":[reported]})
+            if outcome!="failed":
+                assert win.busy and not win.session.operation and not win.stop_btn.get_sensitive()
+                assert not wf.pending_task(ident)
+                win.recover_session();result("thread/resume",{"thread":idle_payload})
+                result("thread/turns/list",{"data":[failure]})
+            assert not win.busy
+            wf.observe_history([reported])
+            saved=[c for c in wf.board["checkpoints"] if c["turn"]==ident]
+            if outcome=="failed":assert len(saved)==1 and ident+" · failed" in saved[0]["text"]
+            else:assert not saved
+        # A disputed terminal label on A cannot deny B its verified controls.
+        win.session.begin_turn()
+        live={"id":"valid-after-dispute","status":"inProgress"}
+        notification("turn/started",{"turn":live})
+        win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session()
+        result("thread/resume",{"thread":payload,"sandbox":{"type":"readOnly","networkAccess":False},
+                                "approvalPolicy":"never","approvalsReviewer":"user"})
+        result("thread/turns/list",{"data":[live,{"id":ident,"status":"completed"}]})
+        assert win.turn_id==live["id"] and win.can_steer() and win.stop_btn.get_sensitive()
+        notification("turn/completed",{"turn":{**live,"status":"completed"}})
+        wait_for(lambda:any(c["turn"]==live["id"] and "Post-turn Git observation" in c["text"] for c in wf.board["checkpoints"]))
+        print("PASS repeated foreground disconnect, consistent failure, disputed history and persisted checkpoint evidence",flush=True)
         def remove_recovery_fixture(board):
             board["tasks"]=[t for t in board["tasks"] if t["id"]!=task["id"]]
             board["checkpoints"]=[c for c in board["checkpoints"] if c["task"]!=task["id"]]
@@ -779,6 +854,9 @@ def main():
         assert len(win.attachments)==2 and win.attachment_bar.get_visible()
         win.switch_thread("attachment-other");assert not win.attachments
         win.switch_thread("interaction-fixture");assert len(win.attachments)==2
+        # Prove staleness with a completed identity in this conversation.
+        win.session.hydrate({"id":win.thread_id,"status":{"type":"idle"},
+                             "turns":[{"id":"stale-turn","status":"completed"}]})
         prompt.set_text("Review attachments")
         send_prompt()
         start_params=rpc.calls[-1][2]
@@ -1536,6 +1614,43 @@ def main():
             pool_result("thread/turns/list",{"data":[evidence]})
             assert not pool.blocking and interrupted.data["status"]=="idle-unconfirmed"
             print("PASS archived agent exact restore, cancel, selection guard, retry, persisted conflict and withheld checkpoint",flush=True)
+
+            # A terminal execution cannot regain control after a transport
+            # restart, even with a matching policy and repeated manual checks.
+            task=record(title="Terminal identity fixture",notes="",status="In progress",thread="")
+            suspect=unverified_agent("terminal-reopened",task)
+            task["agent"]=suspect.data["id"]
+            assert wf.mutate(lambda board:board["tasks"].insert(0,task))
+            suspect.data["approval"]="on-request"
+            prior={"id":suspect.data["turn"],"status":"failed"}
+            idle=thread_payload("terminal-reopened",current_a,"read-only","on-request")
+            active={**idle,"thread":{**idle["thread"],"status":{"type":"active"}}}
+            pool.recheck();pool_result("thread/resume",idle)
+            notification("turn/completed",{"threadId":"terminal-reopened","turn":prior})
+            pool.disconnected()
+            for cycle in range(2):
+                persisted=next(j for j in pool.store.load()["agents"] if j["id"]==suspect.data["id"])
+                assert persisted["observed_terminal"]==prior
+                suspect=AgentJob(persisted);pool.jobs[persisted["id"]]=suspect;select_agent(suspect)
+                pool.recheck()
+                for attempt in range(3):
+                    pool_result("thread/resume",active)
+                    pool_result("thread/turns/list",{"data":[{**prior,"status":"inProgress"}]})
+                    assert pool.blocking and not suspect.assignment_verified and not pool.buttons["steer"].get_sensitive()
+                assert not suspect.reconciling and not suspect.live and suspect.data["outcome_conflict"]
+                for n,template in enumerate((request,q)):
+                    win.handle_message({**template,"id":7000+cycle*2+n,"params":{**template["params"],
+                        "threadId":"terminal-reopened","turnId":prior["id"]}})
+                assert not suspect.requests and rpc.responses[-2:]==[(7000+cycle*2,{"decision":"decline"}),(7001+cycle*2,"rejected")]
+                notification("turn/completed",{"threadId":"terminal-reopened","turn":{**prior,"status":"completed"}})
+                assert suspect.active and suspect.data["observed_terminal"]==prior
+                assert wf.board["checkpoints"]==original_checkpoints
+                pool.disconnected()
+            select_agent(suspect);pool.recheck();pool_result("thread/resume",idle)
+            pool_result("thread/turns/list",{"data":[prior]})
+            assert not pool.blocking and suspect.data["status"]=="idle-unconfirmed"
+            assert wf.board["checkpoints"]==original_checkpoints
+            print("PASS terminal evidence survives repeated reloads without steering, approvals, questions or checkpoints",flush=True)
 
 
             win.cancel_pending()

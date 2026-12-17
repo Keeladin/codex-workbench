@@ -469,6 +469,68 @@ class SessionControllerTests(unittest.TestCase):
         self.assertFalse(c.observe_completed({"id":"one","status":"completed"}))
         self.assertEqual(c.turn_id,"two")
 
+    def test_interleaved_foreground_evidence_never_exposes_workspace(self):
+        from itertools import permutations
+        from session_controller import SessionController,execution_identity
+        from interaction import QUESTION_METHOD
+        from permission_policy import COMMAND_APPROVAL,FILE_APPROVAL,PERMISSION_APPROVAL
+        for method in (COMMAND_APPROVAL,FILE_APPROVAL,PERMISSION_APPROVAL,QUESTION_METHOD):
+            for order in permutations(("start","request","completion","disconnect")):
+                if order.index("completion")<min(order.index("start"),order.index("request")):continue
+                with self.subTest(method=method,order=order):
+                    c=SessionController();c.select("thread");c.begin_turn()
+                    c.observe_started({"id":"A","status":"inProgress"})
+                    seen=False
+                    for event in order:
+                        if event=="start":
+                            c.observe_started({"id":"B","status":"inProgress"});seen=True
+                        elif event=="request":
+                            request={"id":1,"method":method,"params":{"threadId":"thread","turnId":"B"}}
+                            self.assertTrue(c.observe_identity(execution_identity(request),request=True))
+                            seen=True
+                        elif event=="completion":
+                            self.assertFalse(c.observe_completed({"id":"A","status":"interrupted"}))
+                        else:c.disconnected()
+                        self.assertTrue(c.busy)
+                        if seen:
+                            self.assertIsNone(c.turn_id)
+                            self.assertIn("B",c.pending_turns)
+                            with self.assertRaises(RuntimeError):c.begin_turn()
+                    self.assertEqual(c.pending_turns,{"B"})
+                    self.assertEqual(c.excluded_turns,{"A","B"})
+
+    def test_expected_request_and_finished_identity_leave_current_turn_intact(self):
+        from session_controller import SessionController,execution_identity
+        c=SessionController();c.select("thread");c.begin_turn()
+        self.assertFalse(c.observe_identity("A",request=True))
+        self.assertTrue(c.observe_started({"id":"A","status":"inProgress"}))
+        self.assertTrue(c.observe_completed({"id":"A","status":"completed"}))
+        c.begin_turn();c.observe_started({"id":"B","status":"inProgress"})
+        for ident in ("A","B",None):
+            self.assertFalse(c.observe_identity(ident,request=True))
+            self.assertEqual(c.turn_id,"B")
+        for event in ({"method":"thread/tokenUsage/updated","params":{"turnId":"C"}},
+                      {"id":5,"result":{"turnId":"C"}}):
+            self.assertIsNone(execution_identity(event))
+
+    def test_retained_foreground_status_is_scoped_to_one_selection(self):
+        from session_controller import SessionController,TERMINAL
+        for outcome in TERMINAL:
+            c=SessionController();c.select("thread");c.begin_turn()
+            c.observe_started({"id":"A","status":"inProgress"})
+            c.begin_operation("reconcile","thread");c.retain_terminal("A",outcome)
+            for _ in range(3):
+                c.disconnected();c.hydrate({"id":"thread","status":{"type":"idle"}})
+                self.assertTrue(c.busy)
+                self.assertEqual(c.terminal_outcomes,{"A":outcome})
+                self.assertFalse(c.can_checkpoint({"id":"A","status":outcome}))
+                self.assertFalse(c.observe_started({"id":"A","status":"inProgress"}))
+            c.retain_terminal("A","failed" if outcome!="failed" else "completed")
+            self.assertEqual(c.terminal_outcomes["A"],outcome)
+            self.assertIn("A",c.excluded_turns)
+            c.select("elsewhere")
+            self.assertFalse(c.terminal_outcomes or c.awaiting_history or c.busy)
+
     def test_new_foreground_execution_outlives_late_completion(self):
         from session_controller import SessionController
         for before_id in (False,True):

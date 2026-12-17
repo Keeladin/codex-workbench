@@ -11,7 +11,7 @@ from agent_pool_model import (AgentJob,AgentStore,ACTIVE,ROLES,MAX_AGENTS,new_ag
                               inspect_turn_history,terminal_conflict)
 from agent_activity import TurnActivity
 from agent_snapshot import snapshot_workspace,compare_snapshots,format_comparison
-from session_controller import TERMINAL,archived_resume_error
+from session_controller import TERMINAL,archived_resume_error,execution_identity
 from qol_ui import accessible
 from interaction import QUESTION_METHOD,parse_questions,question_response
 from interaction_ui import QuestionCard
@@ -334,7 +334,7 @@ class AgentPool(Gtk.Box):
                         p=event.get("params") or {}
                         return (p.get("turn") or {}).get("id") if event.get("method") in ("turn/started","turn/completed") else p.get("turnId") if "id" in event else None
                     foreign=any(event_turn(e) not in (None,turn["id"]) for e in buffered)
-                    if terminal_conflict([turn],buffered):
+                    if terminal_conflict([turn],buffered,fresh=False):
                         data.update(outcome_conflict=True,status="unverified",turn=turn["id"])
                         job.live=False;job.policy_verified=False
                         job.buffer=buffered;self.drain_reconciliation(job,False);self.changed(True)
@@ -486,10 +486,9 @@ class AgentPool(Gtk.Box):
         job=next((j for j in self.jobs.values() if j.data["thread"]==tid),None)
         if not job or (not job.active and tid==self.owner.thread_id):return False
         method=m.get("method")
-        started=(p.get("turn") or {}).get("id") if method=="turn/started" else None
         completed=(p.get("turn") or {}).get("id") if method=="turn/completed" else None
         active_notice=method=="thread/status/changed" and (p.get("status") or {}).get("type")=="active"
-        active_evidence=started or ("id" in m and method and p.get("turnId"))
+        active_evidence=execution_identity(m)
         changed=False
         was_active=job.active
         if method=="thread/status/changed":
@@ -750,7 +749,7 @@ class AgentPool(Gtk.Box):
 
     def check_job(self,job,restore=False):
         d=job.data;thread_id=d["thread"];workspace=d["cwd"]
-        prior=None if d.get("outcome_conflict") else d.get("observed_terminal")
+        previously_disputed=d.get("outcome_conflict",False)
         job.reconciling=True;job.buffer=[];d["status"]="unverified"
         job.live=False;job.policy_verified=False;self.changed(True)
         generation=self.owner.transport_generation
@@ -790,7 +789,10 @@ class AgentPool(Gtk.Box):
                     if d.get("submission")=="not-sent":d.update(submission="attempted",untracked_turn=True);self.save()
                 resumed_policy=verified_resume_policy(result,d["cwd"])
                 def classify(history):
-                    if terminal_conflict(history.turns,job.buffer,prior):
+                    # A manual retry can establish idle after a dispute. A
+                    # running listing can never erase a recorded completion.
+                    if terminal_conflict(history.turns,job.buffer,d.get("observed_terminal"),
+                                         withheld=previously_disputed):
                         d["outcome_conflict"]=True
                         self.save()
                         return "retry",None
@@ -798,7 +800,8 @@ class AgentPool(Gtk.Box):
                     return reconcile_agent(status,history.turns,history.cursor,job.buffer,round_start,d["turn"],d.get("pending_turns",[]))
                 def commit(state,turn,history):
                     if not current():return
-                    d.pop("observed_terminal",None)
+                    if not d.get("outcome_conflict") and state=="terminal":
+                        d["observed_terminal"]={"id":turn["id"],"status":turn["status"]}
                     d["pending_turns"]=[];job.confirm_runtime(status)
                     # A later clean observation can establish quiescence without
                     # establishing which disputed outcome belongs in a handover.

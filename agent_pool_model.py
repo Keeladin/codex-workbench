@@ -4,7 +4,7 @@ import time
 import json
 from pathlib import Path
 from workflow_model import WorkflowStore, record, STATES
-from session_controller import TERMINAL,new_runtime_activity
+from session_controller import TERMINAL,new_runtime_activity,disputed_outcomes
 from agent_activity import TurnActivity
 
 ROLES=("Planner","Implementer","Reviewer","Tester","Custom")
@@ -195,17 +195,10 @@ def inspect_turn_history(thread_id,request_page,current,classify,commit,retry,fa
     list_page()
 
 
-def terminal_conflict(turns,events,prior=None):
-    """Terminal outcomes for the same execution are immutable, even across retries."""
-    outcomes={t["id"]:t["status"] for t in turns if t.get("status") in TERMINAL}
-    if prior and outcomes.setdefault(prior["id"],prior["status"])!=prior["status"]:return True
-    for event in events:
-        if event.get("method")!="turn/completed":continue
-        turn=(event.get("params") or {}).get("turn") or {}
-        ident=turn.get("id");status=turn.get("status")
-        if isinstance(ident,str) and status in TERMINAL and outcomes.setdefault(ident,status)!=status:
-            return True
-    return False
+def terminal_conflict(turns,events,prior=None,*,fresh=True,withheld=False):
+    retained={prior["id"]:prior["status"]} if prior else {}
+    return bool(disputed_outcomes(turns,events,retained,fresh=fresh,
+                                  withheld=retained.keys() if withheld else ()))
 
 
 def reconcile_agent(status,turns,cursor,buffer,round_start,known,pending=()):
@@ -320,6 +313,8 @@ class AgentJob:
     @property
     def assignment_verified(self):
         return bool(self.data["turn"] and self.data["turn"]==self.data["assignment_turn"]
+                    and not self.data.get("outcome_conflict")
+                    and self.data["turn"]!=(self.data.get("observed_terminal") or {}).get("id")
                     and not self.unresolved and not self.data.get("untracked_turn")
                     and self.live and self.policy_verified and not self.reconciling and not self.launch_pending
                     and self.data["status"]=="running")
@@ -358,6 +353,10 @@ class AgentJob:
     def started(self,turn):
         ident=turn.get("id")
         if not self.active or not ident or self.data["turn"] not in ("",ident) or turn.get("status") in TERMINAL:
+            return False
+        if ident==(self.data.get("observed_terminal") or {}).get("id"):
+            self.data.update(outcome_conflict=True,status="unverified")
+            self.live=self.policy_verified=False
             return False
         if not self.live and not self.reconciling and not self.data["turn"]:
             return False

@@ -4,6 +4,41 @@ from pathlib import Path
 
 TERMINAL = {"completed", "interrupted", "failed"}
 
+def execution_identity(event):
+    """Requests and starts both identify work. Telemetry and RPC replies do not."""
+    params=event.get("params") or {}
+    if event.get("method")=="turn/started":
+        return (params.get("turn") or {}).get("id")
+    if "id" in event and event.get("method"):
+        return params.get("turnId")
+    return None
+
+
+def disputed_outcomes(turns,events=(),retained=None,*,fresh=True,withheld=()):
+    """A withheld outcome stays terminal even after a later manual check.
+
+    Once checkpoint attribution is excluded, inconsistent terminal labels
+    need not strand another execution. The same ID can never resume running.
+    An old launch acknowledgement, unlike fresh history, can lag completion.
+    """
+    retained=retained or {}
+    outcomes={i:status for i,status in retained.items() if i not in withheld}
+    disputed=set()
+    for event in events:
+        if event.get("method")!="turn/completed":continue
+        turn=(event.get("params") or {}).get("turn") or {}
+        ident,status=turn.get("id"),turn.get("status")
+        if isinstance(ident,str) and status in TERMINAL and outcomes.setdefault(ident,status)!=status:
+            disputed.add(ident)
+    for turn in turns:
+        ident,status=turn.get("id"),turn.get("status")
+        if status in TERMINAL:
+            if outcomes.setdefault(ident,status)!=status:disputed.add(ident)
+        elif fresh and status=="inProgress" and (ident in outcomes or ident in retained):
+            disputed.add(ident)
+    return disputed
+
+
 def new_runtime_activity(previous,status,already_active,initial=False):
     """An idle-to-active edge can precede the identity of the next turn."""
     return (status=="active" and not initial and
@@ -39,6 +74,8 @@ class SessionController:
         self.target = None
         self.generation = 0
         self.finished = set()
+        self.terminal_outcomes = {}
+        self.awaiting_history = set()
         self.runtime_epoch = 0
         self.pending_turns = set()
         self.excluded_turns = set()
@@ -52,7 +89,7 @@ class SessionController:
 
     @property
     def busy(self):
-        return self.unbound_activity or self.operation is not None or self.phase in {
+        return bool(self.awaiting_history) or self.unbound_activity or self.operation is not None or self.phase in {
             "starting", "running", "interrupting", "uncertain", "archived"}
 
     def select(self, thread_id):
@@ -63,6 +100,8 @@ class SessionController:
         self.operation = self.target = None
         self.generation += 1
         self.finished.clear()
+        self.terminal_outcomes.clear()
+        self.awaiting_history.clear()
         self.pending_turns.clear()
         self.excluded_turns.clear()
         self.unbound_activity = False
@@ -131,12 +170,44 @@ class SessionController:
             self.generation += 1
         self.observe_activity()
         self.unbound_activity = self.active_hint = True
+        self.excluded_turns.update(self.awaiting_history)
         for ident in (self.turn_id,*identities):
             if ident and ident not in self.finished:
                 self.pending_turns.add(ident)
                 self.excluded_turns.add(ident)
         self.turn_id = None
         self.phase = "uncertain"
+
+    def observe_identity(self,ident,*,request=False):
+        """Return True if execution evidence requires an explicit Recheck."""
+        if not ident or ident in self.finished or self.phase=="archived":return False
+        if (self.unbound_activity or (self.turn_id and self.turn_id!=ident)
+                or (request and not self.turn_id and self.phase!="starting")):
+            self.require_recheck(ident)
+            return True
+        return False
+
+    def retain_terminal(self,ident,status):
+        """Keep only identity and outcome while a resume can still be interrupted."""
+        if not ident or status not in TERMINAL:return
+        self.observe_activity()
+        self.finished.add(ident)
+        self.awaiting_history.add(ident)
+        if self.unbound_activity:self.excluded_turns.add(ident)
+        self.pending_turns.discard(ident)
+        if self.turn_id==ident:self.turn_id=None
+        if self.terminal_outcomes.setdefault(ident,status)!=status:
+            self.dispute({ident})
+
+    def dispute(self,identities):
+        self.excluded_turns.update(identities)
+        self.require_recheck()
+
+    def can_checkpoint(self,turn):
+        ident=turn["id"]
+        return (not self.unbound_activity and ident not in self.excluded_turns
+                and ident not in self.awaiting_history
+                and self.terminal_outcomes.get(ident,turn["status"])==turn["status"])
 
     def observe_runtime(self,status):
         if status not in ("idle","systemError","active"):return
@@ -164,9 +235,7 @@ class SessionController:
             return False
         if turn.get("status") in TERMINAL:
             return False
-        if self.unbound_activity or (self.turn_id and self.turn_id != ident):
-            self.require_recheck(ident)
-            return False
+        if self.observe_identity(ident):return False
         self.observe_activity()
         if not self.turn_id:self.runtime_status="active"
         self.turn_id = ident
@@ -244,7 +313,7 @@ class SessionController:
         else:
             self.end_operation()
         self.recovery_was_idle=False
-        if self.unbound_activity:
+        if self.unbound_activity or self.awaiting_history:
             self.phase="uncertain"
             return
         turns = thread.get("turns") or []

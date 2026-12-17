@@ -226,6 +226,19 @@ stream_max_retries = 0
                         active_observation=request("thread/resume",{"threadId":ident,"excludeTurns":True})["thread"]
                         state,live_turn=reconcile_agent(active_observation["status"]["type"],race_list["data"],race_list.get("nextCursor"),[],0,turn["id"])
                         assert state=="active" and live_turn["id"]==new_turn["id"]
+                        # Real execution identities, deliberately injected requests.
+                        from session_controller import execution_identity
+                        from agent_pool_model import terminal_conflict
+                        for method in ("item/commandExecution/requestApproval","item/tool/requestUserInput"):
+                            foreground=SessionController();foreground.select(ident);foreground.begin_turn()
+                            foreground.observe_started({"id":turn["id"],"status":"inProgress"})
+                            event={"id":900,"method":method,"params":{"threadId":ident,"turnId":new_turn["id"]}}
+                            assert foreground.observe_identity(execution_identity(event),request=True)
+                            assert not foreground.observe_completed(delayed_completion)
+                            assert foreground.busy and foreground.pending_turns=={new_turn["id"]}
+                        assert not terminal_conflict(race_list["data"],[],delayed_completion)
+                        assert terminal_conflict([dict(live_turn,id=turn["id"])],[],delayed_completion)
+                        print("PASS real CLI identities with synthetic early requests and contradictory history",flush=True)
                         for before_id in (True,False):
                             foreground=SessionController();foreground.select(ident);foreground.begin_turn()
                             assert foreground.observe_started({"id":turn["id"],"status":"inProgress"})
