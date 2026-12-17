@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.5 — 2026-12-17
+
+- Keep the foreground workspace locked when a new turn or runtime transition precedes an older completion. Verify execution history before enabling Stop and exclude ambiguous turns from task checkpoints.
+- Recover an externally archived agent from the compact Agents drawer with a confirmed Restore and Recheck action for the exact conversation and worktree.
+- Retry conflicting terminal outcomes, retain evidence across interrupted checks and withhold disputed automatic handovers.
+- Include the source launcher icon cache repair and extend desktop, CLI and recovery regression coverage.
+
 ## 1.0.4 — 2026-12-17
 
 Linux recovery maintenance:

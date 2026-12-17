@@ -462,6 +462,57 @@ def main():
         notification("turn/completed",{"turn":{"id":"recovered-task-turn","status":"completed"}})
         assert next(t for t in wf.board["tasks"] if t["id"]==task["id"])["thread"]=="replacement-final"
         wait_for(lambda:any(c["task"]==task["id"] and c["thread"]=="replacement-final" and "Post-turn Git observation" in c["text"] for c in wf.board["checkpoints"]))
+        # Real foreground handlers, both orderings, with a linked task.
+        for before_id in (False,True):
+            first="fg-first-"+str(before_id);later="fg-later-"+str(before_id)
+            win.session.begin_turn()
+            notification("turn/started",{"turn":{"id":first,"status":"inProgress"}})
+            assert wf.pending_task(first)
+            active_turn={"id":later,"status":"inProgress","items":[]}
+            old_turn={"id":first,"status":"interrupted","items":[]}
+            if before_id:
+                notification("thread/status/changed",{"status":{"type":"idle"}})
+                notification("thread/status/changed",{"status":{"type":"active"}})
+            else:notification("turn/started",{"turnId":later,"turn":active_turn})
+            notification("turn/completed",{"turn":old_turn})
+            assert win.busy and win.session.unbound_activity and not win.turn_id
+            assert not win.agents.can_launch() and not win.session_list.get_sensitive()
+            assert not win.stop_btn.get_sensitive() and win.reconnect_btn.get_visible()
+            assert not wf.pending_task(first)
+            if before_id:notification("turn/started",{"turn":active_turn})
+            win.recover_session()
+            payload={"id":win.thread_id,"cwd":str(project),"status":{"type":"active"}}
+            result("thread/resume",{"thread":payload})
+            notification("turn/completed",{"turn":old_turn})
+            result("thread/turns/list",{"data":[active_turn,old_turn]})
+            assert win.busy and win.turn_id==later and win.stop_btn.get_sensitive()
+            assert not win.can_steer() and not win.agents.can_launch()
+            notification("turn/completed",{"turn":old_turn})
+            assert win.busy and win.turn_id==later
+            win.stop_turn()
+            assert rpc.calls[-1][1:]==("turn/interrupt",{"threadId":win.thread_id,"turnId":later})
+            result("turn/interrupt",{})
+            notification("turn/completed",{"turn":{**active_turn,"status":"interrupted"}})
+            assert not win.busy and not any(c["turn"] in (first,later) for c in wf.board["checkpoints"])
+        # Disconnect a second time while Recheck is still reading history.
+        win.session.begin_turn()
+        notification("turn/started",{"turn":{"id":"between-a","status":"inProgress"}})
+        win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session()
+        result("thread/resume",{"thread":payload})
+        notification("thread/status/changed",{"status":{"type":"idle"}})
+        notification("thread/status/changed",{"status":{"type":"active"}})
+        result("thread/turns/list",{"data":[{"id":"between-a","status":"inProgress"}]})
+        assert win.busy and not win.turn_id and rpc.calls[-1][1]=="thread/resume"
+        newer={"id":"between-b","status":"inProgress"}
+        notification("turn/started",{"turn":newer})
+        win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True
+        assert win.busy and win.session.pending_turns=={"between-a","between-b"}
+        win.recover_session();result("thread/resume",{"thread":payload})
+        result("thread/turns/list",{"data":[newer,{"id":"between-a","status":"completed"}]})
+        assert win.turn_id=="between-b" and win.stop_btn.get_sensitive() and not win.can_steer()
+        notification("turn/completed",{"turn":{**newer,"status":"completed"}})
+        assert not win.busy and not any(c["turn"].startswith("between-") for c in wf.board["checkpoints"])
+        print("PASS foreground delayed completions, status-only edge, interrupted Recheck, exact Stop and linked task isolation",flush=True)
         def remove_recovery_fixture(board):
             board["tasks"]=[t for t in board["tasks"] if t["id"]!=task["id"]]
             board["checkpoints"]=[c for c in board["checkpoints"] if c["task"]!=task["id"]]
@@ -1403,6 +1454,88 @@ def main():
             wait_for(lambda:not pool.blocking)
             assert wf.board["checkpoints"]==original_checkpoints
             print("PASS paginated Recheck 11/12/13 boundary, cursor loop, head race, persisted status-only transition and delayed completion",flush=True)
+
+            def unverified_agent(key,task=None):
+                data=new_agent(key,"Reviewer",str(project),current_a,"read-only","never",task)
+                data.update(thread=key,turn=key+"-turn",assignment_turn=key+"-turn",status="unverified",
+                            submission="attempted",runtime_status="active")
+                job=AgentJob(data);pool.jobs[data["id"]]=job;pool.changed(True);select_agent(job)
+                return job
+            def pool_error(method,message):
+                rid=next(i for i,m,_ in reversed(rpc.calls) if m==method and i in pool.pending)
+                win.handle_message({"id":rid,"error":{"message":message}})
+            archived=unverified_agent("archived-agent")
+            restored=thread_payload("archived-agent",current_a,"read-only","never")
+            pool.recheck();pool_error("thread/resume","session archived-agent is archived. Run unarchive first.")
+            assert pool.blocking and archived.data["archived"] and not pool.buttons["remove"].get_sensitive()
+            stored=next(j for j in pool.store.load()["agents"] if j["id"]==archived.data["id"])
+            archived=AgentJob(stored);pool.jobs[stored["id"]]=archived;select_agent(archived)
+            assert "Restore" in pool.buttons["recheck"].get_tooltip_text()
+            count=len(rpc.calls)
+            pool.recheck();pool.dialog.response("cancel")
+            assert len(rpc.calls)==count and pool.blocking
+            pool.recheck();select_agent(edge);pool.dialog.response("apply")
+            assert len(rpc.calls)==count
+            select_agent(archived);pool.recheck();pool.dialog.response("recheck")
+            assert rpc.calls[-1][1]=="thread/resume"
+            pool_error("thread/resume","Thread is archived; restore it first")
+            pool.recheck();pool.dialog.response("apply")
+            assert rpc.calls[-1][1:]==("thread/unarchive",{"threadId":"archived-agent"})
+            pool_result("thread/unarchive",thread_payload("wrong-agent",current_a,"read-only","never"))
+            assert archived.data["archived"] and not archived.reconciling and pool.blocking
+            pool.recheck();pool.dialog.response("apply")
+            pool_error("thread/unarchive","Unavailable")
+            assert pool.blocking and archived.data["archived"] and not archived.reconciling
+            pool.recheck();pool.dialog.response("apply");pool_result("thread/unarchive",restored)
+            assert rpc.calls[-1][1:]==("thread/resume",{"threadId":"archived-agent","excludeTurns":True})
+            assert pool.blocking
+            pool_result("thread/resume",restored)
+            assert pool.blocking
+            pool_result("thread/turns/list",{"data":[{"id":stored["turn"],"status":"interrupted"}]})
+            wait_for(lambda:not pool.blocking)
+            assert not archived.data.get("archived") and archived.data["status"]=="interrupted"
+            assert not any(m=="turn/start" for _,m,_ in rpc.calls[count:])
+            # Actual delegated task with contradictory notification and history.
+            disputed=record(title="Disputed result",notes="",status="In progress",thread="")
+            conflict=unverified_agent("conflicting-agent",disputed)
+            disputed["agent"]=conflict.data["id"]
+            assert wf.mutate(lambda board:board["tasks"].insert(0,disputed))
+            idle=thread_payload("conflicting-agent",current_a,"read-only","never")
+            completed={"id":conflict.data["turn"],"status":"completed"}
+            pool.recheck()
+            for attempt in range(3):
+                pool_result("thread/resume",idle)
+                if not attempt:
+                    notification("turn/completed",{"threadId":"conflicting-agent","turn":{**completed,"status":"failed"}})
+                pool_result("thread/turns/list",{"data":[completed]})
+                assert pool.blocking and wf.board["checkpoints"]==original_checkpoints
+            assert conflict.data["outcome_conflict"] and not conflict.reconciling
+            stored=next(j for j in pool.store.load()["agents"] if j["id"]==conflict.data["id"])
+            conflict=AgentJob(stored);pool.jobs[stored["id"]]=conflict;select_agent(conflict)
+            pool.recheck();pool_result("thread/resume",idle)
+            pool_result("thread/turns/list",{"data":[completed]})
+            assert not pool.blocking and conflict.data["status"]=="idle-unconfirmed"
+            assert wf.board["checkpoints"]==original_checkpoints
+            # The failure arrived before a second disconnect, not in the
+            # successful round's event buffer. The registry must retain it.
+            interrupted=unverified_agent("offline-conflict")
+            offline_idle=thread_payload("offline-conflict",current_a,"read-only","never")
+            pool.recheck();pool_result("thread/resume",offline_idle)
+            evidence={"id":interrupted.data["turn"],"status":"failed"}
+            notification("turn/completed",{"threadId":"offline-conflict","turn":{**evidence,"items":[{"id":"private"}]}})
+            pool.disconnected()
+            stored=next(j for j in pool.store.load()["agents"] if j["id"]==interrupted.data["id"])
+            assert stored["observed_terminal"]==evidence
+            interrupted=AgentJob(stored);pool.jobs[stored["id"]]=interrupted;select_agent(interrupted)
+            pool.recheck()
+            for attempt in range(3):
+                pool_result("thread/resume",offline_idle)
+                pool_result("thread/turns/list",{"data":[{**evidence,"status":"completed"}]})
+            assert interrupted.active and interrupted.data["outcome_conflict"] and not interrupted.reconciling
+            pool.recheck();pool_result("thread/resume",offline_idle)
+            pool_result("thread/turns/list",{"data":[evidence]})
+            assert not pool.blocking and interrupted.data["status"]=="idle-unconfirmed"
+            print("PASS archived agent exact restore, cancel, selection guard, retry, persisted conflict and withheld checkpoint",flush=True)
 
 
             win.cancel_pending()

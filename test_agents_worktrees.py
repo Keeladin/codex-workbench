@@ -184,6 +184,19 @@ class AgentTests(unittest.TestCase):
             self.assertTrue(restarted.completed({"id":"old","status":"completed"}))
             self.assertFalse(restarted.active)
 
+    def test_conflicting_terminal_evidence_is_never_last_writer_wins(self):
+        from agent_pool_model import reconcile_agent
+        for first in ("failed","interrupted","completed"):
+            event={"method":"turn/completed","params":{"turn":{"id":"A","status":first}}}
+            for second in ("failed","interrupted","completed"):
+                turn={"id":"A","status":second}
+                duplicate={"method":"turn/completed","params":{"turn":turn}}
+                for buffer in ([event],[event,duplicate],[duplicate,event]):
+                    state,_=reconcile_agent("idle",[turn],None,buffer,len(buffer),"A")
+                    self.assertEqual(state,"terminal" if first==second else "retry")
+        other={"id":"B","status":"failed"}
+        self.assertEqual(reconcile_agent("idle",[other,turn],None,[event],0,"B"),("terminal",other))
+
     def test_recheck_conflicting_status_and_event_order(self):
         from agent_pool_model import reconcile_agent
         active={"id":"t","status":"inProgress"};terminal={"id":"t","status":"completed"}

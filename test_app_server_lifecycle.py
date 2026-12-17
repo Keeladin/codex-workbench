@@ -12,7 +12,7 @@ import struct
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from backend import locate_codex
-from session_controller import SessionController
+from session_controller import SessionController,archived_resume_error
 
 
 def main():
@@ -226,6 +226,20 @@ stream_max_retries = 0
                         active_observation=request("thread/resume",{"threadId":ident,"excludeTurns":True})["thread"]
                         state,live_turn=reconcile_agent(active_observation["status"]["type"],race_list["data"],race_list.get("nextCursor"),[],0,turn["id"])
                         assert state=="active" and live_turn["id"]==new_turn["id"]
+                        for before_id in (True,False):
+                            foreground=SessionController();foreground.select(ident);foreground.begin_turn()
+                            assert foreground.observe_started({"id":turn["id"],"status":"inProgress"})
+                            if before_id:
+                                foreground.observe_runtime(resumed["status"]["type"])
+                                foreground.observe_runtime(active_observation["status"]["type"])
+                            else:foreground.observe_started(live_turn)
+                            assert not foreground.observe_completed(delayed_completion)
+                            assert foreground.busy and foreground.phase=="uncertain" and not foreground.turn_id
+                            foreground.confirm_runtime(race_list["data"])
+                            foreground.hydrate({**active_observation,"turns":[live_turn]})
+                            assert foreground.busy and foreground.turn_id==new_turn["id"]
+                            assert not foreground.observe_completed(delayed_completion)
+                        print("PASS foreground retains lock across reordered real events before and after the new turn ID",flush=True)
                         # Replay a real earlier terminal notification while the
                         # installed runtime demonstrably executes the newer turn.
                         from agent_pool_model import AgentJob
@@ -299,8 +313,10 @@ stream_max_retries = 0
                 try:
                     request("thread/resume",{"threadId":ident,"excludeTurns":True})
                 except RuntimeError as exc:
-                    assert "archived" in str(exc).lower(),str(exc)
-                request("thread/unarchive",{"threadId":ident})
+                    assert archived_resume_error(exc,ident),str(exc)
+                else:raise AssertionError("Archived conversation unexpectedly resumed")
+                unarchived=request("thread/unarchive",{"threadId":ident})["thread"]
+                assert unarchived["id"]==ident and Path(unarchived["cwd"]).resolve()==project.resolve()
                 restored=request("thread/resume",{"threadId":ident,"excludeTurns":True})
                 assert restored["thread"]["id"]==ident and restored["thread"]["status"]["type"]=="idle"
                 copied=request("thread/start",{"cwd":str(project),"sandbox":"read-only","approvalPolicy":"never","approvalsReviewer":"user","model":"fixture-model"})

@@ -11,7 +11,9 @@ Use this checklist for every release candidate. Record the exact Git commit, tar
 | Native desktop | Run the real GTK smoke suite using an isolated temporary profile; verify compact controls, resize/collapse, Markdown, keyboard focus, accessibility, terminal, Git, workflows, reference, attachments and skills. |
 | Normal execution | Exact session/turn IDs for start, resume, completion, interrupt, steering, approval and questions; no implicit sends or approvals. |
 | Unexpected disconnection | Known unsent or rejected first prompt remains recoverable, uncertain delivery is never replayed, draft/attachment/skill and task linkage stay scoped, failed RPCs keep appropriate locks. |
-| Out-of-order events | Old completion after a newer turn starts; old completion after an idle-to-active status but before the new ID; events during reconciliation; bounded conflict retries; no unrelated workspace unlock or checkpoint. |
+| Archived agents | Verify archive detection across restart, cancel and selection changes, failed or mismatched restore, Recheck only, exact restore and fresh runtime verification before unlocking. |
+| Conflicting outcomes | Exercise different final statuses for the same ID, including a disconnect before history arrives. Verify bounded retries, retained evidence and no disputed checkpoint. |
+| Out-of-order events | Test both foreground and background execution. Old completion after a newer turn starts; old completion after an idle-to-active status but before the new ID; events during reconciliation; bounded conflict retries; no unrelated workspace unlock or checkpoint. |
 | Long history | Confirm old pending identity at the 11/12/13 newer-turn boundary; follow opaque cursors; validate head again after scanning; reject repeated cursor, duplicate IDs, conflicting responses, cap exhaustion and incomplete evidence without unlocking. |
 | Concurrent agents | Distinct worktrees, exact interruption, lock retained across restarts, no steering/approval/questions for unidentified or untracked assignments, normal acknowledged assignment still works. |
 | Task ownership | Rejected launch rollback, verified replacement transfers linked task, exact original delegated turn generates one checkpoint; subsequent or ambiguous work generates none automatically. |
@@ -43,4 +45,3 @@ The isolated dpkg test may be BLOCKED in a restricted sandbox that disallows fil
 The automated suite does not replace manual acceptance: finish active turns, close the existing application, upgrade from the verified package, launch through the desktop entry, confirm account and workspace selection, and exercise normal operation before distribution. Keep manual results distinct from automated results.
 
 Windows development stays separate from Linux maintenance until the Linux reference behavior is accepted. On Windows, run equivalent native packaging, filesystem and process integration tests; Linux passing results do not qualify the Windows build.
-

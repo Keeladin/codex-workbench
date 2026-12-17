@@ -1,9 +1,10 @@
 """Independent agent metadata and exact-thread / exact-turn lifecycle."""
 import hashlib
+import time
 import json
 from pathlib import Path
 from workflow_model import WorkflowStore, record, STATES
-from session_controller import TERMINAL
+from session_controller import TERMINAL,new_runtime_activity
 from agent_activity import TurnActivity
 
 ROLES=("Planner","Implementer","Reviewer","Tester","Custom")
@@ -46,6 +47,13 @@ class AgentStore(WorkflowStore):
             if item.get("submission","unknown") not in ("unknown","not-sent","attempted","rejected"):
                 raise ValueError("Invalid agent submission state.")
             if not isinstance(item.get("untracked_turn",False),bool):raise ValueError("Invalid turn provenance.")
+            if any(not isinstance(item.get(k,False),bool) for k in ("archived","outcome_conflict")):
+                raise ValueError("Invalid agent recovery flags.")
+            evidence=item.get("observed_terminal")
+            if evidence is not None and (not isinstance(evidence,dict) or set(evidence)!={"id","status"}
+                    or not isinstance(evidence["id"],str) or not 0<len(evidence["id"])<=256
+                    or not isinstance(evidence["status"],str) or evidence["status"] not in TERMINAL):
+                raise ValueError("Invalid terminal evidence.")
             assignment=item.get("assignment_turn","")
             if not isinstance(assignment,str) or len(assignment)>256:raise ValueError("Invalid assignment turn identity.")
             pending=item.get("pending_turns",[])
@@ -107,6 +115,7 @@ def restore_failed_delegation(board,entry):
 
 
 def disconnected_status(entry,active_hint=False):
+    if entry.get("archived") or entry.get("outcome_conflict"):return "unverified"
     if entry.get("pending_turns") or entry.get("pending_overflow") or entry.get("unbound_activity"):return "unverified"
     if not entry["thread"]:return "not-started"
     if not entry["turn"] and not active_hint:
@@ -154,6 +163,51 @@ class RecheckHistory:
         return True
 
 
+def inspect_turn_history(thread_id,request_page,current,classify,commit,retry,failed,progress):
+    """One bounded verification round, shared by both supervision paths."""
+    history=RecheckHistory()
+    deadline=time.monotonic()+35
+    def list_page(cursor=None,verify=False):
+        if not current():return
+        if time.monotonic()>deadline:failed("limit");return
+        params={"threadId":thread_id,"limit":RECHECK_PAGE_SIZE,"sortDirection":"desc","itemsView":"notLoaded" if cursor else "full"}
+        if cursor:params["cursor"]=cursor
+        def listed(result):
+            if not current():return
+            if time.monotonic()>deadline:failed("limit");return
+            try:
+                if verify:
+                    if not history.verify_head(result):retry();return
+                else:history.append(result)
+            except ValueError:
+                failed("history");return
+            state,turn=classify(history)
+            if state=="retry" or (verify and state=="scan"):retry()
+            elif state=="scan":
+                if history.pages>=RECHECK_MAX_PAGES or not history.cursor:
+                    failed("limit");return
+                progress(f"Recheck · inspecting history page {history.pages+1}/{RECHECK_MAX_PAGES}")
+                list_page(history.cursor)
+            elif history.pages>1 and not verify:
+                list_page(verify=True)
+            else:commit(state,turn,history)
+        request_page(params,listed,failed)
+    list_page()
+
+
+def terminal_conflict(turns,events,prior=None):
+    """Terminal outcomes for the same execution are immutable, even across retries."""
+    outcomes={t["id"]:t["status"] for t in turns if t.get("status") in TERMINAL}
+    if prior and outcomes.setdefault(prior["id"],prior["status"])!=prior["status"]:return True
+    for event in events:
+        if event.get("method")!="turn/completed":continue
+        turn=(event.get("params") or {}).get("turn") or {}
+        ident=turn.get("id");status=turn.get("status")
+        if isinstance(ident,str) and status in TERMINAL and outcomes.setdefault(ident,status)!=status:
+            return True
+    return False
+
+
 def reconcile_agent(status,turns,cursor,buffer,round_start,known,pending=()):
     """Classify two runtime observations and intervening lifecycle evidence.
 
@@ -168,6 +222,7 @@ def reconcile_agent(status,turns,cursor,buffer,round_start,known,pending=()):
         if not isinstance(turn,dict) or not isinstance(turn.get("id"),str) or not turn["id"] or turn["id"] in by_id or turn.get("status") not in TERMINAL|{"inProgress"}:
             return "retry",None
         by_id[turn["id"]]=turn
+    if terminal_conflict(turns,buffer):return "retry",None
     running=[t for t in turns if t["status"]=="inProgress"]
     if (not turns and cursor) or len(running)>1 or (status=="active")!=bool(running):
         return "retry",None
@@ -277,7 +332,7 @@ class AgentJob:
         if status=="active":
             initial=self.launch_pending and not self.launch_runtime_seen
             if self.launch_pending:self.launch_runtime_seen=True
-            if not initial and (previous in ("idle","systemError") or (previous!="active" and not self.active)):
+            if new_runtime_activity(previous,status,self.active,initial):
                 self.data.update(unbound_activity=True,status="unverified",submission="attempted",untracked_turn=True)
                 self.runtime_epoch+=1
                 self.live=False;self.policy_verified=False;self.active_hint=True

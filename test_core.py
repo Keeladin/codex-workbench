@@ -469,6 +469,38 @@ class SessionControllerTests(unittest.TestCase):
         self.assertFalse(c.observe_completed({"id":"one","status":"completed"}))
         self.assertEqual(c.turn_id,"two")
 
+    def test_new_foreground_execution_outlives_late_completion(self):
+        from session_controller import SessionController
+        for before_id in (False,True):
+            with self.subTest(before_id=before_id):
+                c=SessionController();c.select("thread");c.begin_turn()
+                c.observe_started({"id":"A","status":"inProgress"})
+                if before_id:
+                    c.observe_runtime("idle");c.observe_runtime("active")
+                else:
+                    c.observe_started({"id":"B","status":"inProgress"})
+                self.assertFalse(c.observe_completed({"id":"A","status":"interrupted"}))
+                self.assertTrue(c.busy)
+                self.assertIsNone(c.turn_id)
+                self.assertEqual(c.phase,"uncertain")
+                c.disconnected()
+                c.hydrate({"id":"thread","status":{"type":"idle"}})
+                self.assertTrue(c.busy)
+                with self.assertRaises(RuntimeError):c.begin_turn()
+                c.observe_started({"id":"B","status":"inProgress"})
+                self.assertIn("B",c.pending_turns)
+                self.assertIn("A",c.excluded_turns)
+
+    def test_foreground_initial_activity_and_duplicate_notices(self):
+        from session_controller import SessionController
+        c=SessionController();c.select("thread");c.begin_turn()
+        c.observe_runtime("idle");c.observe_runtime("active")
+        c.observe_started({"id":"A","status":"inProgress"})
+        c.observe_runtime("active");c.observe_runtime("idle")
+        self.assertTrue(c.observe_completed({"id":"A","status":"completed"}))
+        self.assertFalse(c.busy)
+        self.assertFalse(c.observe_started({"id":"A","status":"inProgress"}))
+
     def test_definite_failure_versus_uncertain_delivery(self):
         from session_controller import SessionController
         c=SessionController();c.select("thread");g=c.begin_turn()
@@ -491,6 +523,13 @@ class SessionControllerTests(unittest.TestCase):
         self.assertTrue(c.busy);self.assertIsNone(c.turn_id)
         c.begin_operation("reconcile","thread");c.disconnected()
         self.assertEqual(c.thread_id,"thread");self.assertTrue(c.busy)
+
+    def test_archive_detection_only_matches_the_requested_thread(self):
+        from session_controller import archived_resume_error
+        self.assertTrue(archived_resume_error("Thread is archived","A"))
+        self.assertTrue(archived_resume_error("session A is archived. Run unarchive first.","A"))
+        for message in ("session B is archived.","Session A is not archived","Cannot read archived sessions"):
+            self.assertFalse(archived_resume_error(message,"A"))
 
     def test_archived_recovery_is_locked_and_only_idle_source_can_open_copy(self):
         from session_controller import SessionController

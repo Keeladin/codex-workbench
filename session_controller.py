@@ -4,6 +4,23 @@ from pathlib import Path
 
 TERMINAL = {"completed", "interrupted", "failed"}
 
+def new_runtime_activity(previous,status,already_active,initial=False):
+    """An idle-to-active edge can precede the identity of the next turn."""
+    return (status=="active" and not initial and
+            (previous in ("idle","systemError") or (previous!="active" and not already_active)))
+
+
+def archived_resume_error(message,thread_id):
+    """Accept the CLI's exact resume error, including older unqualified variants."""
+    description=str(message).removeprefix("thread/resume: ").strip().lower()
+    for noun in ("thread","session"):
+        for prefix in (noun,f"{noun} {str(thread_id).lower()}"):
+            phrase=prefix+" is archived"
+            if description==phrase or description.startswith(tuple(phrase+x for x in ".;: ")):
+                return True
+    return False
+
+
 @dataclass
 class PendingRequest:
     method: str
@@ -22,6 +39,11 @@ class SessionController:
         self.target = None
         self.generation = 0
         self.finished = set()
+        self.runtime_epoch = 0
+        self.pending_turns = set()
+        self.excluded_turns = set()
+        self.unbound_activity = False
+        self.runtime_status = "unknown"
         self.fresh_unsent = False
         self.rejected_first = False
         self.first_attempt = False
@@ -30,7 +52,7 @@ class SessionController:
 
     @property
     def busy(self):
-        return self.operation is not None or self.phase in {
+        return self.unbound_activity or self.operation is not None or self.phase in {
             "starting", "running", "interrupting", "uncertain", "archived"}
 
     def select(self, thread_id):
@@ -41,6 +63,10 @@ class SessionController:
         self.operation = self.target = None
         self.generation += 1
         self.finished.clear()
+        self.pending_turns.clear()
+        self.excluded_turns.clear()
+        self.unbound_activity = False
+        self.runtime_status = "unknown"
         self.fresh_unsent = False
         self.rejected_first = False
         self.first_attempt = False
@@ -92,11 +118,43 @@ class SessionController:
         self.generation += 1
         self.turn_id = None
         self.phase = "starting"
+        self.runtime_status = "unknown"
         first=self.fresh_unsent or self.rejected_first
         self.observe_activity()
         self.first_attempt=first
         self.active_hint = False
         return self.generation
+
+    def require_recheck(self,*identities):
+        """No single completion can settle overlapping execution evidence."""
+        if not self.unbound_activity:
+            self.generation += 1
+        self.observe_activity()
+        self.unbound_activity = self.active_hint = True
+        for ident in (self.turn_id,*identities):
+            if ident and ident not in self.finished:
+                self.pending_turns.add(ident)
+                self.excluded_turns.add(ident)
+        self.turn_id = None
+        self.phase = "uncertain"
+
+    def observe_runtime(self,status):
+        if status not in ("idle","systemError","active"):return
+        if status=="active":
+            self.observe_activity()
+            initial=self.phase=="starting" and not self.active_hint
+            if new_runtime_activity(self.runtime_status,status,bool(self.turn_id),initial):
+                self.runtime_epoch+=1
+                self.require_recheck()
+            self.active_hint=True
+        self.runtime_status=status
+
+    def confirm_runtime(self,turns):
+        """Called only after fresh runtime and paginated history agree."""
+        self.finished.update(t["id"] for t in turns if t["status"] in TERMINAL)
+        self.excluded_turns.update(t["id"] for t in turns if t["status"]=="inProgress")
+        self.pending_turns.clear()
+        self.unbound_activity=False
 
     def observe_started(self, turn):
         if self.phase=="archived":
@@ -104,11 +162,13 @@ class SessionController:
         ident = turn.get("id")
         if not ident or ident in self.finished:
             return False
-        if self.turn_id and self.turn_id != ident:
-            return False
         if turn.get("status") in TERMINAL:
             return False
+        if self.unbound_activity or (self.turn_id and self.turn_id != ident):
+            self.require_recheck(ident)
+            return False
         self.observe_activity()
+        if not self.turn_id:self.runtime_status="active"
         self.turn_id = ident
         self.active_hint = True
         if self.phase != "interrupting":
@@ -121,12 +181,20 @@ class SessionController:
         ident = turn.get("id")
         if not ident or ident in self.finished or turn.get("status") not in TERMINAL:
             return False
+        if self.phase=="uncertain" and not self.turn_id and self.active_hint:
+            self.require_recheck()
+        if self.unbound_activity:
+            self.pending_turns.discard(ident)
+            self.finished.add(ident)
+            self.excluded_turns.add(ident)
+            return False
         if self.turn_id and ident != self.turn_id:
             return False
         if not self.turn_id and self.phase not in ("starting", "uncertain"):
             return False
         self.observe_activity()
         self.finished.add(ident)
+        self.runtime_status="idle"
         self.phase = "failed" if turn["status"] == "failed" else "idle"
         self.turn_id = None
         self.active_hint = False
@@ -176,12 +244,16 @@ class SessionController:
         else:
             self.end_operation()
         self.recovery_was_idle=False
+        if self.unbound_activity:
+            self.phase="uncertain"
+            return
         turns = thread.get("turns") or []
         self.finished.update(t["id"] for t in turns if t.get("id") and t.get("status") in TERMINAL)
         active = [t["id"] for t in turns if t.get("id") and t.get("status") == "inProgress"
                   and t["id"] not in self.finished]
         status = thread.get("status") or {}
         status = status.get("type") if isinstance(status, dict) else status
+        self.runtime_status=status
         if turns or status != "idle":self.observe_activity()
         else:self.replacement_required = False
         self.active_hint = status=="active" or bool(active) and status not in ("idle","systemError")
