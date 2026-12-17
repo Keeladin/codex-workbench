@@ -1,4 +1,4 @@
-# Codex Workbench 0.8.0
+# Codex Workbench 0.9.0
 
 A native Ubuntu desktop client using Python 3, GTK4, Libadwaita, VTE and Codex app-server.
 
@@ -70,7 +70,7 @@ The integrated terminal uses GTK4 VTE (`gir1.2-vte-3.91` and `libvte-2.91-gtk4-0
 
 ## Tests
 
-`/usr/bin/python3 -m unittest -v test_core test_workflow test_agents_worktrees test_preferences_diagnostics` runs offline tests, including Git lifecycle, stage/unstage/commit, clone, branches, merge/abort, discard and sync against isolated temporary **local bare repositories** only. GitHub repository creation is mocked; publishing orchestration is tested against a local bare repository, not a real GitHub account.
+`/usr/bin/python3 -m unittest -v test_core test_workflow test_agents_worktrees test_preferences_diagnostics test_security_stability` runs offline tests, including Git lifecycle, stage/unstage/commit, clone, branches, merge/abort, discard and sync against isolated temporary **local bare repositories** only. GitHub repository creation is mocked; publishing orchestration is tested against a local bare repository, not a real GitHub account.
 
 `/usr/bin/python3 smoke_ui.py` runs opt-in GTK/VTE smoke checks in a desktop session. It uses temporary workspaces and fake session RPC responses, not the user's live sessions or model usage.
 
@@ -79,3 +79,5 @@ The integrated terminal uses GTK4 VTE (`gir1.2-vte-3.91` and `libvte-2.91-gtk4-0
 Version 0.7 adds offline tests for validated preference persistence, stale and corrupt files, symlink rejection, catalog fallbacks, process identity and CPU sampling, read-only workspace status, transport counters and sanitized report allowlisting. GTK exercises the actual settings controls and reconnect probe, independent defaults, live theme/scrollback/shortcut changes and reload. The installed CLI fixture verifies the scoped read-only probe without model inference.
 
 Version 0.8 tests migrate older preferences, exercise text scaling and reduced motion, keyboard region focus, capped case-insensitive search including live updates, preserved selections, context reset, and safe quick-action filtering and dispatch using isolated GTK fixtures. No live model usage or system accessibility settings changes are required.
+
+Version 0.9 hardens the local RPC transport, exact approval previews, resumed permission verification, file traversal, attachment validation, Git process scoping and private local state. See [Security and stability](SECURITY.md) and the [release-candidate checklist](RELEASE_CANDIDATE.md).

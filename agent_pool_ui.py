@@ -1,4 +1,5 @@
 """Human-supervised parallel Codex conversations with exact session/turn routing."""
+from rpc_protocol import ProtocolError
 import copy
 from pathlib import Path
 import threading
@@ -400,7 +401,8 @@ class AgentPool(Gtk.Box):
         if not job or (not job.active and tid==self.owner.thread_id):return False
         method=m.get("method")
         if job.reconciling and method and "id" not in m:
-            if len(job.buffer)<200:job.buffer.append(m)
+            if len(job.buffer)>=200:raise ProtocolError("Agent reconciliation buffer full")
+            job.buffer.append(m)
             return True
         if "id" in m and method:self.server_request(job,m);return True
         if not job.active:return True
@@ -427,7 +429,7 @@ class AgentPool(Gtk.Box):
                 item=job.items[p["itemId"]]
                 for req in job.requests.values():
                     if req.get("method")==FILE_APPROVAL and req.get("item")==p.get("itemId"):
-                        req["preview"]=self.approval_info(req["method"],req["params"],item)
+                        req["preview"]=self.approval_info(req["method"],req["params"],item);req["token"]=object()
                 self.view_request_key=None
         elif method=="error" and not p.get("willRetry"):
             job.data["status"]="unverified";self.changed(True);return True
@@ -465,7 +467,7 @@ class AgentPool(Gtk.Box):
                 job.requests[ident]={"method":method,"turn":job.data["turn"],"questions":questions,"blocking":p.get("isBlocking",True) is not False}
             else:
                 job.requests[ident]={"method":method,"turn":job.data["turn"],"params":p,"item":p.get("itemId"),
-                                     "preview":self.approval_info(method,p,job.items.get(p.get("itemId")))}
+                                     "preview":self.approval_info(method,p,job.items.get(p.get("itemId"))),"token":object()}
             self.chosen=job.data["id"];self.view_request_key=None
             self.changed();self.owner.open_agents()
             self.owner.notify_turn("Codex agent needs attention","Open Agents to review the exact request.")
@@ -498,9 +500,10 @@ class AgentPool(Gtk.Box):
         except Exception:job.data["status"]="unverified";self.changed(True);return
         self.changed()
 
-    def decide(self,job,ident,decision,reviewed_preview=None):
+    def decide(self,job,ident,decision,reviewed_preview=None,reviewed_token=None):
         req=job.requests.get(ident)
         if not req or req["method"] not in REVIEWABLE or decision not in ("accept","decline","cancel"):return
+        if reviewed_token is not None and reviewed_token is not req["token"]:return
         if decision=="accept" and (not req["preview"][2] or job.data["approval"]=="never" or (reviewed_preview is not None and reviewed_preview!=req["preview"])):return
         self.respond(job,ident,{"decision":decision})
 
@@ -538,7 +541,7 @@ class AgentPool(Gtk.Box):
                 for name,decision in (("Approve once","accept"),("Decline","decline"),("Cancel","cancel")):
                     b=Gtk.Button(label=name)
                     b.set_sensitive(self.can_answer_questions(ident) and (decision!="accept" or allow))
-                    b.connect("clicked",lambda _,j=job,i=ident,d=decision,v=req["preview"]:self.decide(j,i,d,v));actions.append(b)
+                    b.connect("clicked",lambda _,j=job,i=ident,d=decision,v=req["preview"],t=req["token"]:self.decide(j,i,d,v,t));actions.append(b)
                 card.append(actions);self.request_box.append(card)
 
     def steer_dialog(self,*_):

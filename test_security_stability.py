@@ -1,0 +1,145 @@
+"""Security and failure-boundary regression tests, with disposable fixtures only."""
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+from backend import Rpc
+from rpc_protocol import parse_frame,encode_frame,ProtocolError
+from private_state import read_json,write_json
+from workspace_data import preview_file,directory_entries,_git,git_status
+from interaction import attachment,validate_attachments,build_input,MAX_PROMPT_BYTES
+from permission_policy import approval_preview,COMMAND_APPROVAL,FILE_APPROVAL,verified_resume_policy
+
+class SecurityTests(unittest.TestCase):
+    def test_malformed_frames(self):
+        self.assertEqual(parse_frame(encode_frame({"id":1,"result":{}})),{"id":1,"result":{}})
+        cases=[b'{"id":1,"id":2,"result":{}}\n',b'{"id":true,"result":{}}\n',
+               b'{"id":[],"result":{}}\n',b'{"id":1,"result":{},"error":{}}\n',
+               b'{"method":"x","params":[]}\n',b'{"method":"x","params":{"threadId":3}}\n',
+               b'{"id":1,"result":NaN}\n',b'{"id":1,"result":1e999}\n',
+               b'{"id":1,"result":"\\ud800"}\n',b'{"id":1,"result":"\xff"}\n',
+               b'{"id":1,"result":{}}',b'{"method":"x","params":{"data":'+b'['*70+b'0'+b']'*70+b'}}\n']
+        for raw in cases:
+            with self.subTest(raw=raw[:48]),self.assertRaises(ProtocolError):parse_frame(raw)
+        with patch("rpc_protocol.MAX_FRAME",64):
+            with self.assertRaises(ProtocolError):encode_frame({"method":"x","params":{"data":"a"*64}})
+            with self.assertRaises(ProtocolError):parse_frame(b' '*64+b'\n')
+
+    def test_invalid_rpc_stops_and_reaps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script=Path(directory)/"fake-cli"
+            script.write_text("#!/usr/bin/python3\nimport time\nprint('{bad json}',flush=True)\ntime.sleep(10)\n");script.chmod(0o700)
+            closed=threading.Event();messages=[]
+            rpc=Rpc(str(script),messages.append,closed.set,directory)
+            try:
+                self.assertTrue(closed.wait(5))
+                self.assertEqual(messages,[])
+                self.assertIsNotNone(rpc.failure_reason)
+                self.assertIsNotNone(rpc.proc.poll())
+            finally:rpc.close()
+
+    def test_stalled_rpc_write_aborts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script=Path(directory)/"fake-cli"
+            script.write_text("#!/usr/bin/python3\nimport time\ntime.sleep(10)\n");script.chmod(0o700)
+            closed=threading.Event();rpc=Rpc(str(script),lambda m:None,closed.set,directory)
+            try:
+                start=time.monotonic()
+                with self.assertRaises(RuntimeError):rpc.request("fixture",{"text":"x"*262144})
+                self.assertLess(time.monotonic()-start,4)
+                self.assertTrue(closed.wait(5))
+                self.assertIsNotNone(rpc.failure_reason)
+                self.assertIsNotNone(rpc.proc.poll())
+            finally:rpc.close()
+
+    def test_private_state_atomic_and_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);data=root/"state";data.mkdir();data.chmod(0o775)
+            target=root/"outside";target.write_text("untouched")
+            path=data/"layout.json";path.write_text("{}");path.chmod(0o664)
+            (data/"layout.json.tmp").symlink_to(target)
+            write_json(path,{"width":400})
+            self.assertEqual(read_json(path,{}),{"width":400})
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
+            self.assertEqual(stat.S_IMODE(data.stat().st_mode),0o700)
+            self.assertEqual(target.read_text(),"untouched")
+            path.unlink();path.symlink_to(target)
+            with self.assertRaises((ValueError,OSError)):write_json(path,{})
+            with self.assertRaises((ValueError,OSError)):read_json(path,{})
+            self.assertEqual(target.read_text(),"untouched")
+            path.unlink();path.write_text("["*3000)
+            with self.assertRaises((ValueError,RecursionError)):read_json(path,{})
+            path.write_text(" "*262145)
+            with self.assertRaises(ValueError):read_json(path,{})
+
+    def test_file_preview_no_symlink_components(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base=Path(directory);root=base/"project";root.mkdir();outside=base/"outside";outside.mkdir()
+            (outside/"private").write_text("outside-secret")
+            (root/"link").symlink_to(outside,target_is_directory=True)
+            (root/"direct").symlink_to(outside/"private")
+            (root/"normal").write_text("normal")
+            self.assertEqual(preview_file(root,root/"normal")[0],"normal")
+            for path in (root/"link"/"private",root/"direct",outside/"private"):
+                self.assertNotIn("outside-secret",preview_file(root,path)[0])
+            with self.assertRaises(ValueError):directory_entries(root,root/"link")
+
+    def test_git_ignores_inherited_repository_and_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base=Path(directory);a=base/"a";b=base/"b";a.mkdir();b.mkdir()
+            for path in (a,b):subprocess.run(["git","init","-q",str(path)],check=True)
+            with patch.dict(os.environ,{"GIT_DIR":str(b/".git"),"GIT_WORK_TREE":str(b),"GIT_INDEX_FILE":str(b/".git"/"index"),
+                 "GIT_CONFIG_COUNT":"1","GIT_CONFIG_KEY_0":"core.fsmonitor","GIT_CONFIG_VALUE_0":"true"}):
+                result,rc,_=_git(a,["rev-parse","--show-toplevel"])
+                self.assertEqual(rc,0);self.assertEqual(Path(os.fsdecode(result.strip())),a)
+                _git(a,["config","--local","fixture.test","yes"])
+            result,rc,_=_git(b,["config","--local","--get","fixture.test"])
+            self.assertEqual(rc,1)
+
+    def test_git_local_filter_blocked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);subprocess.run(["git","init","-q",str(root)],check=True)
+            marker=root/"filter-ran"
+            subprocess.run(["git","-C",str(root),"config","filter.fixture.clean","touch "+str(marker)+"; cat"],check=True)
+            (root/".gitattributes").write_text("*.txt filter=fixture\n")
+            (root/"document.txt").write_text("content")
+            with self.assertRaisesRegex(RuntimeError,"filters are blocked"):_git(root,["add","--","document.txt"])
+            with self.assertRaisesRegex(RuntimeError,"filters are blocked"):git_status(root)
+            self.assertFalse(marker.exists())
+
+    def test_changed_attachments_and_prompt_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);image=root/"image.png";image.write_bytes(b"fake")
+            selected=attachment(image);image.write_bytes(b"modified")
+            with self.assertRaises(ValueError):validate_attachments([selected])
+            doc=root/"document.txt";doc.write_text("original");selected=attachment(doc)
+            doc.write_text("same file edited");self.assertEqual(validate_attachments([selected])[0].path,str(doc))
+            replacement=root/"replacement";replacement.write_text("same file edited");replacement.replace(doc)
+            with self.assertRaises(ValueError):validate_attachments([selected])
+            with self.assertRaises(ValueError):build_input("x"*(MAX_PROMPT_BYTES+1),[])
+
+    def test_approval_complete_scope(self):
+        p={"threadId":"t","turnId":"u","itemId":"i","command":"echo fixture","cwd":"/tmp"}
+        self.assertTrue(approval_preview(COMMAND_APPROVAL,p,{} )[2])
+        for bad,item in (({**p,"command":None},{"command":"echo fixture","cwd":"/tmp"}),
+                         (p,{"command":"echo different","cwd":"/tmp"}),
+                         ({**p,"cwd":"relative"},{}),({**p,"networkApprovalContext":{}},{}),
+                         ({**p,"networkApprovalContext":{"host":"x\n","protocol":"https"}},{}),
+                         ({**p,"command":"a"*160000},{}),({**p,"threadId":""},{})):
+            with self.subTest(bad=tuple(bad.keys())):self.assertFalse(approval_preview(COMMAND_APPROVAL,bad,item)[2])
+        self.assertFalse(approval_preview(FILE_APPROVAL,p,{"changes":[{"path":"x","diff":"a"*160000}]})[2])
+
+    def test_resume_policy_fail_closed(self):
+        base={"sandbox":{"type":"workspaceWrite","networkAccess":False,"writableRoots":["/tmp/fixture"]},"approvalPolicy":"on-request","approvalsReviewer":"user"}
+        self.assertEqual(verified_resume_policy(base,"/tmp/fixture"),("workspace-write","on-request"))
+        for bad in ({},{**base,"sandbox":{**base["sandbox"],"networkAccess":True}},
+                    {**base,"sandbox":{**base["sandbox"],"writableRoots":["/tmp"]}},
+                    {**base,"approvalsReviewer":"other"}):
+            self.assertEqual(verified_resume_policy(bad,"/tmp/fixture"),("unknown","never"))
+
+if __name__=="__main__":unittest.main()

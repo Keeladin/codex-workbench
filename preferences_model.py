@@ -121,7 +121,7 @@ class PreferencesStore:
         with os.fdopen(fd,"rb") as lock:
             if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode) or os.fstat(lock.fileno()).st_uid!=os.getuid():
                 raise ValueError("Unsafe preferences lock.")
-            fcntl.flock(lock,fcntl.LOCK_EX)
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             before=self.read()
             if (hashlib.sha256(before).digest() if before is not None else None)!=self.revision:
                 raise ValueError("Preferences changed externally. Reopen Workbench before saving.")

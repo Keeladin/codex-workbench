@@ -101,6 +101,8 @@ def clone_repo(parent,name,url):
         raise ValueError("Choose a parent folder and a new directory name.")
     dest=parent/name
     if dest.exists() or dest.is_symlink():raise ValueError("Destination already exists; choose a new folder name.")
+    effective=output(parent,["ls-remote","--get-url","--",url],limit=8192)
+    if effective!=url:raise ValueError("Git rewrote the clone URL. Review and enter the effective credential-free destination explicitly.")
     checked(parent,["clone","--no-recurse-submodules","--",url,str(dest)],timeout=180)
     return dest
 

@@ -317,6 +317,8 @@ def main():
         request={"id":900,"method":"item/commandExecution/requestApproval","params":{"threadId":win.thread_id,"turnId":"turn-1","itemId":"item","command":"echo fixture","cwd":str(project)}}
         win.handle_message(request)
         assert 900 in win.approvals and not rpc.responses
+        stale=win.approvals[900]["token"];win.approvals[900]["token"]=object()
+        win.decide_approval(900,"accept",stale);assert 900 in win.approvals and not rpc.responses
         win.decide_approval(900,"decline");assert rpc.responses[-1]==(900,{"decision":"decline"})
         notification("error",{"turnId":"turn-1","error":{"message":"network retry","additionalDetails":"temporary failure"},"willRetry":True})
         assert win.busy and "temporary failure" in names(win.buffer) and "will retry" in names(win.buffer)
@@ -621,7 +623,7 @@ def main():
         win.handle_message(req_recover)
         card=win.questions[805]["card"];card.fields["choice"][0][0][1].set_active(True)
         win.session.phase="uncertain";win.recover_session()
-        result("thread/resume",{"thread":{"id":win.thread_id,"cwd":str(project),"status":{"type":"active"},"turns":[]}})
+        result("thread/resume",{"thread":{"id":win.thread_id,"cwd":str(project),"status":{"type":"active"},"turns":[]},"approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"readOnly","networkAccess":False}})
         assert win.questions[805]["card"] is card and not card.skip.get_sensitive()
         header_id=next(i for i,m,p in reversed(rpc.calls) if m=="thread/turns/list" and p.get("itemsView")=="notLoaded" and i in win.pending)
         win.handle_message({"id":header_id,"result":{"data":[{"id":"recovery-turn","status":"inProgress"}]}})
@@ -1100,7 +1102,7 @@ def main():
         result("thread/list",{"data":[{"id":"private-fixture-session","preview":"private-fixture-message"}]})
         assert "Responded" in settings.probe_result
         report=settings.report_text()
-        assert str(project) not in report and "private-fixture" not in report and "Workbench: 0.8.0" in report
+        assert str(project) not in report and "private-fixture" not in report and "Workbench: 0.9.0" in report
         # Closing invalidates diagnostic callbacks and leaves the parent's conversation intact.
         settings.close_window();settings.destroy()
         assert win.settings_window is None and not settings.timer

@@ -92,17 +92,12 @@ stream_max_retries = 0
                     "https_proxy":"http://127.0.0.1:9","all_proxy":"http://127.0.0.1:9"})
         messages=queue.Queue()
         with (root/"stderr").open("w+") as stderr:
-            proc=subprocess.Popen([executable,"app-server"],cwd=project,env=env,
-                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=stderr,text=True,bufsize=1)
-            def read():
-                for line in proc.stdout:
-                    try:messages.put(json.loads(line))
-                    except ValueError:pass
-            threading.Thread(target=read,daemon=True).start()
+            from backend import Rpc
+            rpc=Rpc(executable,messages.put,lambda:None,project,env=env,stderr=stderr)
             counter=0
             notifications=[]
             def send(msg):
-                proc.stdin.write(json.dumps(msg)+"\n");proc.stdin.flush()
+                rpc.send(msg)
             def request(method,params):
                 nonlocal counter
                 counter+=1;ident=counter
@@ -162,11 +157,13 @@ stream_max_retries = 0
                 start=request("thread/start",{"cwd":str(project),"sandbox":"read-only","approvalPolicy":"never","model":"fixture-model"})
                 ident=start["thread"]["id"]
                 turn=request("turn/start",{"threadId":ident,"input":[{"type":"text","text":"Offline fixture; no tools."}],
-                      "approvalPolicy":"never","sandboxPolicy":{"type":"readOnly","networkAccess":False},"cwd":str(project)})["turn"]
+                      "approvalPolicy":"never","approvalsReviewer":"user","sandboxPolicy":{"type":"readOnly","networkAccess":False},"cwd":str(project)})["turn"]
                 if not entered.wait(6):raise RuntimeError("Local fixture provider did not receive the request")
                 resume=request("thread/resume",{"threadId":ident,"excludeTurns":True})
                 resumed=resume["thread"]
                 assert resumed["turns"]==[],"Metadata-only resume unexpectedly loaded all history"
+                from permission_policy import verified_resume_policy
+                assert verified_resume_policy(resume,project)==("read-only","never"), "Foreground resume policy not verified"
                 controller=SessionController();controller.hydrate(resumed)
                 if controller.turn_id is None and controller.active_hint:
                     listed=request("thread/turns/list",{"threadId":ident,"limit":10,"sortDirection":"desc","itemsView":"notLoaded"})
@@ -307,11 +304,7 @@ stream_max_retries = 0
                 print("PASS installed app-server simultaneous independent worktree sessions, explicit user approval reviewer and isolated interruption",flush=True)
             finally:
                 release.set()
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:proc.kill();proc.wait()
-                proc.stdin.close();proc.stdout.close()
+                rpc.close()
                 server.shutdown();server.server_close()
 
 if __name__=="__main__":

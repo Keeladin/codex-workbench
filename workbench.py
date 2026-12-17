@@ -14,6 +14,8 @@ import threading
 import time
 import uuid
 from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
+from rpc_protocol import ProtocolError
+from private_state import read_json, write_json, private_directory
 from session_controller import SessionController, DraftStore, PendingRequest, is_reference_slash_command, TERMINAL
 from session_history import HistoryPager, PAGE_SIZE, page_messages, message_text
 from interaction import (QUESTION_METHOD,attachment,validate_attachments,build_input,display_input,parse_questions,question_response)
@@ -37,9 +39,9 @@ from qol_ui import accessible, name_controls, icon_button, ConversationFind, Act
 from settings_ui import SettingsWindow, shortcut_label
 from diagnostics_model import token_usage
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
-    COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
+    COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview, verified_resume_policy)
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 APP_ID = "za.co.jacomvp.CodexWorkbench"
 ICON_NAME = "codex-workbench"
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
@@ -135,7 +137,10 @@ class Workbench(Adw.ApplicationWindow):
         super().__init__(application=app, title="Codex Workbench")
         self.preferences_store=PreferencesStore(PREFERENCES_STATE)
         self.preferences_error=""
-        try:self.preferences=self.preferences_store.load()
+        self.layout_state_error=False;self.workspace_state_error=False
+        try:
+            os.close(private_directory(PREFERENCES_STATE.parent))
+            self.preferences=self.preferences_store.load()
         except Exception:
             self.preferences=preference_defaults()
             self.preferences_error="Preferences could not be read. Existing file preserved; restore defaults explicitly."
@@ -546,10 +551,9 @@ class Workbench(Adw.ApplicationWindow):
     def configure_drawers(self):
         """Independent animated drawers, with saved visibility."""
         try:
-            state=json.loads(LAYOUT_STATE.read_text())
-            if not isinstance(state,dict):state={}
-        except (OSError,ValueError):
-            state={}
+            state=read_json(LAYOUT_STATE,{})
+        except (OSError,ValueError,RecursionError):
+            self.layout_state_error=True;state={}
         self.notifications_enabled=state.get("desktop_notifications",True) is not False
         self.notifications_btn.set_active(self.notifications_enabled)
         self.update_notification_icon()
@@ -577,14 +581,11 @@ class Workbench(Adw.ApplicationWindow):
             self.poll_git_once();self.integrations.on_visible()
 
     def save_layout(self):
-        try:
-            LAYOUT_STATE.parent.mkdir(parents=True,exist_ok=True)
-            temp=LAYOUT_STATE.with_name(LAYOUT_STATE.name+".tmp")
-            temp.write_text(json.dumps({"workspaces":self.left_drawer.get_show_sidebar(),"inspector":self.right_drawer.get_show_sidebar(),"terminal_height":self.terminal_height,
-                    "workspaces_width":self.side_widths["workspaces"],"inspector_width":self.side_widths["inspector"],"desktop_notifications":self.notifications_enabled},indent=2))
-            temp.replace(LAYOUT_STATE)
-        except OSError:
-            pass
+        if not self.layout_state_error:
+            try:
+                write_json(LAYOUT_STATE,{"workspaces":self.left_drawer.get_show_sidebar(),"inspector":self.right_drawer.get_show_sidebar(),"terminal_height":self.terminal_height,
+                    "workspaces_width":self.side_widths["workspaces"],"inspector_width":self.side_widths["inspector"],"desktop_notifications":self.notifications_enabled})
+            except (OSError,ValueError):self.layout_state_error=True
         if self.settings_window:self.settings_window.sync_layout()
 
     def set_preferred_dimension(self,key,value):
@@ -597,6 +598,7 @@ class Workbench(Adw.ApplicationWindow):
         self.save_layout()
 
     def reset_layout(self):
+        self.layout_state_error=False
         self.side_widths=dict(DEFAULT_SIDE_WIDTHS)
         self.terminal_height=DEFAULT_TERMINAL_HEIGHT
         self.left_drawer.set_show_sidebar(True);self.right_drawer.set_show_sidebar(True)
@@ -970,6 +972,7 @@ class Workbench(Adw.ApplicationWindow):
     def can_steer(self):
         return bool(self.ready and self.rpc and self.workspace_selected and self.thread_id and self.turn_id
                     and self.session.phase=="running" and self.session.operation is None
+                    and self.active_sandbox_mode!="unknown"
                     and self.pending_steer is None and not self.git_inspector.operation
                     and not (hasattr(self,"workflow") and self.workflow.review_running())
                     and not self.approvals and not any(r["blocking"] for r in self.questions.values()))
@@ -1111,24 +1114,26 @@ class Workbench(Adw.ApplicationWindow):
             preview_scroll.set_child(preview)
             entry.append(preview_scroll)
             actions=box(Gtk.Orientation.HORIZONTAL)
-            allow=button("Approve once",lambda _,rid=request_id:self.decide_approval(rid,"accept"),
+            allow=button("Approve once",lambda _,rid=request_id,token=record["token"]:self.decide_approval(rid,"accept",token),
                          "Approve this exact request only; no persistent policy change")
             allow.set_sensitive(record["accept"] and self.ready and self.session.phase!="uncertain" and self.session.operation is None)
             actions.append(allow)
-            decline=button("Decline",lambda _,rid=request_id:self.decide_approval(rid,"decline"),"Decline this request, continue the turn")
+            decline=button("Decline",lambda _,rid=request_id,token=record["token"]:self.decide_approval(rid,"decline",token),"Decline this request, continue the turn")
             actions.append(decline)
-            cancel=button("Cancel turn",lambda _,rid=request_id:self.decide_approval(rid,"cancel"),"Decline and interrupt this turn")
+            cancel=button("Cancel turn",lambda _,rid=request_id,token=record["token"]:self.decide_approval(rid,"cancel",token),"Decline and interrupt this turn")
             actions.append(cancel)
             entry.append(actions)
             self.approval_rows.append(entry)
         if show and count:self.open_requests()
 
-    def decide_approval(self,request_id,decision):
+    def decide_approval(self,request_id,decision,reviewed_token=None):
         record=self.approvals.get(request_id)
         if not record or decision not in ("accept","decline","cancel"):return
+        if reviewed_token is not None and reviewed_token is not record["token"]:
+            self.set_status("Approval changed · review the latest request");return
         if decision=="accept" and not record["accept"]:return
         if record["threadId"]!=self.thread_id or record["turnId"]!=self.turn_id or not self.busy:return
-        if decision=="accept" and (self.active_approval_policy=="never" or not self.ready or self.session.phase=="uncertain" or self.session.operation):return
+        if decision=="accept" and (self.active_approval_policy=="never" or self.active_sandbox_mode=="unknown" or not self.ready or self.session.phase=="uncertain" or self.session.operation):return
         # Remove before sending to make the callback one-shot; never replay an uncertain result.
         self.approvals.pop(request_id,None)
         self.reviewed_request_ids.add(request_id)
@@ -1155,15 +1160,15 @@ class Workbench(Adw.ApplicationWindow):
     def can_answer_questions(self,ident):
         record=self.questions.get(ident)
         return bool(record and self.ready and self.rpc and self.session.operation is None
-                    and self.session.phase=="running" and record["threadId"]==self.thread_id
+                    and self.session.phase=="running" and self.active_sandbox_mode!="unknown" and record["threadId"]==self.thread_id
                     and record["turnId"]==self.turn_id)
 
     def receive_questions(self,ident,params):
-        if ident in self.reviewed_request_ids or ident in self.questions:return
+        if ident in self.reviewed_request_ids or ident in self.questions or ident in self.approvals:return
         if (self.session.phase=="starting" or (self.session.phase=="uncertain" and self.session.active_hint and not self.turn_id)) and self.thread_id==params.get("threadId") and params.get("turnId"):
             self.turn_started({"id":params["turnId"],"status":"inProgress"})
         active=bool(self.ready and self.thread_id and self.turn_id and self.session.operation is None
-                    and self.session.phase=="running" and params.get("threadId")==self.thread_id
+                    and self.session.phase=="running" and self.active_sandbox_mode!="unknown" and params.get("threadId")==self.thread_id
                     and params.get("turnId")==self.turn_id)
         if not active or len(self.questions)>=8:
             self.rpc.reject(ident)
@@ -1277,19 +1282,19 @@ class Workbench(Adw.ApplicationWindow):
             self.rpc.respond(ident,{"permissions":{},"scope":"turn"})
             self.log("Additional permission profile declined: no automatic or broad grants")
         elif method in REVIEWABLE:
-            if ident in self.reviewed_request_ids:return
+            if ident in self.reviewed_request_ids or ident in self.questions:return
             if (self.session.phase=="starting" or (self.session.phase=="uncertain" and self.session.active_hint and not self.turn_id)) and self.thread_id==params.get("threadId") and params.get("turnId"):
                 self.turn_started({"id":params["turnId"],"status":"inProgress"})
             active=(self.busy and self.ready and self.thread_id and self.turn_id and
                     params.get("threadId")==self.thread_id and params.get("turnId")==self.turn_id)
-            if not active or self.active_approval_policy=="never":
+            if not active or self.active_approval_policy=="never" or self.active_sandbox_mode=="unknown" or (ident not in self.approvals and len(self.approvals)>=8):
                 self.reviewed_request_ids.add(ident)
                 self.rpc.respond(ident,{"decision":"decline"})
                 self.log("Approval declined by policy or inactive turn")
             elif ident not in self.approvals:
                 key=(params.get("threadId"),params.get("turnId"),params.get("itemId"))
                 title,preview,allow,warning=approval_preview(method,params,self.review_items.get(key))
-                self.approvals[ident]={"title":title,"preview":preview,"accept":allow,"warning":warning,
+                self.approvals[ident]={"token":object(),"title":title,"preview":preview,"accept":allow,"warning":warning,
                                        "threadId":params["threadId"],"turnId":params["turnId"],
                                        "method":method,"params":dict(params),"item_key":key}
                 self.log("Approval awaiting review: "+title)
@@ -1772,10 +1777,13 @@ class Workbench(Adw.ApplicationWindow):
         if PROJECTS.is_dir():
             paths.extend(p.resolve() for p in sorted(PROJECTS.iterdir()) if safe_project(p))
         try:
-            state=json.loads(STATE.read_text())
-            paths.extend(Path(p).resolve() for p in state.get("projects",[]) if Path(p).is_dir())
-            if state.get("selected_project"):saved=Path(state["selected_project"]).resolve()
-        except (OSError,ValueError,TypeError,AttributeError):pass
+            state=read_json(STATE,{})
+            entries=state.get("projects",[]);selected=state.get("selected_project")
+            if not isinstance(entries,list) or len(entries)>1000 or any(not isinstance(p,str) or not Path(p).is_absolute() or "\0" in p for p in entries):raise ValueError("Invalid workspace state")
+            if selected is not None and (not isinstance(selected,str) or not Path(selected).is_absolute() or "\0" in selected):raise ValueError("Invalid selected workspace")
+            paths.extend(Path(p).resolve() for p in entries if Path(p).is_dir())
+            if selected:saved=Path(selected).resolve()
+        except (OSError,ValueError,TypeError,RecursionError):self.workspace_state_error=True
         self.projects=list(dict.fromkeys(paths))
         self.draw_projects()
         if self.projects:
@@ -1788,13 +1796,12 @@ class Workbench(Adw.ApplicationWindow):
             self.update_controls()
 
     def persist_projects(self):
-        try:
-            STATE.parent.mkdir(parents=True,exist_ok=True)
-            temp=STATE.with_name(STATE.name+".tmp")
-            temp.write_text(json.dumps({"projects":[str(p) for p in self.projects],
-                          "selected_project":str(self.project) if self.workspace_selected else None},indent=2))
-            temp.replace(STATE)
-        except OSError as e:self.set_status("Could not save workspace selection: "+str(e))
+        if not self.workspace_state_error:
+            try:
+                write_json(STATE,{"projects":[str(p) for p in self.projects],
+                          "selected_project":str(self.project) if self.workspace_selected else None})
+            except (OSError,ValueError):self.workspace_state_error=True
+        if self.workspace_state_error:self.set_status("Workspace state could not be saved · existing state preserved")
 
     def draw_projects(self):
         clear_list(self.project_list)
@@ -1948,7 +1955,14 @@ class Workbench(Adw.ApplicationWindow):
         self.pending.clear()
 
     def receive_message(self,generation,message):
-        if generation==self.transport_generation and not self.closing:self.handle_message(message)
+        if generation==self.transport_generation and not self.closing:
+            try:self.handle_message(message)
+            except Exception:
+                rpc=self.rpc
+                self.disconnected(generation)
+                self.set_status("Invalid app-server event · reconnect and reconcile")
+                self.log("App-server event rejected; connection closed without replay")
+                if rpc:threading.Thread(target=rpc.close,daemon=True).start()
         return False
 
     def connect_codex(self,*_):
@@ -1956,18 +1970,27 @@ class Workbench(Adw.ApplicationWindow):
         self.set_status("Connecting to local app-server…")
         self.transport_generation+=1;generation=self.transport_generation
         try:
-            self.rpc=Rpc(self.executable,lambda m:GLib.idle_add(self.receive_message,generation,m),
+            slots=threading.BoundedSemaphore(16)
+            def enqueue(message):
+                if not slots.acquire(timeout=3):raise ProtocolError("App-server event queue overloaded")
+                def deliver():
+                    try:return self.receive_message(generation,message)
+                    finally:slots.release()
+                try:GLib.idle_add(deliver)
+                except Exception:slots.release();raise
+            self.rpc=Rpc(self.executable,enqueue,
                          lambda:GLib.idle_add(self.disconnected,generation),str(self.project))
             self.request("initialize",{"clientInfo":{"name":"codex_workbench","title":"Codex Workbench","version":VERSION},"capabilities":{"experimentalApi":True,"requestAttestation":False}},
                          self.initialized,lambda _:self.connection_failed())
         except Exception as e:
-            self.rpc=None;self.set_status("Connection failed: "+str(e))
+            rpc=self.rpc;self.rpc=None;self.set_status("Connection failed · check diagnostics")
+            if rpc:threading.Thread(target=rpc.close,daemon=True).start()
         self.update_controls()
 
     def connection_failed(self):
         rpc=self.rpc
         self.disconnected(self.transport_generation)
-        if rpc:rpc.close()
+        if rpc:threading.Thread(target=rpc.close,daemon=True).start()
 
     def initialized(self,result):
         self.rpc.notify("initialized");self.ready=True
@@ -1985,6 +2008,7 @@ class Workbench(Adw.ApplicationWindow):
         if self.pending_steer:
             self.pending_steer=None
             self.say("Workbench","Steering delivery was uncertain. The draft and attachments were preserved; check the conversation before resending.")
+        reason=getattr(self.rpc,"failure_reason",None)
         health=getattr(self.rpc,"health",None)
         if health:self.last_transport_health=health.snapshot()
         self.ready=False;self.rpc=None;self.cancel_pending();self.history.cancel()
@@ -2004,6 +2028,7 @@ class Workbench(Adw.ApplicationWindow):
             self.agent_activity.changed()
         self.set_status("Disconnected · conversation retained; reconnect before sending" if self.thread_id else "App-server disconnected")
         self.log("App-server disconnected. No pending request will be replayed.")
+        if reason:self.log("Transport stopped: "+reason)
         if was_busy:self.notify_turn("Codex connection lost","Open Workbench to reconcile the active conversation.")
         self.update_controls()
         return False
@@ -2296,9 +2321,7 @@ class Workbench(Adw.ApplicationWindow):
             self.session.hydrate(thread)
             if not self.session.busy:self.clear_turn_reviews()
             elif self.turn_id:self.prune_turn_requests()
-            self.active_approval_policy=result.get("approvalPolicy") if result.get("approvalPolicy") in APPROVAL_POLICIES else "never"
-            policy=result.get("sandbox") or {}
-            self.active_sandbox_mode={"workspaceWrite":"workspace-write","readOnly":"read-only"}.get(policy.get("type") if isinstance(policy,dict) else None,"unknown")
+            self.active_sandbox_mode,self.active_approval_policy=verified_resume_policy(result,self.project)
             preserve=recover and self.history_view_context==self.draft_key()
             if not preserve:
                 self.reset_transcript()
@@ -2380,7 +2403,7 @@ class Workbench(Adw.ApplicationWindow):
             self.active_sandbox_mode,self.active_approval_policy=self.permission_selection()
             self.update_controls()
             params={"threadId":self.thread_id,"input":inputs,"clientUserMessageId":client_id,"cwd":str(self.project)}
-            params.update(turn_permissions(self.active_sandbox_mode,self.active_approval_policy,self.project))
+            params.update(turn_permissions(self.active_sandbox_mode,self.active_approval_policy,self.project));params["approvalsReviewer"]="user"
             params.update(options)
             self.log("Turn permissions: "+self.active_sandbox_mode+" · "+self.active_approval_policy)
             if options:self.log("Turn settings: "+options["model"]+" · "+options.get("effort","default"))
@@ -2526,7 +2549,7 @@ class Workbench(Adw.ApplicationWindow):
         if self.session.operation in ("resume","reconcile") and p.get("threadId")==self.session.target:
             if len(self.deferred_events)<500:
                 self.deferred_events.append(m);return False
-            self.log("Resume event buffer full; review session again")
+            raise ProtocolError("Resume event buffer full")
         if "id" in m and "method" in m:
             try:self.handle_server_request(m)
             except Exception:
@@ -2547,6 +2570,7 @@ class Workbench(Adw.ApplicationWindow):
         if method in ("skills/changed","mcpServer/oauthLogin/completed","mcpServer/startupStatus/updated"):
             self.integrations.event(method,p);return False
         if p.get("threadId") and p["threadId"]!=self.thread_id:return False
+        if (method.startswith(("item/","turn/","thread/")) or method=="serverRequest/resolved") and (not self.thread_id or p.get("threadId")!=self.thread_id):return False
         if p.get("threadId")==self.thread_id and self.thread_id:
             item=p.get("item")
             raw_id=p.get("turnId")
@@ -2587,6 +2611,7 @@ class Workbench(Adw.ApplicationWindow):
                 if usage is not None:self.foreground_usage=usage
                 if self.settings_window:self.settings_window.update_live()
             return False
+        if method.startswith("item/") and (not self.turn_id or p.get("turnId")!=self.turn_id):return False
         self.observe_agent_event(method,p)
         if method=="turn/started":
             if p.get("threadId")==self.thread_id and self.thread_id:self.turn_started(p.get("turn",{}))
@@ -2601,6 +2626,8 @@ class Workbench(Adw.ApplicationWindow):
                 self.set_status("Thread active · waiting for confirmed turn identity" if self.session.phase=="starting" else "Thread became active · recheck session for turn identity")
                 self.update_controls()
         elif method=="error":
+            if not p.get("threadId"):
+                self.log("Unscoped app-server error received");return False
             retry=bool(p.get("willRetry"))
             self.show_agent_error(p.get("error") or {},retry)
             if not retry and self.session.phase in ("starting","running","interrupting"):
@@ -2609,6 +2636,9 @@ class Workbench(Adw.ApplicationWindow):
                     self.agent_activity.phase="uncertain";self.agent_activity.changed()
                 self.render_approvals();self.update_controls()
         elif method=="serverRequest/resolved":
+            request=self.approvals.get(p.get("requestId")) or self.questions.get(p.get("requestId"))
+            if request and p.get("turnId") and p["turnId"]!=request["turnId"]:return False
+            if p.get("requestId") not in self.approvals and p.get("requestId") not in self.questions:return False
             self.approvals.pop(p.get("requestId"),None)
             self.remove_questions(p.get("requestId"))
             self.reviewed_request_ids.add(p.get("requestId"))
@@ -2627,17 +2657,18 @@ class Workbench(Adw.ApplicationWindow):
             item=p.get("item",{})
             if item.get("type")=="userMessage":self.remember_user_item(p.get("turnId"),item)
             if item.get("type") in ("commandExecution","fileChange"):
-                self.review_items[(p.get("threadId"),p.get("turnId"),item.get("id"))]=item
+                if len(self.review_items)>=512:self.review_items.pop(next(iter(self.review_items)))
+                self.review_items[(p.get("threadId"),p.get("turnId"),item.get("id"))]=AgentPool.approval_item(item)
             self.log("Started: "+str(item.get("type","item")))
         elif method=="item/fileChange/patchUpdated":
             key=(p.get("threadId"),p.get("turnId"),p.get("itemId"))
             if key in self.review_items and isinstance(p.get("changes"),list):
-                self.review_items[key]["changes"]=p["changes"]
+                self.review_items[key]=AgentPool.approval_item({"type":"fileChange","changes":p["changes"]})
                 updated=False
                 for review in self.approvals.values():
                     if review["method"]==FILE_APPROVAL and review["item_key"]==key:
                         title,preview,allow,warning=approval_preview(FILE_APPROVAL,review["params"],self.review_items[key])
-                        review.update(title=title,preview=preview,accept=allow,warning="Proposed changes updated. Review the latest preview. "+warning)
+                        review.update(token=object(),title=title,preview=preview,accept=allow,warning="Proposed changes updated. Review the latest preview. "+warning)
                         updated=True
                 if updated:self.render_approvals()
         elif method=="turn/completed":

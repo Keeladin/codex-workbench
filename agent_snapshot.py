@@ -6,7 +6,7 @@ from pathlib import Path
 import stat
 import time
 
-from workspace_data import _git, parse_status, display_path, MAX_STATUS
+from workspace_data import _git, parse_status, display_path, MAX_STATUS, open_beneath
 
 MAX_PATHS=250
 MAX_FILE=1024*1024
@@ -35,16 +35,18 @@ def _fingerprint(workspace,path,budget,deadline):
     """Hash only bounded regular files in the selected scope; never follow symlinks."""
     p=Path(path)
     try:
-        if not p.parent.resolve().is_relative_to(Path(workspace).resolve()):return None,0
-        info=p.lstat()
-        if stat.S_ISLNK(info.st_mode):
-            return "link:"+hashlib.sha256(os.fsencode(os.readlink(p))).hexdigest(),0
+        parent=open_beneath(workspace,p.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:
+            info=os.stat(p.name,dir_fd=parent,follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                return "link:"+hashlib.sha256(os.fsencode(os.readlink(p.name,dir_fd=parent))).hexdigest(),0
+        finally:os.close(parent)
         if not stat.S_ISREG(info.st_mode) or info.st_size>min(MAX_FILE,budget):return None,0
-        fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        fd=open_beneath(workspace,p,os.O_RDONLY|os.O_NONBLOCK)
         h=hashlib.sha256();size=0
         with os.fdopen(fd,"rb") as f:
             start=os.fstat(f.fileno())
-            if not stat.S_ISREG(start.st_mode) or start.st_size>min(MAX_FILE,budget):return None,0
+            if not stat.S_ISREG(start.st_mode) or start.st_size>min(MAX_FILE,budget) or (start.st_dev,start.st_ino)!=(info.st_dev,info.st_ino):return None,0
             while True:
                 if time.monotonic()>deadline:return None,size
                 chunk=f.read(min(65536,MAX_FILE+1-size,budget+1-size))

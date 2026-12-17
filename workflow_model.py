@@ -98,7 +98,7 @@ class WorkflowStore:
             raise ValueError("Workflow directory must be private (0700).")
         fd = os.open(self.directory / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
             current = self.read()
             if (hashlib.sha256(current).digest() if current is not None else None) != self.revision:
                 raise ValueError("Workflow changed on disk. Reload before editing.")

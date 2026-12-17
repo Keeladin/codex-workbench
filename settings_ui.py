@@ -251,6 +251,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.host_access=self.row(workspace,"Host-account access","Not checked")
         self.git=self.row(workspace,"Git","Not checked")
         self.permissions=self.row(workspace,"Agent permissions","Next-turn posture")
+        self.local_state=self.row(workspace,"Local state","Not checked")
         runtime=self.group("diagnostics","Runtime")
         self.row(runtime,"Workbench",self.version)
         for key,value in self.runtime.items():self.row(runtime,key,value)
@@ -401,6 +402,8 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.recover.set_label("Open Agents" if o.agents.blocking and o.ready else "Recheck session" if o.ready else "Reconnect")
         self.recover.set_sensitive(bool((o.ready and (o.agents.blocking or (o.session.phase=="uncertain" and o.session.operation is None))) or (not o.ready and not o.rpc and o.auth_state!="checking")))
         self.workspace.set_subtitle(context[0] or "No workspace selected")
+        errors=[name for name,failed in (("layout",o.layout_state_error),("workspaces",o.workspace_state_error),("preferences",bool(o.preferences_error))) if failed]
+        self.local_state.set_subtitle("Existing state preserved; check "+", ".join(errors) if errors else "Private local state · no known errors")
         info=self.workspace_result if current else {}
         self.host_access.set_subtitle(("Read "+("yes" if info["readable"] else "no")+" · write "+("yes" if info["writable"] else "no")+" (OS access check only; no write attempted)") if info.get("available") else "Not checked or unavailable")
         git=info.get("git","Not checked")

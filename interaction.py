@@ -8,6 +8,7 @@ import stat
 
 QUESTION_METHOD="item/tool/requestUserInput"
 MAX_ATTACHMENTS=8
+MAX_PROMPT_BYTES=256*1024
 MAX_IMAGE_BYTES=15*1024*1024
 MAX_TOTAL_IMAGES=30*1024*1024
 IMAGE_EXT={".png",".jpg",".jpeg",".webp"}
@@ -20,6 +21,7 @@ class Attachment:
     path: str
     kind: str
     size: int
+    identity: tuple
 
     @property
     def name(self):return Path(self.path).name
@@ -32,15 +34,17 @@ def attachment(path):
     if kind=="image" and (not info.st_size or info.st_size>MAX_IMAGE_BYTES):
         raise ValueError("Images must be nonempty and at most 15 MiB each.")
     if not os.access(p,os.R_OK):raise ValueError("The selected file is not readable.")
-    return Attachment(str(p),kind,info.st_size)
+    return Attachment(str(p),kind,info.st_size,(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns))
 
 def validate_attachments(attachments):
     if len(attachments)>MAX_ATTACHMENTS:raise ValueError("Attach up to 8 files per message.")
     fresh=[]
     for value in attachments:
         checked=attachment(value.path)
-        if checked.path!=value.path or checked.kind!=value.kind:
+        if checked.path!=value.path or checked.kind!=value.kind or checked.identity[:2]!=value.identity[:2]:
             raise ValueError("An attachment path changed. Remove it and select the file again.")
+        if checked.kind=="image" and checked.identity!=value.identity:
+            raise ValueError("An image changed since selection. Remove it and select it again before sending.")
         if checked not in fresh and not any(a.path==checked.path for a in fresh):fresh.append(checked)
     if sum(a.size for a in fresh if a.kind=="image")>MAX_TOTAL_IMAGES:
         raise ValueError("Combined images must be at most 30 MiB.")
@@ -50,6 +54,7 @@ def build_input(text,attachments,skills=()):
     """Images are native Codex attachments; other files are path references only."""
     attachments=validate_attachments(attachments)
     text=text.strip()
+    if len(text.encode("utf-8"))>MAX_PROMPT_BYTES:raise ValueError("Message exceeds 256 KiB; attach a file reference instead.")
     selected=skill_inputs(skills)
     if not text and not attachments and not selected:raise ValueError("Enter a message, attach a file or select a skill.")
     if not text:text="Use the selected skill(s)." if selected and not attachments else "Review the attached material."
