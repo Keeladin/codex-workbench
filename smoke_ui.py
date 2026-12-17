@@ -22,7 +22,7 @@ def names(buf):
 def main():
     with tempfile.TemporaryDirectory() as directory:
         root=Path(directory);projects=root/"projects";projects.mkdir()
-        w.PROJECTS=projects;w.STATE=root/"workspaces.json";w.LAYOUT_STATE=root/"layout.json"
+        w.PROJECTS=projects;w.STATE=root/"workspaces.json";w.LAYOUT_STATE=root/"layout.json";w.WORKFLOW_STATE=root/"workflow"
         w.Workbench.check_cli=lambda *a,**k:None
         import git_repository as auth_test
         auth_test.github_auth_status=lambda *_:("authenticated","fixture-user")
@@ -762,6 +762,96 @@ def main():
         win.tabs.set_visible_child_name("reference")
         win.open_workspace_path(project);win.cancel_pending()
         print("PASS MCP redaction, version-checked add/edit/toggle/remove, discovery pagination, OAuth identity, reload and skill discovery/attachment/toggle/stale guard",flush=True)
+        # Workflow: task linkage, automatic checkpoint, draft-only fresh handover,
+        # and native review with differing event and active turn identifiers.
+        wf=win.workflow
+        win.switch_thread("task-source")
+        win.tabs.set_visible_child_name("workflow")
+        previous_width=win.side_widths["inspector"]
+        win.resize_side("inspector",w.MIN_SIDE_WIDTHS["inspector"])
+        layout.allocate(1440,900,-1,None)
+        minimum,natural,_,_=wf.measure(Gtk.Orientation.HORIZONTAL,-1)
+        assert minimum<=w.MIN_SIDE_WIDTHS["inspector"],(minimum,natural)
+        win.resize_side("inspector",previous_width)
+        Adw.MessageDialog.present=lambda *_:None
+        try:
+            wf.edit_task()
+            entries=widgets(wf.dialog.get_extra_child(),Gtk.Entry)
+            entries[0].set_text("Fixture task")
+            wf.dialog.response("apply")
+            task=wf.item("tasks")
+            assert task["title"]=="Fixture task" and task["status"]=="To do"
+            wf.link();wf.dialog.response("apply")
+            assert wf.item("tasks")["thread"]=="task-source" and wf.item("tasks")["status"]=="In progress"
+            prompt.set_text("Task fixture prompt");send_prompt()
+            result("turn/start",{"turn":{"id":"task-turn","status":"inProgress"}})
+            notification("turn/plan/updated",{"turnId":"task-turn","plan":[{"step":"Check fixture","status":"pending"}]})
+            notification("turn/completed",{"turn":{"id":"task-turn","status":"completed"}})
+            assert len(wf.board["checkpoints"])==1 and "Check fixture" in wf.board["checkpoints"][0]["text"]
+            assert wf.item("tasks")["status"]=="In progress"
+            assert wf.store.load()==wf.board
+            prompt.set_text("Unsent source draft")
+            def fresh(ident):
+                return {"thread":{"id":ident,"cwd":str(project),"status":{"type":"idle"}},"sandbox":{"type":"readOnly","networkAccess":False},"approvalPolicy":"never"}
+            before=len([c for c in rpc.calls if c[1]=="turn/start"])
+            wf.handover();wf.dialog.response("cancel");assert win.thread_id=="task-source"
+            wf.handover();wf.dialog.response("apply")
+            assert next(c[2] for c in reversed(rpc.calls) if c[1]=="thread/start")["sandbox"]=="read-only"
+            result("thread/start",fresh("handover-thread"))
+            assert win.thread_id=="handover-thread" and "Handover: Fixture task" in win.prompt_text()
+            assert len([c for c in rpc.calls if c[1]=="turn/start"])==before
+            assert wf.item("tasks")["thread"]=="task-source"
+            win.switch_thread("task-source");assert win.prompt_text()=="Unsent source draft"
+            win.switch_thread("handover-thread");assert "Handover: Fixture task" in win.prompt_text()
+            # A persisted pending link is enough to reconstruct an exact missed terminal
+            # checkpoint from history, without inventing plan progress.
+            win.switch_thread("task-source")
+            wf.turn_started({"id":"missed-turn","status":"inProgress"})
+            assert wf.item("tasks")["pending"]["turn"]=="missed-turn"
+            wf.disconnected();wf.board=wf.store.load()
+            wf.observe_history([{"id":"unrelated","status":"completed","items":[]}])
+            assert len(wf.board["checkpoints"])==1
+            wf.observe_history([{"id":"missed-turn","status":"completed","items":[]}])
+            assert len(wf.board["checkpoints"])==2 and "pending" not in wf.item("tasks")
+            wf.observe_history([{"id":"missed-turn","status":"completed","items":[]}])
+            assert len(wf.board["checkpoints"])==2
+            win.switch_thread("handover-thread")
+            # Fail closed if thread policy differs from the requested safe settings.
+            win.open_workflow_session(review=({"type":"custom","instructions":"Fixture"},"Custom review"))
+            invalid=fresh("bad-thread");invalid["sandbox"]["networkAccess"]=True
+            result("thread/start",invalid)
+            assert win.thread_id=="handover-thread" and not win.busy and not wf.board["reviews"]
+            # Confirm the review target before issuing a single native request.
+            wf.review_dialog()
+            dropdowns=widgets(wf.dialog.get_extra_child(),Gtk.DropDown)
+            dropdowns[0].set_selected(3)
+            widgets(wf.dialog.get_extra_child(),Gtk.Entry)[0].set_text("Review fixture only")
+            wf.dialog.response("apply");wait_for(lambda:wf.dialog is not None)
+            wf.dialog.response("apply")
+            result("thread/start",fresh("review-thread"))
+            assert rpc.calls[-1][1]=="review/start" and rpc.calls[-1][2]["target"]["type"]=="custom"
+            notification("item/started",{"turnId":"review-alias","item":{"type":"enteredReviewMode","id":"entered","review":"fixture"}})
+            result("review/start",{"reviewThreadId":"review-thread","turn":{"id":"review-alias","status":"inProgress"}})
+            assert win.turn_id is None and win.session.phase=="starting"
+            notification("turn/started",{"turn":{"id":"review-actual","status":"inProgress"}})
+            assert win.turn_id=="review-actual" and not win.can_steer()
+            win.stop_turn()
+            assert rpc.calls[-1][2]["turnId"]=="review-actual"
+            result("turn/interrupt",{})
+            notification("item/completed",{"turnId":"review-alias","item":{"type":"exitedReviewMode","id":"report","review":"**Fixture finding**"}})
+            notification("turn/completed",{"turn":{"id":"review-alias","status":"interrupted"}})
+            review=wf.item("reviews")
+            assert not win.busy and review["status"]=="interrupted" and review["turn"]=="review-actual" and review["event_turn"]=="review-alias"
+            assert review["report"]=="**Fixture finding**" and "Fixture finding" in names(win.buffer)
+            notification("item/completed",{"threadId":"other-thread","turnId":"review-alias","item":{"type":"exitedReviewMode","id":"spoof","review":"wrong"}})
+            assert wf.item("reviews")["report"]=="**Fixture finding**"
+            # Workspace board is isolated; returning restores records from disk.
+            win.open_workspace_path(sub);assert not wf.board["tasks"] and not wf.board["reviews"]
+            win.open_workspace_path(project);assert len(wf.board["tasks"])==1 and len(wf.board["checkpoints"])==2 and len(wf.board["reviews"])==1
+            win.cancel_pending()
+        finally:Adw.MessageDialog.present=original_present
+        win.tabs.set_visible_child_name("reference")
+        print("PASS task persistence/link/checkpoints, safe handover draft isolation, verified review sandbox, alias correlation, interruption and scope",flush=True)
         win.reset_transcript()
         win.append_stream("a","Code:\n\n")
         markdown="Code:\n\n"+chr(96)*3+"python\ndef answer():\n    return 42\n"+chr(96)*3

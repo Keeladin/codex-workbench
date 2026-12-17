@@ -1,0 +1,204 @@
+"""Local, workspace-scoped workflow records. No agent execution or network access."""
+import hashlib
+import json
+import os
+import re
+import stat
+import tempfile
+import uuid
+import fcntl
+from datetime import datetime, timezone
+from pathlib import Path
+
+from workspace_data import git_status, _git
+
+STATES = ("To do", "In progress", "Blocked", "Done")
+TERMINAL = {"completed", "failed", "interrupted"}
+LIMIT = 4 * 1024 * 1024
+MAX_RECORDS = 100
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def record(**fields):
+    return dict(id=uuid.uuid4().hex, created=now(), **fields)
+
+
+class WorkflowStore:
+    """Atomic, private persistence; reject stale writers and malformed files."""
+    def __init__(self, directory, workspace):
+        self.directory = Path(directory)
+        self.workspace = str(Path(workspace).resolve())
+        self.path = self.directory / (hashlib.sha256(self.workspace.encode()).hexdigest() + ".json")
+        self.revision = None
+
+    def read(self):
+        if self.directory.exists() and (self.directory.is_symlink() or self.directory.stat().st_uid != os.getuid() or self.directory.stat().st_mode & 0o077):
+            raise ValueError("Workflow directory must be private (0700).")
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > LIMIT:
+                raise ValueError("Unsafe or oversized workflow file.")
+            data = f.read(LIMIT + 1)
+        if len(data) > LIMIT:
+            raise ValueError("Oversized workflow file.")
+        return data
+
+    def load(self):
+        data = self.read()
+        if data is None:
+            self.revision = None
+            return dict(version=1, workspace=self.workspace, tasks=[], reviews=[], checkpoints=[])
+        value = json.loads(data)
+        if not isinstance(value, dict) or value.get("version") != 1 or value.get("workspace") != self.workspace:
+            raise ValueError("Workflow file has an unsupported version or workspace.")
+        required = {
+            "tasks": ("id", "created", "title", "notes", "status", "thread"),
+            "reviews": ("id", "created", "title", "source", "thread", "turn", "status", "report"),
+            "checkpoints": ("id", "created", "title", "task", "thread", "turn", "text"),
+        }
+        for key, fields in required.items():
+            entries = value.get(key)
+            if not isinstance(entries, list) or len(entries) > MAX_RECORDS:
+                raise ValueError("Invalid workflow collection.")
+            seen = set()
+            for item in entries:
+                if not isinstance(item, dict) or any(not isinstance(item.get(k), str) for k in fields):
+                    raise ValueError("Invalid workflow record.")
+                if item["id"] in seen or (key == "tasks" and item["status"] not in STATES):
+                    raise ValueError("Invalid workflow identity or task state.")
+                if key=="tasks" and "pending" in item:
+                    pending=item["pending"]
+                    if not isinstance(pending,dict) or any(not isinstance(pending.get(k),str) for k in ("thread","turn","title","notes","status")):
+                        raise ValueError("Invalid pending checkpoint.")
+                if key=="reviews" and not isinstance(item.get("event_turn",""),str):
+                    raise ValueError("Invalid review event identity.")
+                seen.add(item["id"])
+        self.revision = hashlib.sha256(data).digest()
+        return value
+
+    def save(self, value):
+        data = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode()
+        if len(data) > LIMIT or any(len(value[k]) > MAX_RECORDS for k in ("tasks", "reviews", "checkpoints")):
+            raise ValueError("Workflow storage limit reached; remove obsolete records.")
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.directory.is_symlink() or self.directory.stat().st_uid != os.getuid() or self.directory.stat().st_mode & 0o077:
+            raise ValueError("Workflow directory must be private (0700).")
+        fd = os.open(self.directory / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            current = self.read()
+            if (hashlib.sha256(current).digest() if current is not None else None) != self.revision:
+                raise ValueError("Workflow changed on disk. Reload before editing.")
+            with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as tmp:
+                path = Path(tmp.name)
+                try:
+                    tmp.write(data)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                    os.replace(path, self.path)
+                finally:
+                    path.unlink(missing_ok=True)
+            self.revision = hashlib.sha256(data).digest()
+
+
+def active_task(board, thread):
+    return next((t for t in board["tasks"] if thread and t["thread"] == thread and t["status"] == "In progress"), None)
+
+
+def link_task(board, task_id, thread):
+    if not thread:
+        raise ValueError("Select a conversation first.")
+    if any(t["thread"] == thread and t["id"] != task_id for t in board["tasks"]):
+        raise ValueError("This conversation already has a linked task. Unlink it first.")
+    task = next(t for t in board["tasks"] if t["id"] == task_id)
+    task.update(thread=thread, status="In progress")
+
+
+def review_target(workspace, kind, value):
+    value = value.strip()
+    if kind == "custom":
+        if not value or len(value) > 4000:
+            raise ValueError("Enter review instructions (1–4000 characters).")
+        return {"type": "custom", "instructions": value}, "Custom review", value
+    root = Path(workspace).resolve()
+    repo, branch, entries, partial = git_status(root)
+    if repo != root:
+        raise ValueError("Git reviews require the selected workspace to be the repository root.")
+    if kind == "uncommittedChanges":
+        if not entries and not partial:
+            raise ValueError("No uncommitted changes found.")
+        return {"type": kind}, "Uncommitted changes", f"{branch}; {len(entries)}{'+' if partial else ''} observed changed paths."
+    if kind == "baseBranch":
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}", value) or ".." in value or value.endswith("/"):
+            raise ValueError("Enter a valid local branch name.")
+        ref = "refs/heads/" + value
+    elif kind == "commit":
+        if not re.fullmatch(r"[0-9a-fA-F]{4,64}", value):
+            raise ValueError("Enter a Git commit hash (4–64 hexadecimal characters).")
+        ref = value
+    else:
+        raise ValueError("Unknown review target.")
+    data, rc, limited = _git(root, ["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"], 1024)
+    sha = data.decode(errors="replace").strip()
+    if rc or limited or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        raise ValueError("Target does not resolve to a local commit.")
+    if kind == "commit":
+        return {"type": kind, "sha": sha, "title": None}, "Commit " + sha[:12], sha
+    return {"type": kind, "branch": ref}, "Against " + value, "Observed base: " + sha
+
+
+def report_text(item):
+    value = item.get("review")
+    if not isinstance(value, str):
+        return ""
+    return value[:16000] + ("\n[Report truncated]" if len(value) > 16000 else "")
+
+
+def checkpoint(task, workspace, thread, turn="", phase="manual", model=None):
+    """Conservative summary: observed activity, not claims of verified success."""
+    lines = [f"# Handover: {task['title']}", "", f"Workspace: {workspace}",
+             f"Task state: {task['status']}", f"Source session: {thread or 'none'}",
+             f"Source turn: {turn or 'none'} · {phase}", "", "## Objective / task notes",
+             task["notes"] or "(No notes supplied.)"]
+    if model is not None and model.context == (workspace, thread) and model.turn_id == turn:
+        lines += ["", "## Observed activity"]
+        for step, status in model.plan[:24]:
+            lines.append(f"- [{status}] {str(step)[:300]}")
+        counts = model.command_counts()
+        lines += [f"Commands observed: {counts[0]} · exit-zero: {counts[1]} · failed: {counts[2]}. Exit-zero does not establish test coverage."]
+        paths = []
+        for path in model.reported_paths(completed_only=True):
+            try:
+                paths.append(str(Path(path).relative_to(workspace)))
+            except (ValueError, TypeError):
+                continue
+        if paths:
+            lines += ["Reported file changes (not independently verified):"] + ["- " + p[:300] for p in sorted(set(paths))[:40]]
+        observation = model.current
+        if observation and observation.available:
+            lines += [f"Latest Git observation {datetime.fromtimestamp(observation.captured, timezone.utc).isoformat(timespec='seconds')} (may precede completion): HEAD {observation.head or 'unknown'}; "
+                      f"{len(observation.files)} observed paths{' (partial)' if observation.partial else ''}."]
+        else:
+            lines += ["Git state not verified in this checkpoint."]
+    else:
+        lines += ["", "No matching turn activity was available; this is a task-only checkpoint."]
+    lines += ["", "## Before continuing",
+              "- Re-read local workspace instructions, inspect Git status and outstanding changes.",
+              "- Verify relevant tests and incomplete plan items; do not treat this checkpoint as proof of success.",
+              "- Ask before changing task scope or permissions.", "",
+              "This is a checkpoint for review, not authorization to execute or modify files."]
+    return record(title=task["title"], task=task["id"], thread=thread or "", turn=turn or "", text="\n".join(lines)[:20000])
+
+
+def add_checkpoint(board, entry):
+    if entry["turn"] and any((c["task"], c["thread"], c["turn"]) == (entry["task"], entry["thread"], entry["turn"]) for c in board["checkpoints"]):
+        return False
+    board["checkpoints"].insert(0, entry)
+    return True

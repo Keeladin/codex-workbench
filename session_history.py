@@ -75,6 +75,9 @@ def message_text(item):
         return "You",text
     if item.get("type")=="agentMessage":
         return "Codex",item.get("text") or ""
+    if item.get("type")=="exitedReviewMode" and isinstance(item.get("review"),str):
+        from workflow_model import report_text
+        return "Codex review",report_text(item)
     return None
 
 def page_messages(turns):

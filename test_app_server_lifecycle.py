@@ -113,7 +113,7 @@ stream_max_retries = 0
                     notifications.append(message)
                 raise TimeoutError(method)
             try:
-                request("initialize",{"clientInfo":{"name":"workbench_offline_test","version":"0.4.0"},"capabilities":{"experimentalApi":True,"requestAttestation":False}})
+                request("initialize",{"clientInfo":{"name":"workbench_offline_test","version":"0.5.0"},"capabilities":{"experimentalApi":True,"requestAttestation":False}})
                 send({"method":"initialized","params":{}})
                 from integrations_model import config_view,write_params,skills_view,runtime_servers
                 def view():
@@ -235,6 +235,34 @@ stream_max_retries = 0
                 assert ids==list(reversed(turn_ids)), (ids,turn_ids)
                 assert 3<=len(prompts)<=4 and "fixture 3" in prompts[0] and "fixture 2" in prompts[1]
                 print("PASS installed app-server metadata-only resume and three distinct paged turns",flush=True)
+                # Native review uses a distinct verified read-only session and the supplied thread.
+                fresh=request("thread/start",{"cwd":str(project),"sandbox":"read-only","approvalPolicy":"never","model":"fixture-model"})
+                review_id=fresh["thread"]["id"]
+                assert review_id!=ident and fresh["thread"]["cwd"]==str(project)
+                assert fresh["sandbox"]=={"type":"readOnly","networkAccess":False}, fresh["sandbox"]
+                assert fresh["approvalPolicy"]=="never" and fresh["thread"]["status"]["type"]=="idle", fresh["thread"]["status"]
+                entered.clear()
+                review=request("review/start",{"threadId":review_id,"target":{"type":"custom","instructions":"Review isolated fixture only; do not modify files."},"delivery":"inline"})
+                assert review["reviewThreadId"]==review_id and review["turn"]["id"]
+                assert entered.wait(6),"Native review did not reach offline provider"
+                active=request("thread/turns/list",{"threadId":review_id,"limit":10,"sortDirection":"desc","itemsView":"full"})
+                actual=[t for t in active["data"] if t["status"]=="inProgress"]
+                assert len(actual)==1, actual
+                assert any(m.get("method")=="turn/started" and m.get("params",{}).get("threadId")==review_id and m["params"]["turn"]["id"]==actual[0]["id"] for m in notifications)
+                request("turn/interrupt",{"threadId":review_id,"turnId":actual[0]["id"]})
+                deadline=time.monotonic()+10
+                exit_review_seen=False
+                while time.monotonic()<deadline:
+                    message=notifications.pop(0) if notifications else messages.get(timeout=max(.1,deadline-time.monotonic()))
+                    params=message.get("params") or {}
+                    if message.get("method")=="item/completed" and params.get("threadId")==review_id and params.get("item",{}).get("type")=="exitedReviewMode":
+                        assert params["turnId"]==review["turn"]["id"] or params["turnId"]==actual[0]["id"]
+                        assert isinstance(params["item"].get("review"),str)
+                        exit_review_seen=True
+                    if message.get("method")=="turn/completed" and params.get("threadId")==review_id and params.get("turn",{}).get("id") in (actual[0]["id"],review["turn"]["id"]):break
+                else:raise AssertionError("Native review did not reach terminal state")
+                assert exit_review_seen,"No explicit native review exit item observed"
+                print("PASS installed app-server isolated read-only native review, event/active identity correlation and exact-turn interruption",flush=True)
             finally:
                 release.set()
                 if proc.poll() is None:

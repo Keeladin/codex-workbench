@@ -19,6 +19,8 @@ from session_history import HistoryPager, PAGE_SIZE, page_messages, message_text
 from interaction import (QUESTION_METHOD,attachment,validate_attachments,build_input,display_input,parse_questions,question_response)
 from interaction_ui import AttachmentBar,QuestionCard
 from integrations_ui import IntegrationsPanel
+from workflow_ui import WorkflowPanel
+from workflow_model import report_text
 from integrations_model import INTEGRATION_METHODS,MAX_SELECTED_SKILLS
 from agent_activity import TurnActivity
 from agent_inspector import AgentInspector
@@ -31,7 +33,7 @@ from chat_markdown import configure_markdown, insert_markdown
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 APP_ID = "za.co.jacomvp.CodexWorkbench"
 ICON_NAME = "codex-workbench"
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
@@ -45,6 +47,7 @@ HOME = Path.home()
 PROJECTS = HOME / "Workspace/Projects"
 STATE = DATA / "workspaces.json"
 LAYOUT_STATE = DATA / "layout.json"
+WORKFLOW_STATE = DATA / "workflow"
 DOCS = "https://learn.chatgpt.com/docs/developer-commands?surface=cli"
 CSS = b"""
 window { background: @window_bg_color; }
@@ -180,7 +183,7 @@ class Workbench(Adw.ApplicationWindow):
     def turn_id(self):return self.session.turn_id
 
     @property
-    def busy(self):return self.session.busy or self.pending_steer is not None or bool(getattr(self,"integrations",None) and self.integrations.blocking)
+    def busy(self):return self.session.busy or self.pending_steer is not None or bool(getattr(self,"integrations",None) and self.integrations.blocking) or bool(getattr(self,"workflow",None) and self.workflow.blocking)
 
     def draft_key(self):
         return self.drafts.key(self.project,self.thread_id)
@@ -223,6 +226,7 @@ class Workbench(Adw.ApplicationWindow):
             if old in self.skill_drafts:self.skill_drafts[self.draft_key()]=self.skill_drafts.pop(old)
         self.restore_draft(permissions)
         if hasattr(self,"integrations"):self.integrations.context_changed()
+        if hasattr(self,"workflow"):self.workflow.context_changed()
 
     def build(self):
         root = box(spacing=0)
@@ -445,6 +449,8 @@ class Workbench(Adw.ApplicationWindow):
         self.approval_page.set_icon_name("security-high-symbolic")
         self.integrations=IntegrationsPanel(self)
         self.tabs.add_titled(self.integrations,"integrations","Integrations").set_icon_name("application-x-addon-symbolic")
+        self.workflow=WorkflowPanel(self,WORKFLOW_STATE)
+        self.tabs.add_titled(self.workflow,"workflow","Workflow").set_icon_name("view-list-bullet-symbolic")
         self.tabs.set_visible_child_name("reference")
         self.terminal_height=DEFAULT_TERMINAL_HEIGHT;self.terminal_drag_origin=None
         self.terminal_panel=TerminalPanel(self)
@@ -678,7 +684,7 @@ class Workbench(Adw.ApplicationWindow):
         self.new_btn.set_sensitive(available)
         prompt_buffer=self.prompt.get_buffer()
         has_text=bool(prompt_buffer.get_text(prompt_buffer.get_start_iter(),prompt_buffer.get_end_iter(),False).strip())
-        steering=bool(self.ready and self.turn_id and self.session.phase=="running" and self.session.operation is None)
+        steering=bool(self.ready and self.turn_id and self.session.phase=="running" and self.session.operation is None and not (hasattr(self,"workflow") and self.workflow.review_running()))
         if steering!=self.steer_mode:
             self.steer_mode=steering
             if steering:
@@ -716,12 +722,14 @@ class Workbench(Adw.ApplicationWindow):
         self.permissions_changed()
         self.update_history_controls()
         if hasattr(self,"integrations"):self.integrations.update_actions()
+        if hasattr(self,"workflow"):self.workflow.update_actions()
         if self.setup_update:self.setup_update()
 
     def can_steer(self):
         return bool(self.ready and self.rpc and self.workspace_selected and self.thread_id and self.turn_id
                     and self.session.phase=="running" and self.session.operation is None
                     and self.pending_steer is None and not self.git_inspector.operation
+                    and not (hasattr(self,"workflow") and self.workflow.review_running())
                     and not self.approvals and not any(r["blocking"] for r in self.questions.values()))
 
     def can_edit_attachments(self):
@@ -1114,7 +1122,7 @@ class Workbench(Adw.ApplicationWindow):
     def insert_message(self,position,who,message,record=False):
         offset=position.get_offset()
         self.buffer.insert_with_tags_by_name(position,who+"\n","speaker")
-        if who in ("Codex","You"):
+        if who in ("Codex","You","Codex review"):
             insert_markdown(self.buffer,position,message,self.transcript)
         else:self.buffer.insert(position,message)
         self.buffer.insert(position,"\n\n")
@@ -1259,6 +1267,7 @@ class Workbench(Adw.ApplicationWindow):
         return False
 
     def render_history(self,turns,mode):
+        self.workflow.observe_history(turns)
         if not self.history_boundary:
             self.history_boundary=self.buffer.create_mark(None,self.buffer.get_end_iter(),True)
         follow=self.following_transcript()
@@ -1562,6 +1571,7 @@ class Workbench(Adw.ApplicationWindow):
         self.pending_submission=None;self.pending_steer=None
         self.restore_draft()
         self.integrations.context_changed()
+        self.workflow.context_changed()
         self.clear_turn_reviews()
         self.project_title.set_text(self.project.name)
         self.project_path.set_text(str(self.project))
@@ -1652,7 +1662,7 @@ class Workbench(Adw.ApplicationWindow):
         try:
             ident=self.rpc.request(method,params)
             self.pending[ident]=record
-            record.timeout=GLib.timeout_add_seconds(90 if method in ("thread/start","thread/resume","turn/start") else 45,
+            record.timeout=GLib.timeout_add_seconds(90 if method in ("thread/start","thread/resume","turn/start","review/start") else 45,
                                                    self.request_timeout,ident,self.transport_generation)
             return ident
         except Exception as e:
@@ -1704,6 +1714,7 @@ class Workbench(Adw.ApplicationWindow):
             self.say("Workbench","Steering delivery was uncertain. The draft and attachments were preserved; check the conversation before resending.")
         self.ready=False;self.rpc=None;self.cancel_pending();self.history.cancel()
         self.integrations.disconnected()
+        self.workflow.disconnected()
         previous=self.thread_id
         self.session.disconnected()
         if previous!=self.thread_id:
@@ -1901,6 +1912,77 @@ class Workbench(Adw.ApplicationWindow):
         selected=self.selection_options()
         if "model" in selected:params["model"]=selected["model"]
         self.request("thread/start",params,done,lambda _:self.session.end_operation())
+
+    def open_workflow_session(self,draft=None,review=None):
+        if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
+        source=self.draft_key()
+        self.session.begin_operation("start");self.update_controls()
+        def done(result):
+            thread=result.get("thread") or {};ident=thread.get("id")
+            policy=result.get("sandbox") or {}
+            cwd=thread.get("cwd") or result.get("cwd")
+            if (not isinstance(ident,str) or not ident or ident==source[1] or not cwd
+                    or Path(cwd).resolve()!=Path(source[0]).resolve()
+                    or not isinstance(policy,dict) or policy.get("type")!="readOnly"
+                    or policy.get("networkAccess") is not False or result.get("approvalPolicy")!="never"
+                    or (thread.get("status") or {}).get("type")!="idle"):
+                raise ValueError("Fresh read-only, network-disabled, idle session could not be verified. No turn sent.")
+            if self.draft_key()!=source:raise ValueError("Source conversation changed. No turn sent.")
+            if self.drafts.load((source[0],ident)) or self.attachment_drafts.get((source[0],ident)) or self.skill_drafts.get((source[0],ident)):
+                raise ValueError("Destination has an existing draft. No turn sent.")
+            self.switch_thread(ident,permissions=("read-only","never"))
+            self.session.end_operation()
+            self.say("New session","Read-only · never ask. "+("Review conversation." if review else "Handover draft prepared; review it before sending."))
+            self.history_view_context=self.draft_key()
+            self.update_controls();self.refresh_sessions()
+            if draft is not None:
+                self.prompt.get_buffer().set_text(draft)
+                self.save_draft();self.update_controls()
+                self.set_status("Handover draft ready · not sent")
+            elif review:
+                target,title=review
+                self.start_native_review(target,title,source[1])
+        params={"cwd":source[0],"sandbox":"read-only","approvalPolicy":"never"}
+        selected=self.selection_options()
+        if "model" in selected:params["model"]=selected["model"]
+        self.request("thread/start",params,done,lambda _:self.session.end_operation())
+
+    def start_native_review(self,target,title,source):
+        if self.busy or not self.thread_id or not self.ready:return
+        record_id=self.workflow.prepare_review(title,source)
+        if not record_id:return # Do not submit an untracked review.
+        context=self.draft_key()
+        generation=self.session.begin_turn()
+        self.active_sandbox_mode="read-only";self.active_approval_policy="never"
+        self.finish_streams();self.clear_turn_reviews()
+        self.set_agent_activity(TurnActivity(context,title,observed=False))
+        self.say("Review",title+" · read-only · never ask")
+        self.update_controls()
+        def done(result):
+            if self.draft_key()!=context or self.session.generation!=generation:return
+            turn=result.get("turn") or {}
+            if result.get("reviewThreadId")!=context[1] or not turn.get("id"):
+                raise ValueError("Review identity could not be verified. Recheck session before continuing.")
+            if not self.workflow.note_review_alias(turn["id"],record_id):
+                raise ValueError("Review event identity does not match the local record.")
+            # review/start acknowledges an event ID, not necessarily the active RPC turn.
+            # Only turn/started or explicit reconciliation can establish the interrupt ID.
+            def check_started():
+                if (not self.closing and self.draft_key()==context and self.session.generation==generation
+                        and self.session.phase=="starting" and not self.turn_id):
+                    self.session.phase="uncertain"
+                    self.workflow.mark_review(record_id,status="unverified")
+                    self.set_status("Review acknowledged · recheck session for confirmed running turn")
+                    self.update_controls()
+                return False
+            GLib.timeout_add_seconds(8,check_started)
+        def failed(kind):
+            self.session.start_failed(generation,kind=="rpc")
+            if self.session.phase=="failed":
+                self.workflow.mark_review(record_id,status="failed")
+            elif self.session.phase=="uncertain":
+                self.workflow.mark_review(record_id,status="unverified")
+        self.request("review/start",{"threadId":context[1],"target":target,"delivery":"inline"},done,failed)
 
     def resume_session(self,_,row):
         if self.archived_toggle.get_active():
@@ -2106,6 +2188,7 @@ class Workbench(Adw.ApplicationWindow):
                 self.session.end_operation();self.reset_agent_activity()
                 self.log("An active turn was observed before submission; the unsent draft was preserved.")
             self.ensure_agent_turn(turn,"running")
+            self.workflow.turn_started(turn)
             self.prune_turn_requests()
             self.accept_submission(turn.get("id"))
             self.set_status("Agent running")
@@ -2134,6 +2217,7 @@ class Workbench(Adw.ApplicationWindow):
         model=self.ensure_agent_turn(turn,turn.get("status","completed"))
         if model:
             model.changed();self.request_activity_snapshot(force=True)
+        self.workflow.turn_completed(turn,model)
         self.accept_submission(turn.get("id"));self.finish_streams()
         self.clear_turn_reviews()
         status=turn.get("status","unknown")
@@ -2181,6 +2265,38 @@ class Workbench(Adw.ApplicationWindow):
         if method in ("skills/changed","mcpServer/oauthLogin/completed","mcpServer/startupStatus/updated"):
             self.integrations.event(method,p);return False
         if p.get("threadId") and p["threadId"]!=self.thread_id:return False
+        if p.get("threadId")==self.thread_id and self.thread_id:
+            item=p.get("item")
+            raw_id=p.get("turnId")
+            if (method in ("item/started","item/completed") and isinstance(item,dict)
+                    and item.get("type")=="enteredReviewMode" and raw_id):
+                if self.workflow.note_review_alias(raw_id) and self.session.phase=="starting":
+                    self.session.active_hint=True
+            if raw_id:
+                canonical=self.workflow.canonical_review_turn(raw_id)
+                if canonical!=raw_id:p={**p,"turnId":canonical}
+            if method=="turn/completed":
+                turn=p.get("turn") or {};raw_id=turn.get("id")
+                entry=self.workflow.review_record(raw_id) if raw_id else None
+                if entry and entry.get("event_turn")==raw_id:
+                    canonical=self.workflow.canonical_review_turn(raw_id)
+                    if not entry["turn"]:
+                        # No confirmed active identity: never unlock on an alias alone.
+                        if self.session.phase=="starting":
+                            self.session.phase="uncertain"
+                            self.workflow.mark_review(entry["id"],status="unverified")
+                            self.set_status("Review ended before turn identity was confirmed · recheck session")
+                            self.update_controls()
+                        return False
+                    p={**p,"turn":{**turn,"id":canonical}}
+        if (method=="item/completed" and p.get("threadId")==self.thread_id and self.thread_id
+                and p.get("turnId") and isinstance(p.get("item"),dict) and p["item"].get("type")=="exitedReviewMode"):
+            item=p["item"];key=(p["turnId"],item.get("id"))
+            if item.get("id") and (self.turn_id==p["turnId"] or p["turnId"] in self.session.finished or self.workflow.review_record(p["turnId"])):
+                report=self.workflow.review_item(p["turnId"],item)
+                if report and key not in self.history_items:
+                    self.history_items[key]=self.say("Codex review",report,record=True)
+            return False
         if p.get("turnId") and (p["turnId"] in self.session.finished or
                                (self.turn_id and p["turnId"]!=self.turn_id)):return False
         self.observe_agent_event(method,p)
@@ -2359,6 +2475,7 @@ class Workbench(Adw.ApplicationWindow):
     def quit_client(self,*_):
         self.closing=True;self.cancel_pending();self.history.cancel();self.transport_generation+=1
         self.integrations.close()
+        self.workflow.close()
         if self.attachment_chooser:self.attachment_chooser.destroy();self.attachment_chooser=None
         for ident in list(self.questions):self.remove_questions(ident)
         if self.attention_signature is not None:self.clear_notice("workbench-attention")
