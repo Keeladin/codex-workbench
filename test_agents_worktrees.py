@@ -133,6 +133,57 @@ class AgentTests(unittest.TestCase):
         legacy=dict(item,untracked_turn=False);legacy.pop("assignment_turn")
         self.assertEqual(AgentJob(legacy).data["assignment_turn"],"")
 
+    def test_paginated_recheck_boundary_and_bounded_history(self):
+        from agent_pool_model import RecheckHistory,reconcile_agent,RECHECK_PAGE_SIZE,RECHECK_MAX_PAGES
+        original={"id":"old","status":"interrupted"}
+        for newer in (11,12,13):
+            with self.subTest(newer=newer):
+                turns=[{"id":f"new-{i}","status":"completed"} for i in range(newer)]+[original]
+                head={"data":turns[:RECHECK_PAGE_SIZE],"nextCursor":"next" if len(turns)>RECHECK_PAGE_SIZE else None}
+                scan=RecheckHistory();scan.append(head)
+                classify=lambda:reconcile_agent("idle",scan.turns,scan.cursor,[],0,"old",["old"])
+                if newer>=12:
+                    self.assertEqual(classify(),("scan",None))
+                    scan.append({"data":turns[RECHECK_PAGE_SIZE:],"nextCursor":None})
+                    self.assertTrue(scan.verify_head(head))
+                    self.assertFalse(scan.verify_head({"data":[{"id":"different","status":"completed"}],"nextCursor":"next"}))
+                self.assertEqual(classify(),("terminal",original))
+        scan=RecheckHistory();scan.append({"data":[original],"nextCursor":"loop"})
+        with self.assertRaises(ValueError):scan.append({"data":[{"id":"second","status":"completed"}],"nextCursor":"loop"})
+        with self.assertRaises(ValueError):scan.append({"data":[original],"nextCursor":None})
+        scan=RecheckHistory()
+        for i in range(RECHECK_MAX_PAGES):
+            scan.append({"data":[{"id":str(i),"status":"completed"}],"nextCursor":str(i)})
+        with self.assertRaises(ValueError):scan.append({"data":[original],"nextCursor":None})
+        self.assertEqual(reconcile_agent("idle",[],None,[],0,"old",["old"]),("retry",None))
+
+    def test_unbound_runtime_edge_survives_old_completion_and_restart(self):
+        from agent_pool_model import disconnected_status,reconcile_agent
+        with tempfile.TemporaryDirectory() as directory:
+            tree=Worktree(directory,"a"*40,"branch")
+            entry=new_agent("A","Planner",directory,tree,"read-only","never")
+            entry.update(thread="thread",turn="old",assignment_turn="old",status="running",
+                         submission="attempted",runtime_status="active")
+            job=AgentJob(entry);job.live=job.policy_verified=True
+            self.assertFalse(job.observe_runtime("active"))
+            job.observe_runtime("idle");job.observe_runtime("active")
+            self.assertTrue(job.unresolved and job.active and job.needs_recheck)
+            self.assertFalse(job.assignment_verified)
+            self.assertTrue(job.completed({"id":"old","status":"completed"}))
+            self.assertEqual(entry["status"],"unverified")
+            self.assertTrue(entry["unbound_activity"])
+            self.assertFalse(entry.get("pending_turns"))
+            store=AgentStore(Path(directory)/"agents");board=store.load();board["agents"].append(entry);store.save(board)
+            restarted=AgentJob(store.load()["agents"][0])
+            self.assertTrue(restarted.active and restarted.unresolved)
+            self.assertEqual(disconnected_status(restarted.data),"unverified")
+            status={"method":"thread/status/changed","params":{"status":{"type":"active"}}}
+            done={"method":"turn/completed","params":{"turn":{"id":"old","status":"completed"}}}
+            self.assertEqual(reconcile_agent("idle",[done["params"]["turn"]],None,[status,done],0,"old"),("retry",None))
+            restarted.reconciling=True;restarted.confirm_runtime("idle")
+            self.assertTrue(restarted.completed({"id":"old","status":"completed"}))
+            self.assertFalse(restarted.active)
+
     def test_recheck_conflicting_status_and_event_order(self):
         from agent_pool_model import reconcile_agent
         active={"id":"t","status":"inProgress"};terminal={"id":"t","status":"completed"}

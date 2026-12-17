@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.4 — 2026-12-17
+
+Linux recovery maintenance:
+- Follow opaque turn-history cursors during Recheck until outstanding identities are accounted for, up to 20 pages of 12 turns per verification round. Revalidate the newest page after deep inspection; keep incomplete, malformed or contradictory evidence locked.
+- Persist idle-to-active runtime transitions independently of the next turn identity, preventing older completions from releasing workspace guards or producing ambiguous checkpoints.
+- Add an archived-session recovery state that exposes exact Restore and Copy actions after disconnection without enabling unverified execution. A copy of a previously active or uncertain source remains a separate unsent draft until the original is reconciled.
+- Add real app-server pagination boundary checks (11, 12 and 13 newer turns), native GTK recovery regressions, registry and state tests, and a repeatable release acceptance checklist.
+
 ## 1.0.3 — 2026-12-17
 
 Linux agent-supervision reliability patch:

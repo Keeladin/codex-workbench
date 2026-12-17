@@ -238,6 +238,18 @@ stream_max_retries = 0
                         verified=request("thread/turns/list",{"threadId":ident,"limit":10,"sortDirection":"desc","itemsView":"full"})
                         assert any(t["id"]==new_turn["id"] and t["status"]=="inProgress" for t in verified["data"])
                         print("PASS installed app-server delayed real terminal event preserves newer active identity and lock",flush=True)
+                        # Real idle/active observations before the newer identity
+                        # is delivered: the same delayed old completion is unsafe.
+                        edge=AgentJob({"thread":ident,"turn":turn["id"],"assignment_turn":turn["id"],
+                                       "cwd":str(project),"status":"running","submission":"attempted",
+                                       "runtime_status":"active"})
+                        edge.live=edge.policy_verified=True
+                        edge.observe_runtime(resumed["status"]["type"])
+                        edge.observe_runtime(active_observation["status"]["type"])
+                        assert edge.completed(delayed_completion)
+                        assert edge.active and edge.unresolved and edge.data["unbound_activity"]
+                        assert not edge.data.get("pending_turns") and not edge.assignment_verified
+                        print("PASS installed app-server real idle-to-active observation preserves lock before the new turn ID",flush=True)
                         assert images_seen.is_set(),"Native image not observed by offline provider"
                         print("PASS installed app-server native image input to isolated provider",flush=True)
                     if number==3:
@@ -295,6 +307,39 @@ stream_max_retries = 0
                 assert copied["thread"]["id"]!=ident and copied["thread"]["status"]["type"]=="idle"
                 assert copied["approvalsReviewer"]=="user" and verified_resume_policy(copied,project)==("read-only","never")
                 print("PASS installed app-server archive/restore and distinct read-only draft destination policy",flush=True)
+                # Extend the actual saved history to the review's precise
+                # boundary: original interrupted turn with 11/12/13 newer turns.
+                from agent_pool_model import RecheckHistory,RECHECK_PAGE_SIZE
+                original=turn_ids[0]
+                for number in range(4,15):
+                    entered.clear()
+                    later=request("turn/start",{"threadId":ident,"cwd":str(project),
+                        "input":[{"type":"text","text":f"Offline history boundary fixture {number}; no tools."}],
+                        "approvalPolicy":"never","sandboxPolicy":{"type":"readOnly","networkAccess":False}})["turn"]
+                    assert entered.wait(6),"Local history fixture request missing"
+                    request("turn/interrupt",{"threadId":ident,"turnId":later["id"]})
+                    deadline=time.monotonic()+10
+                    while time.monotonic()<deadline:
+                        ev=notifications.pop(0) if notifications else messages.get(timeout=max(.1,deadline-time.monotonic()))
+                        if ev.get("method")=="turn/completed" and ev.get("params",{}).get("turn",{}).get("id")==later["id"]:break
+                    else:raise AssertionError("History fixture turn did not stop")
+                    if number<12:continue
+                    runtime=request("thread/resume",{"threadId":ident,"excludeTurns":True})["thread"]["status"]["type"]
+                    assert runtime=="idle"
+                    params={"threadId":ident,"limit":RECHECK_PAGE_SIZE,"sortDirection":"desc","itemsView":"full"}
+                    history=RecheckHistory();history.append(request("thread/turns/list",params))
+                    classify=lambda:reconcile_agent(runtime,history.turns,history.cursor,[],0,original,[original])
+                    state,found=classify()
+                    if number>=13:
+                        assert state=="scan" and history.cursor
+                        history.append(request("thread/turns/list",{**params,"itemsView":"notLoaded","cursor":history.cursor}))
+                        assert history.verify_head(request("thread/turns/list",params))
+                        state,found=classify()
+                        assert history.pages==2
+                    else:assert history.pages==1
+                    assert state=="terminal" and found["id"]==original and found["status"]=="interrupted",(number,state,found)
+                    print(f"PASS installed app-server reconciliation of original turn with {number-1} newer turns ({history.pages} page(s))",flush=True)
+
 
                 # Native review uses a distinct verified read-only session and the supplied thread.
                 fresh=request("thread/start",{"cwd":str(project),"sandbox":"read-only","approvalPolicy":"never","model":"fixture-model"})

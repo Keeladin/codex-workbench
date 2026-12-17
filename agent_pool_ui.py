@@ -3,11 +3,13 @@ from rpc_protocol import ProtocolError
 import copy
 from pathlib import Path
 import threading
+import time
 import uuid
 from gi.repository import Adw,Gtk,GLib
 from inspector_views import column,row,label,action,scrolled,clear_list,expanded_preview
 from agent_pool_model import (AgentJob,AgentStore,ACTIVE,ROLES,MAX_AGENTS,new_agent,verify_thread,
-                              disconnected_status,restore_failed_delegation,reconcile_agent)
+                              disconnected_status,restore_failed_delegation,reconcile_agent,RecheckHistory,
+                              RECHECK_PAGE_SIZE,RECHECK_MAX_PAGES)
 from agent_activity import TurnActivity
 from agent_snapshot import snapshot_workspace,compare_snapshots,format_comparison
 from session_controller import TERMINAL
@@ -28,7 +30,7 @@ class AgentPool(Gtk.Box):
         try:
             board=self.store.load();changed=False
             for data in board["agents"]:
-                if data["status"] in ACTIVE or data.get("pending_turns") or data.get("pending_overflow"):
+                if data["status"] in ACTIVE or data.get("pending_turns") or data.get("pending_overflow") or data.get("unbound_activity"):
                     data["status"]=disconnected_status(data);changed=True
                 self.jobs[data["id"]]=AgentJob(data)
                 if data["status"] in ("not-started","failed"):self.restore_launch_task(data)
@@ -283,7 +285,7 @@ class AgentPool(Gtk.Box):
             self.say("Agent session could not be created or verified. No prompt submitted.")
         def ready(result):
             ident=verify_thread(result,data,[j.data["thread"] for j in self.jobs.values() if j is not job]+[self.owner.thread_id])
-            data.update(thread=ident,status="starting")
+            data.update(thread=ident,status="starting",runtime_status="idle")
             if not self.save():
                 data["status"]="not-started";self.changed();return
             self.changed()
@@ -306,7 +308,7 @@ class AgentPool(Gtk.Box):
                     self.restore_launch_task(data);self.changed(True);return False
                 job.activity=TurnActivity((tree.path,ident),role,observed=True)
                 job.activity.baseline=baseline;job.activity.current=baseline
-                job.live=True;job.policy_verified=True;job.launch_pending=True;self.changed()
+                job.live=True;job.policy_verified=True;job.launch_pending=True;job.launch_runtime_seen=False;self.changed()
                 prompt=f"Role: {role}. Work independently in the selected worktree. Do not modify other worktrees or push/merge branches. Follow local project instructions.\n\n{raw}"
                 turn_params={"threadId":ident,"cwd":tree.path,"input":[{"type":"text","text":prompt,"text_elements":[]}],"clientUserMessageId":uuid.uuid4().hex}
                 turn_params.update(turn_permissions(mode,approval,tree.path));turn_params["approvalsReviewer"]="user";turn_params.update(options)
@@ -321,7 +323,7 @@ class AgentPool(Gtk.Box):
                         p=event.get("params") or {}
                         return (p.get("turn") or {}).get("id") if event.get("method") in ("turn/started","turn/completed") else p.get("turnId") if "id" in event else None
                     foreign=any(event_turn(e) not in (None,turn["id"]) for e in buffered)
-                    if foreign or any(t!=turn["id"] for t in data.get("pending_turns",[])) or data.get("pending_overflow"):
+                    if foreign or any(t!=turn["id"] for t in data.get("pending_turns",[])) or data.get("pending_overflow") or data.get("unbound_activity"):
                         data.update(status="unverified",untracked_turn=True);job.live=False;job.policy_verified=False
                         self.changed(True)
                         for event in buffered:
@@ -334,7 +336,10 @@ class AgentPool(Gtk.Box):
                         for event in buffered:
                             if "id" in event and "method" in event:self.server_request(job,event)
                     else:
-                        for event in buffered:self.message(event)
+                        # Runtime status transitions were observed on arrival;
+                        # replaying them would fabricate a second idle-to-active edge.
+                        for event in buffered:
+                            if event.get("method")!="thread/status/changed":self.message(event)
                 def turn_failed(kind):
                     buffered,job.buffer=job.buffer,[]
                     job.launch_pending=False
@@ -467,6 +472,9 @@ class AgentPool(Gtk.Box):
         active_evidence=started or ("id" in m and method and p.get("turnId"))
         changed=False
         was_active=job.active
+        if method=="thread/status/changed":
+            changed=job.observe_runtime((p.get("status") or {}).get("type"))
+            if job.data.get("unbound_activity"):self.clear_requests(job)
         if was_active and (active_evidence or active_notice):
             job.active_hint=True
             if job.data.get("submission")=="not-sent":
@@ -500,6 +508,7 @@ class AgentPool(Gtk.Box):
             self.clear_requests(job)
             self.changed(True)
             if "id" not in m:return True
+        if changed:self.changed()
         if "id" in m and method:self.server_request(job,m);return True
         if not job.active:return True
         if method=="thread/status/changed" and (p.get("status") or {}).get("type")=="active":
@@ -696,8 +705,8 @@ class AgentPool(Gtk.Box):
     def recheck(self,*_):
         job=self.selected()
         if not job or not self.buttons["recheck"].get_sensitive():return
-        d=job.data;job.reconciling=True;job.buffer=[]
-        job.live=False;job.policy_verified=False;self.changed()
+        d=job.data;job.reconciling=True;job.buffer=[];d["status"]="unverified"
+        job.live=False;job.policy_verified=False;self.changed(True)
         generation=self.owner.transport_generation
         attempts=0
         def current():
@@ -708,11 +717,17 @@ class AgentPool(Gtk.Box):
             d["status"]=disconnected_status(d,job.active_hint or bool(job.buffer)) if kind=="rpc" else "unverified"
             if d["status"] in ("not-started","failed"):self.restore_launch_task(d)
             self.clear_requests(job);self.drain_reconciliation(job,False);self.changed(True)
-            self.say("Could not establish agent runtime identity. Workspace remains locked if delivery is uncertain; no work replayed.")
+            self.say("Recheck history incomplete · workspace remains locked; inspect the runtime or retry." if kind in ("limit","history") else "Could not establish agent runtime identity. Workspace remains locked if delivery is uncertain; no work replayed.")
         def check():
             nonlocal attempts
             if not current():return
-            attempts+=1;round_start=len(job.buffer)
+            attempts+=1;round_start=len(job.buffer);epoch=job.runtime_epoch
+            history=RecheckHistory();deadline=time.monotonic()+35
+            def retry():
+                if attempts<3:
+                    self.say("Agent changed during Recheck · verifying again")
+                    check()
+                else:failed("conflict")
             def resumed(result):
                 if not current():return
                 thread=result.get("thread") or {};status=(thread.get("status") or {}).get("type")
@@ -722,21 +737,17 @@ class AgentPool(Gtk.Box):
                     job.active_hint=True
                     if d.get("submission")=="not-sent":d.update(submission="attempted",untracked_turn=True);self.save()
                 resumed_policy=verified_resume_policy(result,d["cwd"])
-                def listed(result):
+                def classify():
+                    if job.runtime_epoch!=epoch or d.get("pending_overflow"):return "retry",None
+                    return reconcile_agent(status,history.turns,history.cursor,job.buffer,round_start,d["turn"],d.get("pending_turns",[]))
+                def commit(state,turn):
                     if not current():return
-                    state,turn=reconcile_agent(status,result.get("data"),result.get("nextCursor"),job.buffer,round_start,d["turn"],d.get("pending_turns",[]))
-                    if d.get("pending_overflow"):state="retry"
-                    if state=="retry":
-                        if attempts<3:
-                            self.say("Agent changed during Recheck · verifying again")
-                            check()
-                        else:failed("conflict")
-                        return
-                    d["pending_turns"]=[]
+                    if state in ("scan","retry"):retry();return
+                    d["pending_turns"]=[];job.confirm_runtime(status)
                     # Even if the original turn finished, a later independent
                     # history entry makes a post-turn workspace snapshot ambiguous.
                     # Never recover an automatic checkpoint from mixed history.
-                    if d["assignment_turn"] and any(t["id"]!=d["assignment_turn"] for t in result["data"]):
+                    if d["assignment_turn"] and any(t["id"]!=d["assignment_turn"] for t in history.turns):
                         d["untracked_turn"]=True
                     if state=="active":
                         prior=d["turn"]
@@ -764,7 +775,35 @@ class AgentPool(Gtk.Box):
                         d["status"]="idle-unconfirmed";self.clear_requests(job);self.changed(True)
                     self.drain_reconciliation(job,True)
                     self.owner.update_controls()
-                self.rpc_request(job,"thread/turns/list",{"threadId":d["thread"],"limit":12,"sortDirection":"desc","itemsView":"full"},listed,failed)
+                def list_page(cursor=None,verify=False):
+                    if not current():return
+                    if time.monotonic()>deadline:failed("limit");return
+                    params={"threadId":d["thread"],"limit":RECHECK_PAGE_SIZE,"sortDirection":"desc","itemsView":"notLoaded" if cursor else "full"}
+                    if cursor:params["cursor"]=cursor
+                    def listed(result):
+                        if not current():return
+                        if time.monotonic()>deadline:failed("limit");return
+                        try:
+                            if verify:
+                                if not history.verify_head(result):retry();return
+                                commit(*classify());return
+                            history.append(result)
+                        except ValueError:
+                            failed("history");return
+                        state,turn=classify()
+                        if state=="scan":
+                            if history.pages>=RECHECK_MAX_PAGES or not history.cursor:
+                                failed("limit");return
+                            self.say(f"Recheck · inspecting history page {history.pages+1}/{RECHECK_MAX_PAGES}")
+                            list_page(history.cursor)
+                        elif state=="retry":retry()
+                        elif history.pages>1:
+                            # The newest page may have changed during historical
+                            # inspection. Re-read it before acting on older data.
+                            list_page(verify=True)
+                        else:commit(state,turn)
+                    self.rpc_request(job,"thread/turns/list",params,listed,failed)
+                list_page()
             self.rpc_request(job,"thread/resume",{"threadId":d["thread"],"excludeTurns":True},resumed,failed)
         check()
 

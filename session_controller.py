@@ -26,11 +26,12 @@ class SessionController:
         self.rejected_first = False
         self.first_attempt = False
         self.replacement_required = False
+        self.recovery_was_idle = False
 
     @property
     def busy(self):
         return self.operation is not None or self.phase in {
-            "starting", "running", "interrupting", "uncertain"}
+            "starting", "running", "interrupting", "uncertain", "archived"}
 
     def select(self, thread_id):
         self.thread_id = thread_id
@@ -44,6 +45,7 @@ class SessionController:
         self.rejected_first = False
         self.first_attempt = False
         self.replacement_required = False
+        self.recovery_was_idle = False
 
     def mark_fresh(self):
         """Only a locally created, verified idle thread is known never submitted."""
@@ -51,7 +53,7 @@ class SessionController:
 
     def abandon_unsent(self):
         """Keep its draft identity, but require a new thread before sending."""
-        if not (self.fresh_unsent or self.rejected_first) or self.turn_id or self.active_hint:
+        if self.phase=="archived" or not (self.fresh_unsent or self.rejected_first) or self.turn_id or self.active_hint:
             return False
         self.end_operation()
         self.phase = "idle"
@@ -60,6 +62,7 @@ class SessionController:
         return True
 
     def observe_activity(self):
+        self.recovery_was_idle = False
         self.fresh_unsent = False
         self.rejected_first = False
         self.first_attempt = False
@@ -96,6 +99,8 @@ class SessionController:
         return self.generation
 
     def observe_started(self, turn):
+        if self.phase=="archived":
+            self.observe_activity();return False
         ident = turn.get("id")
         if not ident or ident in self.finished:
             return False
@@ -111,6 +116,8 @@ class SessionController:
         return True
 
     def observe_completed(self, turn):
+        if self.phase=="archived":
+            self.observe_activity();return False
         ident = turn.get("id")
         if not ident or ident in self.finished or turn.get("status") not in TERMINAL:
             return False
@@ -134,7 +141,23 @@ class SessionController:
         self.rejected_first = self.phase=="failed" and self.first_attempt
         self.first_attempt=False
 
+    def mark_archived(self,activity_uncertain=False):
+        """An exact archive rejection permits recovery actions, never execution."""
+        if self.phase in ("idle","failed") and not self.turn_id and not self.active_hint:
+            self.recovery_was_idle=True
+        if activity_uncertain or self.turn_id or self.active_hint:self.recovery_was_idle=False
+        self.phase="archived";self.end_operation();self.generation+=1
+
+    @property
+    def archived_copy_can_open(self):
+        return self.phase=="archived" and self.recovery_was_idle and not self.turn_id and not self.active_hint
+
     def disconnected(self):
+        # Preserve whether local execution was known idle before the loss.
+        if self.phase in ("idle","failed"):
+            self.recovery_was_idle=not self.turn_id and not self.active_hint and self.operation is None
+        elif self.phase not in ("uncertain","archived") or self.turn_id or self.active_hint:
+            self.recovery_was_idle=False
         # The same thread (or a thread being resumed) must be reconciled before sending.
         if self.target and self.target != self.thread_id:
             self.select(self.target)
@@ -152,6 +175,7 @@ class SessionController:
             self.select(ident)
         else:
             self.end_operation()
+        self.recovery_was_idle=False
         turns = thread.get("turns") or []
         self.finished.update(t["id"] for t in turns if t.get("id") and t.get("status") in TERMINAL)
         active = [t["id"] for t in turns if t.get("id") and t.get("status") == "inProgress"

@@ -953,15 +953,37 @@ class Workbench(Adw.ApplicationWindow):
         key=self.draft_key()
         if self.prompt_text().strip() or self.attachments or self.selected_skills:keys.add(key)
         else:keys.discard(key)
+        if self.session.phase=="archived" and self.thread_id:keys.add(key)
         return sorted(keys,key=lambda k:(k[1] is not None,k[1] or ""))
+
+    def archived_recovery_available(self,key):
+        # Narrow exception to the busy guard: only the exact archived source,
+        # and never while some other subsystem still owns the workspace lock.
+        return bool(self.ready and self.workspace_selected and self.session.phase=="archived"
+                    and self.session.operation is None and key==self.draft_key()
+                    and key in self.archived_draft_keys and self.pending_steer is None
+                    and not self.git_inspector.operation and not self.agents.blocking
+                    and not self.integrations.blocking and not self.workflow.blocking)
+
+    def draft_action_available(self,key):
+        return bool(not self.git_inspector.operation and (not self.busy or self.archived_recovery_available(key)))
+
+    def draft_has_content(self,key):
+        if key==self.draft_key():return bool(self.prompt_text().strip() or self.attachments or self.selected_skills)
+        return bool(self.drafts.load(key).strip() or self.attachment_drafts.get(key) or self.skill_drafts.get(key))
 
     def update_unsent_menu(self):
         if not hasattr(self,"unsent_menu") or not hasattr(self,"prompt"):return
         count=len(self.unsent_draft_keys())
         self.unsent_menu.set_visible(bool(count))
-        self.unsent_menu.set_sensitive(bool(count and not self.busy and not (getattr(self,"git_inspector",None) and self.git_inspector.operation)))
-        self.unsent_menu.set_tooltip_text(f"{count} unsent draft(s) in this workspace · held in memory")
-        accessible(self.unsent_menu,"Unsent drafts",f"{count} local draft(s)")
+        self.unsent_menu.set_sensitive(bool(count and ((not self.busy and not (getattr(self,"git_inspector",None) and self.git_inspector.operation))
+                    or (self.session.phase=="archived" and self.archived_recovery_available(self.draft_key())))))
+        if self.session.phase=="archived":
+            self.unsent_menu.set_tooltip_text("Archived session recovery · restore or copy a retained draft")
+            accessible(self.unsent_menu,"Archived session recovery","Restore or copy the archived conversation's retained draft")
+        else:
+            self.unsent_menu.set_tooltip_text(f"{count} unsent draft(s) in this workspace · held in memory")
+            accessible(self.unsent_menu,"Unsent drafts",f"{count} local draft(s)")
 
     def populate_unsent_drafts(self):
         self.save_draft()
@@ -969,7 +991,7 @@ class Workbench(Adw.ApplicationWindow):
         content.append(label("Unsent drafts · this workspace","dim-label"))
         rows=box(spacing=2)
         for key in self.unsent_draft_keys():
-            preview=" ".join(self.drafts.load(key).split())[:80] or "Attachments / skills"
+            preview=" ".join(self.drafts.load(key).split())[:80] or ("Attachments / skills" if self.draft_has_content(key) else "Archived conversation")
             state=self.drafts.recovery.get(key)
             detail="New session" if key[1] is None else "Replacement needed" if state=="replacement" else "Empty session" if state in ("unsent","rejected") else "Session "+key[1][-8:]
             if key in self.archived_draft_keys:detail="Archived · restore to open"
@@ -981,19 +1003,19 @@ class Workbench(Adw.ApplicationWindow):
             subtitle=label(detail,"dim-label");subtitle.set_ellipsize(3);fields.append(subtitle)
             btn.set_child(fields);btn.connect("clicked",lambda _,k=key:self.open_unsent_draft(k))
             line=Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,spacing=2)
-            btn.set_hexpand(True);line.append(btn)
+            btn.set_hexpand(True);btn.set_sensitive(self.draft_action_available(key));line.append(btn)
             if key[1] is not None:
                 copy=Gtk.Button.new_from_icon_name("edit-copy-symbolic");copy.add_css_class("flat")
                 copy.set_tooltip_text("Copy draft to a new read-only session")
                 accessible(copy,"Copy draft to new session","Keep the original and its attachments; do not send")
-                copy.set_sensitive(self.ready)
+                copy.set_sensitive(self.ready and self.draft_action_available(key) and self.draft_has_content(key))
                 copy.connect("clicked",lambda _,k=key:self.copy_unsent_draft(k));line.append(copy)
             rows.append(line)
         sc=Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,max_content_height=260,propagate_natural_height=True)
         sc.set_child(rows);content.append(sc);self.unsent_popover.set_child(content)
 
     def open_unsent_draft(self,key):
-        if self.busy or self.git_inspector.operation or key not in self.unsent_draft_keys():return
+        if not self.draft_action_available(key) or key not in self.unsent_draft_keys():return
         self.unsent_popover.popdown()
         if key in self.archived_draft_keys:
             self.restore_unsent_draft(key);return
@@ -1007,8 +1029,8 @@ class Workbench(Adw.ApplicationWindow):
         self.prompt.grab_focus()
 
     def restore_unsent_draft(self,key):
-        if not self.ready or self.busy or self.git_inspector.operation or key not in self.unsent_draft_keys() or key not in self.archived_draft_keys:return
-        source=self.draft_key();generation=self.transport_generation
+        if not self.ready or not self.draft_action_available(key) or key not in self.unsent_draft_keys() or key not in self.archived_draft_keys:return
+        source=self.draft_key();generation=self.transport_generation;recovering=self.archived_recovery_available(key)
         dialog=Adw.MessageDialog(transient_for=self,heading="Restore and open draft?",
             body="Return the archived conversation to active sessions and open its retained draft. Nothing will be sent.")
         dialog.add_response("cancel","Cancel");dialog.add_response("restore","Restore and open")
@@ -1016,18 +1038,18 @@ class Workbench(Adw.ApplicationWindow):
         dialog.set_response_appearance("restore",Adw.ResponseAppearance.SUGGESTED)
         def response(_,action):
             if (action!="restore" or source!=self.draft_key() or generation!=self.transport_generation
-                    or not self.ready or self.busy or self.git_inspector.operation
+                    or not self.ready or not self.draft_action_available(key)
                     or key not in self.unsent_draft_keys() or key not in self.archived_draft_keys):return
             self.session.begin_operation("session-change");self.update_controls()
             def done(_):
                 self.archived_draft_keys.discard(key)
                 self.session.end_operation();self.update_controls();self.refresh_sessions()
-                self.open_thread(key[1])
+                self.open_thread(key[1],recover=recovering)
             self.request("thread/unarchive",{"threadId":key[1]},done,lambda _:self.session.end_operation())
         dialog.connect("response",response);dialog.present()
 
     def copy_unsent_draft(self,key):
-        if not self.ready or self.busy or self.git_inspector.operation or key not in self.unsent_draft_keys() or key[1] is None:return
+        if not self.ready or not self.draft_action_available(key) or key not in self.unsent_draft_keys() or key[1] is None or not self.draft_has_content(key):return
         self.unsent_popover.popdown()
         self.open_workflow_session(copy_key=key)
 
@@ -1054,12 +1076,12 @@ class Workbench(Adw.ApplicationWindow):
         self.attachment_bar.set_sensitive(self.can_edit_attachments())
         for record in self.questions.values():record["card"].changed()
         self.stop_btn.set_sensitive(self.ready and self.rpc is not None and bool(self.turn_id) and
-                                    self.session.operation is None and self.session.phase!="interrupting")
+                                    self.session.operation is None and self.session.phase not in ("interrupting","archived"))
         self.stop_btn.set_visible(self.session.phase in ("starting","running","interrupting","uncertain"))
         self.stop_btn.set_tooltip_text("Interrupt current turn" if self.turn_id else "Waiting for server to confirm the turn identity")
         self.prompt.set_editable(self.pending_steer is None and self.session.phase!="starting" and self.session.operation not in ("start","resume","reconcile","snapshot"))
         if hasattr(self,"reconnect_btn"):
-            uncertain=self.session.phase=="uncertain"
+            uncertain=self.session.phase in ("uncertain","archived")
             self.reconnect_btn.set_label("Recheck session" if self.ready else "Reconnect")
             self.reconnect_btn.set_visible((uncertain and self.ready) or (not self.ready and self.rpc is None and self.workspace_selected))
             self.reconnect_btn.set_sensitive(self.session.operation is None and self.auth_state!="checking")
@@ -1182,7 +1204,10 @@ class Workbench(Adw.ApplicationWindow):
         self.sandbox_dropdown.set_tooltip_text(descriptions[sandbox])
         self.approval_dropdown.set_tooltip_text(policies[approval])
         policy_label={"never":"Never ask","on-request":"On request","untrusted":"Untrusted"}
-        if self.session.phase=="uncertain":
+        if self.session.phase=="archived":
+            self.mode.set_text("Archived · restore or copy draft")
+            self.mode.set_tooltip_text("Execution is locked until the archived conversation is recovered or a safe draft copy is opened.")
+        elif self.session.phase=="uncertain":
             self.mode.set_text("Active state unverified")
             self.mode.set_tooltip_text("Recheck the conversation before sending another prompt or granting approval.")
         elif self.session.phase in ("running","interrupting","starting"):
@@ -1195,7 +1220,7 @@ class Workbench(Adw.ApplicationWindow):
             self.mode.set_text(("Read-only" if sandbox=="read-only" else "Workspace write")+" · "+policy_label[approval])
             self.mode.set_tooltip_text(descriptions[sandbox]+" "+policies[approval])
         displayed=self.active_sandbox_mode if self.session.phase in ("running","interrupting","starting") else sandbox
-        if displayed!="read-only" or self.session.phase=="uncertain":
+        if displayed!="read-only" or self.session.phase in ("uncertain","archived"):
             self.mode.remove_css_class("dim-label")
             self.mode.add_css_class("permission-write")
         else:
@@ -1229,7 +1254,7 @@ class Workbench(Adw.ApplicationWindow):
             actions=box(Gtk.Orientation.HORIZONTAL)
             allow=button("Approve once",lambda _,rid=request_id,token=record["token"]:self.decide_approval(rid,"accept",token),
                          "Approve this exact request only; no persistent policy change")
-            allow.set_sensitive(record["accept"] and self.ready and self.session.phase!="uncertain" and self.session.operation is None)
+            allow.set_sensitive(record["accept"] and self.ready and self.session.phase not in ("uncertain","archived") and self.session.operation is None)
             actions.append(allow)
             decline=button("Decline",lambda _,rid=request_id,token=record["token"]:self.decide_approval(rid,"decline",token),"Decline this request, continue the turn")
             actions.append(decline)
@@ -1246,7 +1271,7 @@ class Workbench(Adw.ApplicationWindow):
             self.set_status("Approval changed · review the latest request");return
         if decision=="accept" and not record["accept"]:return
         if record["threadId"]!=self.thread_id or record["turnId"]!=self.turn_id or not self.busy:return
-        if decision=="accept" and (self.active_approval_policy=="never" or self.active_sandbox_mode=="unknown" or not self.ready or self.session.phase=="uncertain" or self.session.operation):return
+        if decision=="accept" and (self.active_approval_policy=="never" or self.active_sandbox_mode=="unknown" or not self.ready or self.session.phase in ("uncertain","archived") or self.session.operation):return
         # Remove before sending to make the callback one-shot; never replay an uncertain result.
         self.approvals.pop(request_id,None)
         self.reviewed_request_ids.add(request_id)
@@ -1398,7 +1423,7 @@ class Workbench(Adw.ApplicationWindow):
             if ident in self.reviewed_request_ids or ident in self.questions:return
             if (self.session.phase=="starting" or (self.session.phase=="uncertain" and self.session.active_hint and not self.turn_id)) and self.thread_id==params.get("threadId") and params.get("turnId"):
                 self.turn_started({"id":params["turnId"],"status":"inProgress"})
-            active=(self.busy and self.ready and self.thread_id and self.turn_id and
+            active=(self.busy and self.ready and self.session.phase!="archived" and self.thread_id and self.turn_id and
                     params.get("threadId")==self.thread_id and params.get("turnId")==self.turn_id)
             if not active or self.active_approval_policy=="never" or self.active_sandbox_mode=="unknown" or (ident not in self.approvals and len(self.approvals)>=8):
                 self.reviewed_request_ids.add(ident)
@@ -2055,14 +2080,14 @@ class Workbench(Adw.ApplicationWindow):
         # resume rejection; the restore action still needs user confirmation.
         target=self.session.target
         key=self.drafts.key(self.project,target) if target else None
-        archived=bool(record.method=="thread/resume" and kind=="rpc" and key in self.unsent_draft_keys()
+        archived=bool(record.method=="thread/resume" and kind=="rpc" and key
                       and "archived" in str(message).lower())
         if archived:self.archived_draft_keys.add(key)
         if record.on_error:
-            try:record.on_error(kind)
+            try:record.on_error("archived" if archived else kind)
             except Exception as e:self.log("Error recovery failed: "+str(e)[:500])
         self.report_failure(record.method,message,kind,record.context)
-        if archived:self.set_status("Archived draft retained · use Drafts to restore and open, or copy to a new session.")
+        if archived:self.set_status("Archived conversation · use Drafts to restore and open, or copy a retained draft." if key in self.unsent_draft_keys() else "Conversation archived · restore it under Archived sessions.")
         self.update_controls()
 
     def request_timeout(self,ident,generation):
@@ -2404,7 +2429,8 @@ class Workbench(Adw.ApplicationWindow):
         self.request("thread/start",params,done,lambda _:self.session.end_operation())
 
     def open_workflow_session(self,draft=None,review=None,copy_key=None):
-        if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
+        recovering=bool(copy_key is not None and review is None and self.archived_recovery_available(copy_key))
+        if not self.ready or not self.workspace_selected or (self.busy and not recovering) or self.git_inspector.operation:return
         source=self.draft_key()
         attachments=skills=()
         if copy_key is not None:
@@ -2433,6 +2459,18 @@ class Workbench(Adw.ApplicationWindow):
                 raise ValueError("Copy destination is not a verified fresh session. Original draft retained.")
             if self.drafts.load((source[0],ident)) or self.attachment_drafts.get((source[0],ident)) or self.skill_drafts.get((source[0],ident)):
                 raise ValueError("Destination has an existing draft. No turn sent.")
+            if recovering and (not self.session.archived_copy_can_open or self.pending_submission is not None):
+                # Never abandon uncertain prior execution to open a copy.
+                # Retain a distinct verified unsent destination in memory.
+                destination=(source[0],ident)
+                self.drafts.save(destination,draft)
+                self.drafts.remember_recovery(destination,"unsent")
+                if attachments:self.attachment_drafts[destination]=attachments
+                if skills:self.skill_drafts[destination]=skills
+                self.draft_permissions[destination]=("read-only","never")
+                self.session.end_operation();self.update_controls()
+                self.set_status("Draft copied · restore and reconcile the original before opening the copy. Nothing sent.")
+                return
             self.switch_thread(ident,permissions=("read-only","never"))
             if not thread.get("turns"):self.session.mark_fresh()
             self.apply_model(*choice,inherit_effort=choice[1] is None)
@@ -2514,6 +2552,17 @@ class Workbench(Adw.ApplicationWindow):
         self.deferred_events.clear()
         self.update_controls()
         def failed(kind):
+            if kind=="archived":
+                if ident==self.thread_id:
+                    self.session.mark_archived(activity_uncertain=bool(self.deferred_events or self.pending_submission))
+                    self.active_sandbox_mode="unknown";self.active_approval_policy="never";self.clear_turn_reviews()
+                self.session.end_operation()
+                for event in self.deferred_events:
+                    if "id" in event and "method" in event and self.rpc:
+                        try:self.rpc.reject(event["id"])
+                        except Exception:pass
+                self.deferred_events.clear()
+                return
             if recover and kind=="rpc" and not self.deferred_events and ident==self.thread_id and self.session.abandon_unsent():
                 self.save_draft()
                 self.say("Workbench","The empty or rejected-first-prompt session could not be resumed. Your draft and attachments are retained; Send or New session will create a replacement. Nothing was replayed.")
@@ -2532,6 +2581,7 @@ class Workbench(Adw.ApplicationWindow):
             thread=result["thread"]
             if thread["id"]!=ident or Path(thread.get("cwd") or self.project).resolve()!=Path(self.project).resolve():
                 raise RuntimeError("Server returned a different conversation or workspace")
+            self.archived_draft_keys.discard(key)
             self.switch_thread(ident)
             self.session.hydrate(thread)
             if not self.session.busy:self.clear_turn_reviews()
@@ -2714,7 +2764,7 @@ class Workbench(Adw.ApplicationWindow):
         self.update_controls()
 
     def stop_turn(self,*_):
-        if not self.ready or not self.rpc or self.session.operation or not self.turn_id or self.session.phase=="interrupting":return
+        if not self.ready or not self.rpc or self.session.operation or not self.turn_id or self.session.phase in ("interrupting","archived"):return
         ident=self.turn_id
         self.session.phase="interrupting";self.update_controls()
         def done(_):
@@ -2792,6 +2842,10 @@ class Workbench(Adw.ApplicationWindow):
         if method in ("skills/changed","mcpServer/oauthLogin/completed","mcpServer/startupStatus/updated"):
             self.integrations.event(method,p);return False
         if p.get("threadId") and p["threadId"]!=self.thread_id:return False
+        if self.session.phase=="archived" and p.get("threadId")==self.thread_id and self.thread_id:
+            if (method.startswith(("turn/","item/")) or (method=="thread/status/changed" and (p.get("status") or {}).get("type")=="active")):
+                self.session.observe_activity()
+            return False
         if (method.startswith(("item/","turn/","thread/")) or method=="serverRequest/resolved") and (not self.thread_id or p.get("threadId")!=self.thread_id):return False
         if p.get("threadId")==self.thread_id and self.thread_id:
             item=p.get("item")

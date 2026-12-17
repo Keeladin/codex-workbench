@@ -492,6 +492,25 @@ class SessionControllerTests(unittest.TestCase):
         c.begin_operation("reconcile","thread");c.disconnected()
         self.assertEqual(c.thread_id,"thread");self.assertTrue(c.busy)
 
+    def test_archived_recovery_is_locked_and_only_idle_source_can_open_copy(self):
+        from session_controller import SessionController
+        c=SessionController();c.select("idle-source");c.disconnected();c.mark_archived()
+        self.assertTrue(c.busy and c.archived_copy_can_open)
+        with self.assertRaises(RuntimeError):c.begin_turn()
+        self.assertFalse(c.observe_started({"id":"unexpected","status":"inProgress"}))
+        self.assertFalse(c.archived_copy_can_open)
+        self.assertFalse(c.observe_completed({"id":"unexpected","status":"completed"}))
+        self.assertTrue(c.busy and c.phase=="archived")
+        c.hydrate({"id":"idle-source","status":{"type":"idle"}})
+        self.assertFalse(c.busy)
+        c.select("active-source");c.begin_turn();c.observe_started({"id":"old","status":"inProgress"})
+        c.disconnected();c.mark_archived()
+        self.assertTrue(c.busy and not c.archived_copy_can_open)
+        self.assertFalse(c.observe_completed({"id":"old","status":"completed"}))
+        self.assertTrue(c.busy)
+        c.disconnected();c.mark_archived()
+        self.assertFalse(c.archived_copy_can_open)
+
     def test_unsent_recovery_requires_fresh_identity_and_no_delivery_attempt(self):
         from session_controller import SessionController
         c=SessionController();c.select("fresh");c.mark_fresh()

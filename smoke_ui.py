@@ -513,6 +513,62 @@ def main():
         assert win.permission_selection()==("read-only","never") and len([c for c in rpc.calls if c[1]=="turn/start"])==before
         win.switch_thread(None);assert win.prompt_text()=="new conversation draft"
         print("PASS archived draft restore confirmation, external archive detection, isolated read-only copy and attachment retention",flush=True)
+        # External archive while disconnected: the composer remains locked,
+        # but the exact archived draft actions must be reachable.
+        def archive_rejection():
+            rid=next(i for i,m,_ in reversed(rpc.calls) if m=="thread/resume" and i in win.pending)
+            win.handle_message({"id":rid,"error":{"message":"Thread is archived; restore it first"}})
+        def copy_payload(ident):
+            return {"thread":{"id":ident,"cwd":str(project),"status":{"type":"idle"},"turns":[]},
+                    "sandbox":{"type":"readOnly","networkAccess":False},"approvalPolicy":"never","approvalsReviewer":"user"}
+        win.switch_thread("offline-archived");prompt.set_text("Retain offline archive draft")
+        assert win.add_attachments([project/"tracked.txt"])
+        win.selected_skills=(skill,);win.attachment_bar.render()
+        offline_key=win.draft_key();offline_attachments=win.attachments
+        win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session();archive_rejection()
+        assert win.session.phase=="archived" and win.session.archived_copy_can_open
+        assert win.busy and win.unsent_menu.get_sensitive() and not win.send_btn.get_sensitive() and not win.new_btn.get_sensitive()
+        assert not ins.commit_btn.get_sensitive() and not win.stop_btn.get_sensitive()
+        win.populate_unsent_drafts()
+        before=len(rpc.calls);win.open_unsent_draft(archived_key);win.send_prompt()
+        assert len(rpc.calls)==before
+        win.copy_unsent_draft(offline_key);result("thread/start",copy_payload("offline-copy"))
+        assert win.thread_id=="offline-copy" and not win.busy and win.prompt_text()=="Retain offline archive draft"
+        assert win.attachments==offline_attachments and win.selected_skills==(skill,)
+        assert win.drafts.load(offline_key)=="Retain offline archive draft"
+        assert not any(m=="turn/start" for _,m,_ in rpc.calls)
+        # An archive rejection must not silently abandon uncertain local work.
+        win.switch_thread("offline-active-archive");prompt.set_text("Draft during prior execution")
+        win.session.begin_turn();win.turn_started({"id":"original-active","status":"inProgress"})
+        active_key=win.draft_key()
+        win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session();archive_rejection()
+        assert win.session.phase=="archived" and not win.session.archived_copy_can_open
+        assert win.unsent_menu.get_sensitive() and win.busy
+        win.copy_unsent_draft(active_key);result("thread/start",copy_payload("offline-locked-copy"))
+        locked_copy=win.drafts.key(project,"offline-locked-copy")
+        assert win.thread_id==active_key[1] and win.busy and win.session.phase=="archived"
+        assert win.drafts.load(locked_copy)=="Draft during prior execution"
+        assert not any(m=="turn/start" for _,m,_ in rpc.calls)
+        dialogs=[];original_present=Adw.MessageDialog.present
+        Adw.MessageDialog.present=lambda dialog:dialogs.append(dialog)
+        try:
+            before=len(rpc.calls);win.open_unsent_draft(active_key);dialogs[-1].response("cancel")
+            assert len(rpc.calls)==before and win.busy
+            win.open_unsent_draft(active_key);dialogs[-1].response("restore")
+            error("thread/unarchive")
+            assert win.session.phase=="archived" and win.unsent_menu.get_sensitive()
+            win.open_unsent_draft(active_key);dialogs[-1].response("restore")
+            result("thread/unarchive",{})
+            assert win.busy and win.session.operation=="reconcile"
+            result("thread/resume",{"thread":{"id":active_key[1],"cwd":str(project),"status":{"type":"idle"}}})
+            assert win.thread_id==active_key[1] and not win.busy and win.prompt_text()=="Draft during prior execution"
+            assert locked_copy in win.unsent_draft_keys()
+        finally:
+            Adw.MessageDialog.present=original_present
+            for dialog in dialogs:dialog.destroy()
+        win.switch_thread(None);assert win.prompt_text()=="new conversation draft"
+        print("PASS disconnected archive recovery controls, safe copy, uncertain execution guard and restore retry",flush=True)
+
 
         win.cancel_pending()
         print("PASS critical agent lifecycle, approvals, errors, drafts, disconnect/recovery, absolute paths, empty-session replacement and stale replies",flush=True)
@@ -1263,6 +1319,82 @@ def main():
             assert mixed.data["assignment_turn"]=="mixed-original" and mixed.data["untracked_turn"]
             assert wf.board["checkpoints"]==original_checkpoints
             print("PASS delayed completion lock, persisted unresolved IDs, unknown assignment controls and exact delegated checkpoint ownership",flush=True)
+            # Persisted unresolved IDs can be older than one history page.
+            from agent_pool_model import AgentJob,new_agent,RECHECK_PAGE_SIZE
+            for newer in (11,12,13):
+                old=f"paginated-old-{newer}"
+                data=new_agent(f"Pagination {newer}","Reviewer",str(project),current_a,"read-only","never")
+                data.update(thread=f"paged-agent-{newer}",turn=old,assignment_turn=old,status="unverified",
+                            submission="attempted",pending_turns=[old],runtime_status="active")
+                paged=AgentJob(data);pool.jobs[data["id"]]=paged;pool.changed(True)
+                select_agent(paged);pool.recheck()
+                idle_payload=thread_payload(data["thread"],current_a,"read-only","never")
+                pool_result("thread/resume",idle_payload)
+                history=[{"id":f"newer-{newer}-{i}","status":"completed"} for i in range(newer)]+[{"id":old,"status":"interrupted"}]
+                head={"data":history[:RECHECK_PAGE_SIZE],"nextCursor":"older" if newer>=12 else None}
+                pool_result("thread/turns/list",head)
+                if newer>=12:
+                    assert paged.reconciling and pool.blocking and not pool.buttons["remove"].get_sensitive()
+                    assert rpc.calls[-1][2]["cursor"]=="older" and rpc.calls[-1][2]["itemsView"]=="notLoaded"
+                    if newer==13:
+                        # A looping cursor is malformed, not evidence of idle.
+                        pool_result("thread/turns/list",{"data":history[RECHECK_PAGE_SIZE:],"nextCursor":"older"})
+                        assert paged.active and not paged.reconciling and pool.buttons["recheck"].get_sensitive()
+                        assert paged.data["pending_turns"]==[old]
+                        pool.recheck();pool_result("thread/resume",idle_payload);pool_result("thread/turns/list",head)
+                    pool_result("thread/turns/list",{"data":history[RECHECK_PAGE_SIZE:],"nextCursor":None})
+                    assert paged.reconciling and pool.blocking and "cursor" not in rpc.calls[-1][2]
+                    if newer==12:
+                        # A changed newest page while scanning must trigger a
+                        # fresh pair of observations, not release the guard.
+                        pool_result("thread/turns/list",{"data":[{"id":"changed-head","status":"completed"}]+head["data"][:-1],"nextCursor":"changed"})
+                        assert paged.reconciling and pool.blocking and rpc.calls[-1][1]=="thread/resume"
+                        pool_result("thread/resume",idle_payload);pool_result("thread/turns/list",head)
+                        pool_result("thread/turns/list",{"data":history[RECHECK_PAGE_SIZE:],"nextCursor":None})
+                    pool_result("thread/turns/list",head)
+                wait_for(lambda:not pool.blocking)
+                assert paged.data["status"]=="interrupted" and not paged.data["pending_turns"]
+            # A new active status can precede its ID. Old completion must not
+            # retire the runtime transition or attribute a mixed checkpoint.
+            edge_task=record(title="Status-only edge fixture",notes="",status="To do",thread="")
+            assert wf.mutate(lambda board:board["tasks"].insert(0,edge_task))
+            pool.launch(str(project),current_a,"Status-only edge","Reviewer","read-only","never",edge_task,"Fixture",{})
+            pool_result("thread/start",thread_payload("edge-agent",current_a,"read-only","never"))
+            wait_for(lambda:any(m=="turn/start" and i in pool.pending for i,m,_ in rpc.calls))
+            # A normal launch may deliver status notifications before acknowledgment.
+            notification("thread/status/changed",{"threadId":"edge-agent","status":{"type":"idle"}})
+            notification("thread/status/changed",{"threadId":"edge-agent","status":{"type":"active"}})
+            notification("turn/started",{"threadId":"edge-agent","turn":{"id":"edge-old","status":"inProgress"}})
+            pool_result("turn/start",{"turn":{"id":"edge-old","status":"inProgress"}})
+            edge=next(j for j in pool.jobs.values() if j.data["thread"]=="edge-agent")
+            assert edge.assignment_verified and not edge.unresolved
+            notification("thread/status/changed",{"threadId":"edge-agent","status":{"type":"idle"}})
+            notification("thread/status/changed",{"threadId":"edge-agent","status":{"type":"active"}})
+            notification("turn/completed",{"threadId":"edge-agent","turn":{"id":"edge-old","status":"completed"}})
+            select_agent(edge)
+            assert edge.data["unbound_activity"] and not edge.data.get("pending_turns") and edge.active and pool.blocking
+            assert pool.buttons["recheck"].get_sensitive() and not pool.buttons["stop"].get_sensitive()
+            assert not pool.buttons["add"].get_sensitive() and not pool.buttons["remove"].get_sensitive()
+            assert wf.board["checkpoints"]==original_checkpoints
+            assert next(x for x in pool.store.load()["agents"] if x["id"]==edge.data["id"])["unbound_activity"]
+            pool.disconnected();select_agent(edge);pool.recheck()
+            edge_idle=thread_payload("edge-agent",current_a,"read-only","never")
+            edge_active={**edge_idle,"thread":{**edge_idle["thread"],"status":{"type":"active"}}}
+            pool_result("thread/resume",edge_idle)
+            notification("thread/status/changed",{"threadId":"edge-agent","status":{"type":"idle"}})
+            notification("thread/status/changed",{"threadId":"edge-agent","status":{"type":"active"}})
+            notification("turn/completed",{"threadId":"edge-agent","turn":{"id":"edge-old","status":"completed"}})
+            pool_result("thread/turns/list",{"data":[{"id":"edge-old","status":"completed"}],"nextCursor":None})
+            assert edge.reconciling and pool.blocking and edge.data["unbound_activity"]
+            pool_result("thread/resume",edge_active)
+            pool_result("thread/turns/list",{"data":[{"id":"edge-new","status":"inProgress"},{"id":"edge-old","status":"completed"}],"nextCursor":None})
+            assert edge.data["turn"]=="edge-new" and not edge.unresolved and pool.buttons["stop"].get_sensitive()
+            assert not edge.assignment_verified and not pool.buttons["steer"].get_sensitive()
+            notification("turn/completed",{"threadId":"edge-agent","turn":{"id":"edge-new","status":"completed"}})
+            wait_for(lambda:not pool.blocking)
+            assert wf.board["checkpoints"]==original_checkpoints
+            print("PASS paginated Recheck 11/12/13 boundary, cursor loop, head race, persisted status-only transition and delayed completion",flush=True)
+
 
             win.cancel_pending()
         finally:Adw.MessageDialog.present=original_present

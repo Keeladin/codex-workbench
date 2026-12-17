@@ -1,0 +1,46 @@
+# Codex Workbench — release acceptance checklist
+
+Use this checklist for every release candidate. Record the exact Git commit, target OS, CLI version, package version, test environment and results. Mark each gate PASS, FAIL, BLOCKED or NOT RUN. Never count a blocked check as passing; repeat it on a supported unrestricted desktop. Test with disposable workspaces, accounts/fixtures and package roots wherever possible. Never change production work or send actual prompts merely to run an automated test.
+
+## Gates
+
+| Gate | Required evidence |
+| --- | --- |
+| Build and source integrity | Clean intended branch, Python compilation, whitespace check, allowlisted package/source payload, matching version metadata, checksum verification and byte-identical rebuild from the source archive. |
+| Offline tests | All tests in `python3 -m unittest discover -q` pass, including isolated dpkg unpack/reinstall/remove and preservation of user data. |
+| Native desktop | Run the real GTK smoke suite using an isolated temporary profile; verify compact controls, resize/collapse, Markdown, keyboard focus, accessibility, terminal, Git, workflows, reference, attachments and skills. |
+| Normal execution | Exact session/turn IDs for start, resume, completion, interrupt, steering, approval and questions; no implicit sends or approvals. |
+| Unexpected disconnection | Known unsent or rejected first prompt remains recoverable, uncertain delivery is never replayed, draft/attachment/skill and task linkage stay scoped, failed RPCs keep appropriate locks. |
+| Out-of-order events | Old completion after a newer turn starts; old completion after an idle-to-active status but before the new ID; events during reconciliation; bounded conflict retries; no unrelated workspace unlock or checkpoint. |
+| Long history | Confirm old pending identity at the 11/12/13 newer-turn boundary; follow opaque cursors; validate head again after scanning; reject repeated cursor, duplicate IDs, conflicting responses, cap exhaustion and incomplete evidence without unlocking. |
+| Concurrent agents | Distinct worktrees, exact interruption, lock retained across restarts, no steering/approval/questions for unidentified or untracked assignments, normal acknowledged assignment still works. |
+| Task ownership | Rejected launch rollback, verified replacement transfers linked task, exact original delegated turn generates one checkpoint; subsequent or ambiguous work generates none automatically. |
+| Archived drafts | Confirm/cancel restore; external archive during disconnection; copy text, attachments and skills without moving original or automatically sending; preserve another new-session draft; previously active/uncertain source remains locked until reconciled. |
+| Isolated real app-server | Run loopback integration against the supported installed CLI without live model, GitHub or MCP account changes. Include actual protocol history pagination, archive APIs, native inputs and exact-turn interruption. |
+| Installation lifecycle | Disposable package root install/reinstall/remove, separate fresh-user profile, correct application launcher and runtime dependencies, data preserved. Manually verify the supported system package upgrade and ordinary desktop launch before public distribution. |
+| Independent review | Reproduce earlier findings, investigate adjacent cases and record any remaining limitation. No unresolved critical reliability/security finding at release sign-off. |
+
+## Linux commands
+
+From the project checkout, using the system Python and the actual supported desktop session:
+
+```sh
+git status --short --branch
+git diff --check
+/usr/bin/python3 -m compileall -q -x '/dist/|/\.git/' .
+/usr/bin/python3 -m unittest discover -q
+/usr/bin/python3 smoke_ui.py
+/usr/bin/python3 test_app_server_lifecycle.py
+version=$(/usr/bin/python3 -c 'from release_info import VERSION; print(VERSION)')
+/usr/bin/python3 packaging/build_release.py --output "dist/v$version"
+(cd "dist/v$version" && sha256sum --check SHA256SUMS)
+```
+
+The GTK suite requires a functioning desktop display (for example the logged-in session's Wayland display). The app-server suite requires a local loopback listener and the installed Codex CLI. Do not use the real user's project or configuration for test fixtures.
+
+The isolated dpkg test may be BLOCKED in a restricted sandbox that disallows file ownership changes; it must pass on the unrestricted supported Linux desktop. Do not weaken the test or use privileged bypasses simply to obtain a green suite.
+
+The automated suite does not replace manual acceptance: finish active turns, close the existing application, upgrade from the verified package, launch through the desktop entry, confirm account and workspace selection, and exercise normal operation before distribution. Keep manual results distinct from automated results.
+
+Windows development stays separate from Linux maintenance until the Linux reference behavior is accepted. On Windows, run equivalent native packaging, filesystem and process integration tests; Linux passing results do not qualify the Windows build.
+
