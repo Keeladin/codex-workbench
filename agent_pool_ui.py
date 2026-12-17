@@ -197,14 +197,17 @@ class AgentPool(Gtk.Box):
             approval=Gtk.DropDown.new_from_strings(APPROVAL_POLICIES)
             models=[None]+list(self.owner.models)
             models_dd=Gtk.DropDown.new_from_strings(["CLI default"]+[m["label"] for m in models[1:]])
-            current=self.owner.current_model()
-            if current:models_dd.set_selected(next((i for i,m in enumerate(models) if m and m["id"]==current["id"]),0))
+            from preferences_model import resolve_model
+            default_model,default_effort,_=resolve_model(self.owner.preferences,self.owner.models)
+            models_dd.set_selected(next((i for i,m in enumerate(models) if m and m["id"]==default_model),0))
             effort=Gtk.DropDown()
             def populate(*_):
                 selected=models[models_dd.get_selected()]
                 efforts=selected["efforts"] if selected else []
                 effort.set_model(Gtk.StringList.new(["Default"]+[e["id"] for e in efforts]));effort.set_selected(0)
             models_dd.connect("notify::selected",populate);populate()
+            selected=models[models_dd.get_selected()]
+            if selected:effort.set_selected(next((i+1 for i,e in enumerate(selected["efforts"]) if e["id"]==default_effort),0))
             board=self.owner.workflow.board
             tasks=[None]+[copy.deepcopy(t) for t in (board["tasks"] if board else []) if not t["thread"] and t["status"]!="Done" and not any(j.active and j.data["task"]==t["id"] and j.data["origin"]==anchor for j in self.jobs.values())]
             task_dd=Gtk.DropDown.new_from_strings(["No linked task"]+[t["title"] for t in tasks[1:]])
@@ -317,7 +320,10 @@ class AgentPool(Gtk.Box):
         generation=self.owner.transport_generation
         def timeout():
             record=self.pending.pop(ident,None)
-            if record:failed("timeout")
+            if record:
+                health=getattr(self.owner.rpc,"health",None)
+                if health:health.timeout(ident)
+                failed("timeout")
             return False
         timer=GLib.timeout_add_seconds(90 if method in ("thread/start","turn/start","thread/resume") else 45,timeout)
         self.pending[ident]=(job,done,failed,timer,generation)

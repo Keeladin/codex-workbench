@@ -27,14 +27,18 @@ from agent_activity import TurnActivity
 from agent_inspector import AgentInspector
 from agent_snapshot import snapshot_workspace, WorkspaceSnapshot
 from catalog import STARTER, discover, merge_reference
-from model_catalog import normalize_models, preferred_model, selected_options
+from model_catalog import normalize_models, selected_options
 from inspector_views import FileExplorer, GitInspector
 from terminal_panel import TerminalPanel
-from chat_markdown import configure_markdown, insert_markdown
+from chat_markdown import configure_markdown, insert_markdown, refresh_markdown_palette
+from inspector_views import refresh_diff_palette
+from preferences_model import PreferencesStore, defaults as preference_defaults, resolve_model, SHORTCUTS
+from settings_ui import SettingsWindow, shortcut_label
+from diagnostics_model import token_usage
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 APP_ID = "za.co.jacomvp.CodexWorkbench"
 ICON_NAME = "codex-workbench"
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
@@ -48,6 +52,7 @@ HOME = Path.home()
 PROJECTS = HOME / "Workspace/Projects"
 STATE = DATA / "workspaces.json"
 LAYOUT_STATE = DATA / "layout.json"
+PREFERENCES_STATE = DATA / "preferences.json"
 WORKFLOW_STATE = DATA / "workflow"
 AGENT_STATE = DATA / "agents"
 DOCS = "https://learn.chatgpt.com/docs/developer-commands?surface=cli"
@@ -125,6 +130,14 @@ def safe_project(p):
 class Workbench(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Codex Workbench")
+        self.preferences_store=PreferencesStore(PREFERENCES_STATE)
+        self.preferences_error=""
+        try:self.preferences=self.preferences_store.load()
+        except Exception:
+            self.preferences=preference_defaults()
+            self.preferences_error="Preferences could not be read. Existing file preserved; restore defaults explicitly."
+        self.settings_window=None;self.last_transport_health=None;self.foreground_usage=None
+        self.apply_theme()
         theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
         assets = str(Path(__file__).resolve().parent / "assets")
         if assets not in theme.get_search_path():
@@ -137,6 +150,7 @@ class Workbench(Adw.ApplicationWindow):
         self.session = SessionController()
         self.drafts = DraftStore()
         self.draft_permissions = {}
+        self.draft_models={};self.server_models={}
         self.pending_submission = None
         self.pending_steer=None
         self.attachments=();self.attachment_drafts={};self.attachment_chooser=None
@@ -175,7 +189,8 @@ class Workbench(Adw.ApplicationWindow):
         self.connect("close-request", self.quit_client)
         self.load_projects()
         self.refresh_reference()
-        self.check_cli(connect_after=True)
+        self.theme_signal=Adw.StyleManager.get_default().connect("notify::dark",lambda *_:self.refresh_theme_colors())
+        self.check_cli(connect_after=self.preferences["auto_connect"])
         self.git_poll=GLib.timeout_add_seconds(8,self.poll_git)
         self.agent_poll=GLib.timeout_add_seconds(5,self.poll_activity_snapshot)
 
@@ -203,6 +218,7 @@ class Workbench(Adw.ApplicationWindow):
             if self.selected_skills:self.skill_drafts[self.draft_key()]=self.selected_skills
             else:self.skill_drafts.pop(self.draft_key(),None)
             self.draft_permissions[self.draft_key()]=self.permission_selection()
+            if self.models:self.draft_models[self.draft_key()]=self.model_choice()
 
     def restore_draft(self,permissions=None):
         self.attachments=self.attachment_drafts.get(self.draft_key(),()) if self.workspace_selected else ()
@@ -213,6 +229,7 @@ class Workbench(Adw.ApplicationWindow):
         self.sandbox_dropdown.set_selected(SANDBOX_MODES.index(sandbox))
         self.approval_dropdown.set_selected(APPROVAL_POLICIES.index(approval))
         self.permissions_changed()
+        if self.models:self.restore_model_choice()
 
     def switch_thread(self,ident,migrate=False,permissions=None):
         if ident==self.thread_id:return
@@ -220,6 +237,7 @@ class Workbench(Adw.ApplicationWindow):
         self.save_draft()
         self.pending_steer=None
         self.session.select(ident)
+        self.foreground_usage=None
         self.reset_agent_activity()
         self.reset_transcript()
         self.clear_turn_reviews()
@@ -227,6 +245,7 @@ class Workbench(Adw.ApplicationWindow):
             self.drafts.move(old,self.draft_key())
             if old in self.attachment_drafts:self.attachment_drafts[self.draft_key()]=self.attachment_drafts.pop(old)
             if old in self.skill_drafts:self.skill_drafts[self.draft_key()]=self.skill_drafts.pop(old)
+            if old in self.draft_models:self.draft_models[self.draft_key()]=self.draft_models.pop(old)
         self.restore_draft(permissions)
         if hasattr(self,"integrations"):self.integrations.context_changed()
         if hasattr(self,"workflow"):self.workflow.context_changed()
@@ -247,6 +266,8 @@ class Workbench(Adw.ApplicationWindow):
         self.notifications_btn.add_css_class("flat")
         self.notifications_btn.set_tooltip_text("Desktop notifications enabled")
         head.pack_end(self.notifications_btn)
+        self.preferences_btn=button("",lambda *_:self.open_preferences(),"Open Settings (Ctrl+,)","preferences-system-symbolic")
+        self.preferences_btn.add_css_class("flat");head.pack_end(self.preferences_btn)
         head.pack_end(button("", self.open_docs, "Official Codex commands", "help-browser-symbolic"))
         self.right_toggle=Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic")
         self.right_toggle.set_tooltip_text("Toggle inspector drawer (Ctrl+Shift+B)")
@@ -541,6 +562,70 @@ class Workbench(Adw.ApplicationWindow):
             temp.replace(LAYOUT_STATE)
         except OSError:
             pass
+        if self.settings_window:self.settings_window.sync_layout()
+
+    def set_preferred_dimension(self,key,value):
+        if key=="terminal":
+            self.terminal_height=max(MIN_TERMINAL_HEIGHT,min(MAX_TERMINAL_HEIGHT,int(value)))
+            self.apply_terminal_height()
+        elif key in DEFAULT_SIDE_WIDTHS:
+            self.side_widths[key]=max(MIN_SIDE_WIDTHS[key],min(MAX_SIDE_WIDTHS[key],int(value)))
+            self.apply_side_widths()
+        self.save_layout()
+
+    def reset_layout(self):
+        self.side_widths=dict(DEFAULT_SIDE_WIDTHS)
+        self.terminal_height=DEFAULT_TERMINAL_HEIGHT
+        self.left_drawer.set_show_sidebar(True);self.right_drawer.set_show_sidebar(True)
+        self.set_terminal_visible(False);self.apply_side_widths();self.apply_terminal_height();self.save_layout()
+
+    def apply_theme(self):
+        scheme={"system":Adw.ColorScheme.DEFAULT,"light":Adw.ColorScheme.FORCE_LIGHT,"dark":Adw.ColorScheme.FORCE_DARK}
+        Adw.StyleManager.get_default().set_color_scheme(scheme[self.preferences["theme"]])
+
+    def refresh_theme_colors(self):
+        def visit(widget):
+            if isinstance(widget,Gtk.TextView):
+                buf=widget.get_buffer();refresh_markdown_palette(buf);refresh_diff_palette(buf)
+            child=widget.get_first_child()
+            while child:
+                visit(child);child=child.get_next_sibling()
+        for win in Gtk.Window.list_toplevels():
+            if win is self or win.get_application() is self.get_application() or win.get_transient_for() is self:visit(win)
+
+    def apply_shortcuts(self):
+        for name,accel in self.preferences["shortcuts"].items():
+            self.get_application().set_accels_for_action("app."+name,[accel])
+        for name,btn in (("toggle-workspaces",self.left_toggle),("toggle-inspector",self.right_toggle),
+                         ("toggle-terminal",self.terminal_toggle),("preferences",self.preferences_btn)):
+            btn.set_tooltip_text(SHORTCUTS[name][0]+" ("+shortcut_label(self.preferences["shortcuts"][name])+")")
+
+    def change_preferences(self,changes,reset=False):
+        if self.preferences_error and not reset:
+            self.set_status(self.preferences_error);return False
+        previous=self.preferences
+        candidate=preference_defaults() if reset else {**previous,**changes}
+        try:self.preferences=self.preferences_store.save(candidate)
+        except Exception:
+            self.preferences_error="Could not save preferences. Existing values retained; reopen if changed externally."
+            self.set_status(self.preferences_error);return False
+        self.preferences_error=""
+        self.apply_theme();self.apply_shortcuts()
+        if self.terminal_panel.term is not None:self.terminal_panel.term.set_scrollback_lines(self.preferences["scrollback"])
+        if any(previous[k]!=self.preferences[k] for k in ("model_mode","model_id","effort_mode","effort_id")):
+            for key in list(self.draft_models):
+                if key[1] is None and key!=self.draft_key() and not self.drafts.load(key).strip() and not self.attachment_drafts.get(key) and not self.skill_drafts.get(key):
+                    self.draft_models.pop(key,None)
+            if self.workspace_selected and not self.thread_id and not self.busy and not self.prompt_text().strip() and not self.attachments and not self.selected_skills:
+                self.apply_default_model();self.save_draft()
+        self.set_status("Preferences saved");self.update_controls();return True
+
+    def open_preferences(self,page="general"):
+        if self.settings_window is None:self.settings_window=SettingsWindow(self,VERSION)
+        self.settings_window.open(page)
+
+    def open_diagnostics(self):
+        self.open_preferences("diagnostics")
 
     def make_side_grip(self,key):
         grip=Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -734,6 +819,7 @@ class Workbench(Adw.ApplicationWindow):
         if hasattr(self,"agents"):self.agents.update_actions()
         if getattr(self,"worktree_window",None):self.worktree_window.update_actions()
         if self.setup_update:self.setup_update()
+        if self.settings_window:self.settings_window.update_live()
 
     def can_steer(self):
         return bool(self.ready and self.rpc and self.workspace_selected and self.thread_id and self.turn_id
@@ -1105,6 +1191,21 @@ class Workbench(Adw.ApplicationWindow):
         self.populate_efforts(effort,inherit_effort)
         self.update_controls()
 
+    def model_choice(self):
+        model=self.current_model()
+        return (model["id"] if model else None,self.current_effort())
+
+    def apply_default_model(self):
+        ident,effort,_=resolve_model(self.preferences,self.models)
+        self.apply_model(ident,effort,inherit_effort=effort is None)
+
+    def restore_model_choice(self):
+        choice=self.draft_models.get(self.draft_key()) or self.server_models.get(self.draft_key())
+        if choice is None:self.apply_default_model()
+        else:
+            ident,effort=choice
+            self.apply_model(ident,effort,inherit_effort=effort is None)
+
     def refresh_models(self):
         if not self.ready:return
         entries=[]
@@ -1114,11 +1215,16 @@ class Workbench(Adw.ApplicationWindow):
             if cursor and len(entries)<500:
                 self.request("model/list",{"limit":100,"includeHidden":False,"cursor":cursor},page)
                 return
+            prior=self.model_choice() if self.models else None
             self.models=normalize_models(entries)
             self.updating_picker=True
             self.model_dropdown.set_model(Gtk.StringList.new(["Session default"]+[m["label"] for m in self.models]))
             self.updating_picker=False
-            self.apply_model(preferred_model(self.models))
+            if prior is None:self.restore_model_choice()
+            elif prior[0] is None or any(m["id"]==prior[0] for m in self.models):
+                self.apply_model(*prior,inherit_effort=prior[1] is None)
+            elif self.thread_id:self.apply_model(None,None,inherit_effort=True)
+            else:self.apply_default_model()
             self.log("Model catalog loaded: "+str(len(self.models))+" available models")
         self.request("model/list",{"limit":100,"includeHidden":False},page)
 
@@ -1493,7 +1599,7 @@ class Workbench(Adw.ApplicationWindow):
                 authenticated=False
                 error=True
             def done():
-                if generation!=self.auth_generation:return False
+                if self.closing or generation!=self.auth_generation:return False
                 self.auth_state="authenticated" if authenticated else ("error" if error else "signed_out")
                 if self.ready:
                     self.set_status("Connected · authenticated with Codex")
@@ -1580,7 +1686,7 @@ class Workbench(Adw.ApplicationWindow):
                 self.project_list.select_row(self.project_list.get_row_at_index(self.projects.index(self.project)))
             return
         self.save_draft()
-        self.project=row.path;self.workspace_selected=True;self.session.select(None)
+        self.project=row.path;self.workspace_selected=True;self.session.select(None);self.foreground_usage=None
         self.reset_agent_activity()
         self.pending_submission=None;self.pending_steer=None
         self.restore_draft()
@@ -1665,6 +1771,8 @@ class Workbench(Adw.ApplicationWindow):
         record=self.pending.pop(ident,None)
         if record:
             record.timeout=0
+            health=getattr(self.rpc,"health",None)
+            if health:health.timeout(ident)
             self.request_failed(record,"No response received. Delivery may be uncertain; no automatic retry.","timeout")
         return False
 
@@ -1726,6 +1834,8 @@ class Workbench(Adw.ApplicationWindow):
         if self.pending_steer:
             self.pending_steer=None
             self.say("Workbench","Steering delivery was uncertain. The draft and attachments were preserved; check the conversation before resending.")
+        health=getattr(self.rpc,"health",None)
+        if health:self.last_transport_health=health.snapshot()
         self.ready=False;self.rpc=None;self.cancel_pending();self.history.cancel()
         self.integrations.disconnected()
         self.workflow.disconnected()
@@ -1733,6 +1843,7 @@ class Workbench(Adw.ApplicationWindow):
         previous=self.thread_id
         self.session.disconnected()
         if previous!=self.thread_id:
+            self.foreground_usage=None
             self.reset_agent_activity()
             self.restore_draft();self.reset_transcript()
             self.say("Workbench","Connection lost while opening this conversation. Reconnect to restore its history.")
@@ -1910,6 +2021,7 @@ class Workbench(Adw.ApplicationWindow):
 
     def new_session(self,*_,after=None):
         if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
+        choice=self.model_choice() if not self.thread_id or after else resolve_model(self.preferences,self.models)[:2]
         self.session.begin_operation("start");self.update_controls()
         sandbox,approval=self.permission_selection()
         def done(result):
@@ -1917,6 +2029,7 @@ class Workbench(Adw.ApplicationWindow):
             if Path(thread.get("cwd") or self.project).resolve()!=Path(self.project).resolve():
                 raise RuntimeError("Server returned a different workspace")
             self.switch_thread(ident,migrate=after is not None,permissions=(sandbox,approval))
+            self.apply_model(*choice,inherit_effort=choice[1] is None)
             self.session.end_operation()
             self.reset_transcript()
             self.say("New session","Sandbox: "+sandbox+" · approvals: "+approval+". Send a message to begin.")
@@ -1924,13 +2037,13 @@ class Workbench(Adw.ApplicationWindow):
             self.update_controls();self.refresh_sessions()
             if after:after()
         params={"cwd":str(self.project),"sandbox":sandbox,"approvalPolicy":approval}
-        selected=self.selection_options()
-        if "model" in selected:params["model"]=selected["model"]
+        if choice[0]:params["model"]=choice[0]
         self.request("thread/start",params,done,lambda _:self.session.end_operation())
 
     def open_workflow_session(self,draft=None,review=None):
         if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
         source=self.draft_key()
+        choice=resolve_model(self.preferences,self.models)[:2]
         self.session.begin_operation("start");self.update_controls()
         def done(result):
             thread=result.get("thread") or {};ident=thread.get("id")
@@ -1946,6 +2059,7 @@ class Workbench(Adw.ApplicationWindow):
             if self.drafts.load((source[0],ident)) or self.attachment_drafts.get((source[0],ident)) or self.skill_drafts.get((source[0],ident)):
                 raise ValueError("Destination has an existing draft. No turn sent.")
             self.switch_thread(ident,permissions=("read-only","never"))
+            self.apply_model(*choice,inherit_effort=choice[1] is None)
             self.session.end_operation()
             self.say("New session","Read-only · never ask. "+("Review conversation." if review else "Handover draft prepared; review it before sending."))
             self.history_view_context=self.draft_key()
@@ -1958,8 +2072,7 @@ class Workbench(Adw.ApplicationWindow):
                 target,title=review
                 self.start_native_review(target,title,source[1])
         params={"cwd":source[0],"sandbox":"read-only","approvalPolicy":"never"}
-        selected=self.selection_options()
-        if "model" in selected:params["model"]=selected["model"]
+        if choice[0]:params["model"]=choice[0]
         self.request("thread/start",params,done,lambda _:self.session.end_operation())
 
     def start_native_review(self,target,title,source):
@@ -2009,6 +2122,7 @@ class Workbench(Adw.ApplicationWindow):
 
     def open_thread(self,ident,recover=False):
         if self.session.operation:return
+        self.save_draft()
         self.session.begin_operation("reconcile" if recover else "resume",ident)
         self.deferred_events.clear()
         self.update_controls()
@@ -2042,7 +2156,8 @@ class Workbench(Adw.ApplicationWindow):
             self.prepare_history(result.get("turnsBackwardsCursor"),catchup=preserve)
             model_id=result.get("model") or thread.get("model")
             effort=result.get("reasoningEffort") or thread.get("reasoningEffort")
-            self.apply_model(model_id,effort,inherit_effort=not bool(effort))
+            self.server_models[self.draft_key()]=(model_id,effort)
+            if self.models:self.restore_model_choice()
             # Older servers may still return inline turns despite excludeTurns.
             if thread.get("turns"):
                 turns=list(reversed(thread["turns"]))
@@ -2315,6 +2430,12 @@ class Workbench(Adw.ApplicationWindow):
             return False
         if p.get("turnId") and (p["turnId"] in self.session.finished or
                                (self.turn_id and p["turnId"]!=self.turn_id)):return False
+        if method=="thread/tokenUsage/updated":
+            if p.get("threadId")==self.thread_id and self.turn_id and p.get("turnId")==self.turn_id:
+                usage=token_usage(p)
+                if usage is not None:self.foreground_usage=usage
+                if self.settings_window:self.settings_window.update_live()
+            return False
         self.observe_agent_event(method,p)
         if method=="turn/started":
             if p.get("threadId")==self.thread_id and self.thread_id:self.turn_started(p.get("turn",{}))
@@ -2490,6 +2611,8 @@ class Workbench(Adw.ApplicationWindow):
 
     def quit_client(self,*_):
         self.closing=True;self.cancel_pending();self.history.cancel();self.transport_generation+=1
+        if self.settings_window:self.settings_window.close()
+        if self.theme_signal:Adw.StyleManager.get_default().disconnect(self.theme_signal);self.theme_signal=0
         self.integrations.close()
         self.workflow.close()
         self.agents.close()
@@ -2516,9 +2639,6 @@ class Application(Adw.Application):
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),provider,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         window=Workbench(self);window.present()
         if not window.workspace_selected and not self.smoke:window.open_wizard()
-        action=Gio.SimpleAction.new("reference",None)
-        action.connect("activate",lambda *_:window.open_reference())
-        self.add_action(action);self.set_accels_for_action("app.reference",["<Control>k"])
         for name,show_requests in (("open-workbench",False),("show-requests",True)):
             action=Gio.SimpleAction.new(name,None)
             def open_window(*_,show=show_requests):
@@ -2529,15 +2649,18 @@ class Application(Adw.Application):
                     active.present()
                     if show:active.open_requests()
             action.connect("activate",open_window);self.add_action(action)
-        for name,shortcut,callback in (
-            ("toggle-workspaces","<Control>b",window.toggle_workspace_drawer),
-            ("toggle-inspector","<Control><Shift>b",window.toggle_inspector_drawer),
-            ("toggle-terminal","<Control>grave",window.toggle_terminal_drawer),
+        for name,callback in (
+            ("toggle-workspaces",window.toggle_workspace_drawer),
+            ("toggle-inspector",window.toggle_inspector_drawer),
+            ("toggle-terminal",window.toggle_terminal_drawer),
+            ("reference",window.open_reference),
+            ("preferences",window.open_preferences),
+            ("diagnostics",window.open_diagnostics),
         ):
             action=Gio.SimpleAction.new(name,None)
             action.connect("activate",lambda *_,cb=callback:cb())
             self.add_action(action)
-            self.set_accels_for_action("app."+name,[shortcut])
+        window.apply_shortcuts()
         if self.smoke:
             window.open_wizard()
             GLib.timeout_add(1200,lambda:(print("GUI smoke PASS",flush=True),self.quit(),False)[2])

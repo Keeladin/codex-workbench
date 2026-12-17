@@ -109,12 +109,18 @@ def configure_markdown(buffer):
     buffer.create_tag("md_link_url",scale=0.88)
     buffer.create_tag("md_rule",scale=0.85)
     buffer.create_tag("md_table",family="monospace",scale=0.94)
+    refresh_markdown_palette(buffer,True)
+
+def refresh_markdown_palette(buffer,create=False):
     from gi.repository import Adw
     dark=Adw.StyleManager.get_default().get_dark()
     palette={"syntax_comment":("#96a1af","#626c76"),"syntax_keyword":("#c6a3ff","#7149a3"),
              "syntax_string":("#87d99c","#196b39"),"syntax_number":("#f0be85","#995912"),
              "syntax_function":("#8fc2ff","#235db1"),"syntax_operator":("#e0a0b9","#9a315b")}
-    for name,(night,day) in palette.items():buffer.create_tag(name,foreground=night if dark else day)
+    for name,(night,day) in palette.items():
+        tag=buffer.get_tag_table().lookup(name)
+        if tag:tag.set_property("foreground",night if dark else day)
+        elif create:buffer.create_tag(name,foreground=night if dark else day)
 
 def syntax_runs(text,language):
     """Use local Pygments lexers only; preserve exact displayed source."""

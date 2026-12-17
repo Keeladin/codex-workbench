@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
+from transport_health import TransportHealth
 
 DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "codex-workbench"
 CLI_PREFIX = DATA / "cli"
@@ -26,6 +27,7 @@ class Rpc:
         self.proc = subprocess.Popen([executable, "app-server"], cwd=cwd,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        self.health = TransportHealth()
         self.ids = itertools.count(1)
         self.lock = threading.Lock()
         self.on_message, self.on_exit = on_message, on_exit
@@ -39,6 +41,7 @@ class Rpc:
                 except ValueError:
                     continue
                 if isinstance(msg, dict):
+                    if isinstance(msg.get("id"),(int,str)) and "method" not in msg:self.health.response(msg["id"],"error" in msg)
                     self.on_message(msg)
         finally:
             self.on_exit()
@@ -52,7 +55,10 @@ class Rpc:
 
     def request(self, method, params=None):
         ident = next(self.ids)
-        self.send({"id": ident, "method": method, "params": params or {}})
+        self.health.request(ident)
+        try:self.send({"id": ident, "method": method, "params": params or {}})
+        except Exception:
+            self.health.delivery_failed(ident);raise
         return ident
 
     def notify(self, method):

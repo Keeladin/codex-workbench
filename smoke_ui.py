@@ -22,7 +22,7 @@ def names(buf):
 def main():
     with tempfile.TemporaryDirectory() as directory:
         root=Path(directory);projects=root/"projects";projects.mkdir()
-        w.PROJECTS=projects;w.STATE=root/"workspaces.json";w.LAYOUT_STATE=root/"layout.json";w.WORKFLOW_STATE=root/"workflow";w.AGENT_STATE=root/"agents"
+        w.PROJECTS=projects;w.STATE=root/"workspaces.json";w.LAYOUT_STATE=root/"layout.json";w.WORKFLOW_STATE=root/"workflow";w.AGENT_STATE=root/"agents";w.PREFERENCES_STATE=root/"preferences.json"
         w.Workbench.check_cli=lambda *a,**k:None
         import git_repository as auth_test
         auth_test.github_auth_status=lambda *_:("authenticated","fixture-user")
@@ -307,6 +307,10 @@ def main():
         assert rpc.calls[-1][1]=="turn/start" and win.busy and win.prompt_text()=="/home/jaco/project inspect"
         result("turn/start",{"turn":{"id":"turn-1","status":"inProgress"}})
         assert win.turn_id=="turn-1" and win.busy and win.stop_btn.get_sensitive() and win.prompt_text()==""
+        notification("thread/tokenUsage/updated",{"turnId":"turn-1","tokenUsage":{"total":{"totalTokens":75,"outputTokens":20}}})
+        assert win.foreground_usage=={"totalTokens":75,"outputTokens":20}
+        notification("thread/tokenUsage/updated",{"turnId":"other-turn","tokenUsage":{"total":{"totalTokens":999}}})
+        assert win.foreground_usage["totalTokens"]==75
         win.refresh_sessions();error("thread/list")
         assert win.busy and win.turn_id=="turn-1" and win.stop_btn.get_sensitive() and not win.project_list.get_sensitive()
         win.open_workspace_path(sub);assert win.project==project
@@ -994,8 +998,57 @@ def main():
         wait_for(lambda:win.terminal_panel.pid is None)
         win.set_terminal_visible(False)
         print("PASS native terminal, workspace cwd, collapse/reopen and shell lifetime",flush=True)
+        # Actual native Settings widgets; isolate CLI probes from live login and user files.
+        import settings_ui as settings_fixture
+        settings_fixture.probe_version=lambda exe:"1.2.3" if exe else "Not installed"
+        settings_fixture.probe_auth=lambda exe:"Authenticated" if exe else "Not installed"
+        win.models=w.normalize_models([
+            {"model":"fixture-default","displayName":"Default fixture","isDefault":True,"defaultReasoningEffort":"medium",
+             "supportedReasoningEfforts":[{"reasoningEffort":"medium"}]},
+            {"model":"fixture-secondary","displayName":"Second fixture","defaultReasoningEffort":"low",
+             "supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]}])
+        win.model_dropdown.set_model(Gtk.StringList.new(["Session default"]+[m["label"] for m in win.models]))
+        win.apply_model("fixture-default","medium");win.save_draft()
+        original_choice=win.model_choice();original_draft=win.prompt_text();original_permission=win.permission_selection()
+        settings=w.SettingsWindow(win,w.VERSION);win.settings_window=settings
+        settings.theme.set_selected(2)
+        assert win.preferences["theme"]=="dark" and Adw.StyleManager.get_default().get_dark()
+        settings.theme.set_selected(1);assert not Adw.StyleManager.get_default().get_dark()
+        settings.auto_connect.set_active(False)
+        settings.scrollback.set_selected(2)
+        assert win.terminal_panel.term.get_scrollback_lines()==10000
+        settings.model.set_selected(3);settings.effort.set_selected(3)
+        assert win.preferences["model_id"]=="fixture-secondary" and win.preferences["effort_id"]=="high"
+        assert win.model_choice()==original_choice and win.prompt_text()==original_draft and win.permission_selection()==original_permission
+        settings.apply_default.emit("clicked")
+        assert win.model_choice()==("fixture-secondary","high") and win.prompt_text()==original_draft
+        settings.shortcuts["preferences"].set_selected(1)
+        assert win.preferences["shortcuts"]["preferences"]=="<Control><Alt>p"
+        assert app.get_accels_for_action("app.preferences")
+        settings.width_left.set_value(375);assert win.side_widths["workspaces"]==375
+        settings.width_left.set_value(360)
+        assert settings.width_left.get_value_as_int()==360
+        settings.set_visible_page_name("diagnostics")
+        settings.page_active=lambda:not settings.closed
+        settings.update_live();settings.sample_tick()
+        wait_for(lambda:settings.check_context==settings.context() and settings.resources is not None)
+        assert settings.workspace_result["git"]=="Repository root"
+        assert settings.resources["ui"]["rss"]>0
+        settings.probe_connection()
+        assert rpc.calls[-1][1]=="thread/list" and rpc.calls[-1][2]=={"cwd":str(project),"limit":1,"archived":False}
+        result("thread/list",{"data":[{"id":"private-fixture-session","preview":"private-fixture-message"}]})
+        assert "Responded" in settings.probe_result
+        report=settings.report_text()
+        assert str(project) not in report and "private-fixture" not in report and "Workbench: 0.7.0" in report
+        # Closing invalidates diagnostic callbacks and leaves the parent's conversation intact.
+        settings.close_window();settings.destroy()
+        assert win.settings_window is None and not settings.timer
+        assert win.preferences_store.path.stat().st_mode & 0o777 == 0o600
+        print("PASS native Settings controls, draft-safe model defaults, theme, scrollback, shortcuts, read-only checks and sanitized support report",flush=True)
         win.quit_client();win.destroy()
         restored=w.Workbench(app)
+        assert restored.preferences["theme"]=="light" and restored.preferences["auto_connect"] is False
+        assert restored.preferences["effort_id"]=="high" and restored.terminal_panel.term.get_scrollback_lines()==10000
         assert restored.terminal_height==340 and restored.terminal_panel.body_height==340
         assert restored.side_widths=={"workspaces":360,"inspector":460}
         assert not restored.terminal_drawer.get_visible()

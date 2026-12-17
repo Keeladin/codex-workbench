@@ -116,8 +116,11 @@ stream_max_retries = 0
                     notifications.append(message)
                 raise TimeoutError(method)
             try:
-                request("initialize",{"clientInfo":{"name":"workbench_offline_test","version":"0.6.0"},"capabilities":{"experimentalApi":True,"requestAttestation":False}})
+                request("initialize",{"clientInfo":{"name":"workbench_offline_test","version":"0.7.0"},"capabilities":{"experimentalApi":True,"requestAttestation":False}})
                 send({"method":"initialized","params":{}})
+                probe=request("thread/list",{"cwd":str(project),"limit":1,"archived":False})
+                assert isinstance(probe.get("data"),list) and len(probe["data"])<=1
+                print("PASS installed app-server read-only scoped diagnostics probe",flush=True)
                 from integrations_model import config_view,write_params,skills_view,runtime_servers
                 def view():
                     return config_view(request("config/read",{"cwd":str(project),"includeLayers":True}))

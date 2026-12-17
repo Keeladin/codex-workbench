@@ -39,14 +39,17 @@ def text_view():
 def clear_list(widget):
     while (child:=widget.get_first_child()):widget.remove(child)
 
+def refresh_diff_palette(buf,create=False):
+    dark=Adw.StyleManager.get_default().get_dark()
+    for name,night,day in (("added","#70dca3","#17663d"),("deleted","#ff8e9b","#ad2134"),("hunk","#91bafa","#215bb2")):
+        tag=buf.get_tag_table().lookup(name)
+        if tag:tag.set_property("foreground",night if dark else day)
+        elif create:buf.create_tag(name,foreground=night if dark else day,**({"weight":600} if name=="hunk" else {}))
+
 def apply_diff(view,text):
     buf=view.get_buffer()
-    if not buf.get_tag_table().lookup("added"):
-        dark=Adw.StyleManager.get_default().get_dark()
-        buf.create_tag("added",foreground="#70dca3" if dark else "#17663d")
-        buf.create_tag("deleted",foreground="#ff8e9b" if dark else "#ad2134")
-        buf.create_tag("hunk",foreground="#91bafa" if dark else "#215bb2",weight=600)
-        buf.create_tag("header",weight=700)
+    refresh_diff_palette(buf,True)
+    if not buf.get_tag_table().lookup("header"):buf.create_tag("header",weight=700)
     buf.set_text("")
     for line in text.splitlines(keepends=True):
         tag="header" if line.startswith(("diff --git ","index ","--- ","+++ ","rename ","new file ","deleted file ")) else "hunk" if line.startswith("@@") else "added" if line.startswith("+") else "deleted" if line.startswith("-") else None

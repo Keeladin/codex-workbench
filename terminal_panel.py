@@ -55,7 +55,7 @@ class TerminalPanel(Gtk.Box):
         self.term=None
         if Vte:
             self.term=Vte.Terminal()
-            self.term.set_scrollback_lines(5000)
+            self.term.set_scrollback_lines(getattr(owner,"preferences",{}).get("scrollback",5000))
             self.term.set_mouse_autohide(True)
             self.term.set_vexpand(True);self.term.set_hexpand(True)
             self.term.connect("child-exited",self.exited)
