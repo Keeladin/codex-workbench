@@ -175,6 +175,14 @@ stream_max_retries = 0
                     controller.hydrate({**resumed,"turns":[current]})
                 assert controller.busy and controller.turn_id==turn["id"], "Active resume failed"
                 print("PASS installed app-server active resume and exact turn identity",flush=True)
+                policy=verified_resume_policy(resume,project)
+                controller.verify_policy(policy)
+                assert controller.bound_policy==(turn["id"],policy) and controller.execution.can_interact
+                controller.verify_policy(verified_resume_policy({**resume,"approvalPolicy":"on-request"},project))
+                assert controller.execution.can_stop and not controller.execution.can_interact
+                controller.verify_policy(policy)
+                assert controller.execution.can_interact
+                print("PASS installed app-server policy binding with simulated drift and exact recovery",flush=True)
                 # Steering has an exact-turn precondition and cannot create a new turn.
                 try:
                     request("turn/steer",{"threadId":ident,"expectedTurnId":"not-active","input":[{"type":"text","text":"Offline stale steering","text_elements":[]}]})

@@ -12,7 +12,36 @@ from workflow_model import (WorkflowStore, record, active_task, link_task, revie
                             checkpoint, add_checkpoint, report_text)
 
 
-def replay_interrupts(directory, *, reopen):
+def resume_checkpoint(owner, terminal, newer):
+    """Run the actual resume and newest-first verification callbacks."""
+    from types import MethodType
+    from workbench import Workbench
+    owner.turn_id=None
+    owner.approvals={};owner.questions={};owner.pending_submission=None
+    owner.deferred_events=[];owner.launch_events=[];owner.server_models={};owner.models=[]
+    owner.ready=True;owner.project=Path(owner.workflow.store.workspace)
+    owner.hold_foreground=MethodType(Workbench.hold_foreground,owner)
+    owner.unresolved_requests=lambda events:iter(events)
+    listed=[dict(id=f"offline-{i}",status="completed") for i in range(newer)]+[terminal]
+    pages=[]
+    def request(method,params,done,failed):
+        if method=="thread/resume":
+            done({"thread":{"id":owner.thread_id,"cwd":str(owner.project),"status":{"type":"idle"}}})
+            return
+        assert method=="thread/turns/list" and params["sortDirection"]=="desc"
+        start=int(params.get("cursor",0));stop=start+params["limit"]
+        pages.append(start)
+        done({"data":listed[start:stop],"nextCursor":str(stop) if stop<len(listed) else None})
+    owner.request=request
+    Workbench.open_thread(owner,owner.thread_id)
+    assert not owner.session.busy
+    if newer>=12 and pages:assert pages==[0,12,0]
+    # Rendering the same earlier page again must not recreate a retired capture.
+    owner.workflow.observe_history(listed)
+    owner.workflow.observe_history([terminal])
+
+
+def replay_interrupts(directory, *, reopen, newer=0, delivery="duplicate"):
     """Exercise the real handlers with disposable storage and no display or CLI."""
     from types import MethodType
     from unittest.mock import Mock
@@ -41,15 +70,15 @@ def replay_interrupts(directory, *, reopen):
             turn={"id":owner.turn_id,"status":"inProgress"}
             terminal=dict(turn,status="failed")
             if reopen:
-                session.hydrate({"id":thread,"status":{"type":"idle"},"turns":[terminal]})
-                panel.observe_history([terminal]);panel.observe_history([terminal])
+                resume_checkpoint(owner,terminal,newer)
             else:
                 task=record(title="Test",notes="",thread=thread,status="In progress")
                 panel.mutate(lambda board:board["tasks"].append(task))
                 session.begin_turn();session.observe_started(turn);panel.turn_started(turn)
                 Workbench.stop_turn(owner)
-                owner.complete_turn(terminal)
-                owner.complete_turn(dict(turn,status="completed") if conflict else terminal)
+                if conflict or acknowledged or delivery!="lost":owner.complete_turn(terminal)
+                if conflict or acknowledged or delivery=="duplicate":
+                    owner.complete_turn(dict(turn,status="completed") if conflict else terminal)
                 if acknowledged:owner.request.call_args.args[2]({})
             results.append([bool(active_task(panel.board,thread)),bool(panel.pending_task(turn["id"])),
                             sum(c["thread"]==thread for c in panel.board["checkpoints"])])
@@ -101,20 +130,35 @@ class WorkflowTests(unittest.TestCase):
                 store.save(board)
                 with self.assertRaisesRegex(ValueError,"verification identities"):store.load()
 
+    def replay_in_process(self,directory,**options):
+        script=("import json,sys; from test_workflow import replay_interrupts; "
+                "print(json.dumps(replay_interrupts(sys.argv[1],**json.loads(sys.argv[2]))))")
+        output=subprocess.check_output([sys.executable,"-c",script,directory,json.dumps(options)],
+                                       cwd=Path(__file__).resolve().parent,text=True,timeout=15)
+        return json.loads(output)
+
     def test_disputed_capture_stays_retired_in_fresh_process(self):
         with tempfile.TemporaryDirectory() as d:
             # Rows are matching outcomes before/after the interrupt reply,
             # then conflicting outcomes before/after. All use the same turn ID
             # on different conversations. No Recheck occurs before reopening.
-            def run(phase):
-                probe=("import json,sys; from test_workflow import replay_interrupts; "
-                       "print(json.dumps(replay_interrupts(sys.argv[1],reopen=sys.argv[2]=='read')))")
-                output=subprocess.check_output([sys.executable,"-c",probe,d,phase],
-                                               cwd=Path(__file__).resolve().parent,text=True,timeout=15)
-                return json.loads(output)
             # Each result is [task still linked, pending checkpoint, saved count].
-            self.assertEqual(run("write"),[[True,True,0],[True,False,1],[True,False,0],[True,False,0]])
-            self.assertEqual(run("read"),[[True,False,1],[True,False,1],[True,False,0],[True,False,0]])
+            self.assertEqual(self.replay_in_process(d,reopen=False),
+                             [[True,True,0],[True,False,1],[True,False,0],[True,False,0]])
+            self.assertEqual(self.replay_in_process(d,reopen=True),
+                             [[True,False,1],[True,False,1],[True,False,0],[True,False,0]])
+
+    def test_newer_work_during_shutdown_retires_only_pending_checkpoint(self):
+        for delivery,newer in (("single",1),("lost",13),("lost",0)):
+            with self.subTest(delivery=delivery,newer=newer),tempfile.TemporaryDirectory() as d:
+                before=self.replay_in_process(d,reopen=False,delivery=delivery)
+                self.assertEqual(before[0],[True,True,0])
+                after=self.replay_in_process(d,reopen=True,newer=newer)
+                self.assertEqual(after[0],[True,False,int(not newer)])
+                self.assertEqual(after[1:],before[1:])
+                # Reopening yet again, without the competing history, cannot
+                # resurrect a pending checkpoint removed from disk.
+                self.assertEqual(self.replay_in_process(d,reopen=True),after)
 
     def test_task_link_exclusive_and_status(self):
         board={"tasks":[record(title="First",notes="",status="To do",thread=""),record(title="Second",notes="",status="Blocked",thread="")]}

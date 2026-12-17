@@ -83,6 +83,7 @@ class SessionController:
         self.assignment_turn = None
         self.provisional_turn = None
         self.required_policy = None
+        self.bound_policy = None
         self.lost_launch = False
         self.runtime_status = "unknown"
         self.fresh_unsent = False
@@ -141,6 +142,7 @@ class SessionController:
         self.assignment_turn = None
         self.provisional_turn = None
         self.required_policy = None
+        self.bound_policy = None
         self.lost_launch = False
         self.runtime_status = "unknown"
         self.fresh_unsent = False
@@ -197,6 +199,7 @@ class SessionController:
         self.phase = "starting"
         self.assignment_turn = self.provisional_turn = None
         self.required_policy = None
+        self.bound_policy = None
         self.runtime_status = "unknown"
         first=self.fresh_unsent or self.rejected_first
         self.observe_activity()
@@ -246,7 +249,7 @@ class SessionController:
         head=history.turns[0]
         return "verified",head if head["status"] in TERMINAL else turn
 
-    def acknowledge_submission(self,generation,turn,events=()):
+    def acknowledge_submission(self,generation,turn,events=(),*,policy=None):
         """Only a scoped RPC result can own input. Inspect the entire batch first."""
         if (generation!=self.generation or not self.awaiting_launch or self.verification_required
                 or self.unbound_activity or self.operation is not None):
@@ -260,7 +263,25 @@ class SessionController:
             return False
         self.awaiting_launch=False
         self.assignment_turn=turn["id"]
+        if policy is not None:self.bound_policy=(turn["id"],policy)
         return True
+
+    def verify_policy(self,actual):
+        """Pin authority to the turn, independently of its pending decisions."""
+        self.required_policy=None
+        if not self.turn_id:
+            if not self.busy:self.bound_policy=None
+            return
+        if self.turn_id in self.excluded_turns:return
+        if self.bound_policy and self.bound_policy[0]==self.turn_id:
+            original=self.bound_policy[1]
+            if actual!=original or actual[0]=="unknown":self.required_policy=original
+        elif actual[0]=="unknown":
+            self.required_policy=actual
+        else:
+            # A conversation first opened mid-turn has no local launch reply.
+            # Pin the first verified policy for subsequent same-turn checks.
+            self.bound_policy=(self.turn_id,actual)
 
     def guard_assignment(self,ident):
         """Suspend authority while preserving a known assignment for verification."""
@@ -406,6 +427,7 @@ class SessionController:
         self.phase = "failed" if turn["status"] == "failed" else "idle"
         self.turn_id = self.assignment_turn = None
         self.required_policy = None
+        self.bound_policy = None
         self.active_hint = False
         return True
 

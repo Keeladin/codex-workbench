@@ -143,6 +143,17 @@ class ResolvedRequests:
         if thread and valid_id(ident):
             self.keys.add((thread, turn, ident))
 
+    def reply_once(self, rpc, ident, params, payload=None):
+        """Reserve a response before sending. A send error can mean delivery was uncertain."""
+        if self.matches(ident, params):
+            return False
+        self.keys.add((params.get("threadId"), params.get("turnId"), ident))
+        if payload is None:
+            rpc.reject(ident)
+        else:
+            rpc.respond(ident, payload)
+        return True
+
     def matches(self, ident, params):
         thread, turn = params.get("threadId"), params.get("turnId")
         # The server may omit turnId. Request IDs then apply within this

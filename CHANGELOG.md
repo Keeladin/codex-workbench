@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.11 — 2026-12-17
+
+- Invalidate old file approval buttons as soon as a revised patch arrives. Require a complete matching preview after recovery for foreground sessions and background agents.
+- Bind sandbox and approval permissions to each acknowledged turn. Keep only Stop and Recheck available when recovered permissions differ, including when the last decision has already been resolved.
+- Check the newest turn before saving a pending checkpoint after restart. Keep the task linked if newer work finished while Workbench was closed.
+- Record each reply before sending it. Replaying a rejected approval or question on the same connection cannot reopen it or send a second response.
+
 ## 1.0.10 — 2026-12-17
 
 - Retire disputed foreground checkpoints as soon as completion reports conflict. Keep the task linked and prevent reopening the conversation from recreating the checkpoint.

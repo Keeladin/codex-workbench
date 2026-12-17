@@ -7,7 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 from backend import Rpc
 from execution_evidence import ResolvedRequests,unresolved_events
 from rpc_protocol import parse_frame,encode_frame,ProtocolError
@@ -150,6 +150,50 @@ class SecurityTests(unittest.TestCase):
                     for _ in range(2):
                         self.assertEqual(list(unresolved_events([request],resolutions=connection)),[])
                     self.assertEqual(list(unresolved_events([request],resolutions=ResolvedRequests())),[request])
+
+    def test_reply_reserved_before_send_and_scoped_to_connection(self):
+        params={"threadId":"thread","turnId":"turn","command":"private"}
+        for payload in (None,{"decision":"decline"},{"permissions":{},"scope":"turn"},{"answers":{"q":"private"}}):
+            with self.subTest(payload=payload):
+                connection=ResolvedRequests();rpc=Mock()
+                def uncertain(*args):
+                    self.assertTrue(connection.matches(17,params))
+                    self.assertFalse(connection.reply_once(rpc,17,params))
+                    raise OSError("uncertain")
+                target=rpc.reject if payload is None else rpc.respond
+                target.side_effect=uncertain
+                with self.assertRaises(OSError):connection.reply_once(rpc,17,params,payload)
+                target.side_effect=None
+                self.assertFalse(connection.reply_once(rpc,17,params,payload))
+                self.assertEqual(len(rpc.mock_calls),1)
+                self.assertEqual(connection.keys,{("thread","turn",17)})
+                self.assertFalse(connection.matches(17,{**params,"threadId":"other"}))
+                self.assertFalse(connection.matches(17,{**params,"turnId":"other"}))
+                self.assertTrue(ResolvedRequests().reply_once(rpc,17,params,payload))
+
+    def test_failed_recheck_rejects_each_new_request_only_once(self):
+        from workbench import Workbench,SessionController
+        class Fixture:
+            known_request=Workbench.known_request
+            unresolved_requests=Workbench.unresolved_requests
+        scope={"threadId":"thread","turnId":"turn"}
+        methods=(COMMAND_APPROVAL,FILE_APPROVAL,"item/tool/requestUserInput","item/permissions/requestApproval")
+        batch=[{"id":i,"method":m,"params":scope} for i,m in enumerate(methods)]
+        owner=Fixture();owner.thread_id="thread";owner.session=SessionController()
+        owner.session.select("thread")
+        owner.resolved_requests=ResolvedRequests()
+        owner.rpc=Mock();owner.log=Mock()
+        owner.approvals={11:scope};owner.questions={}
+        owner.resolved_requests.remember({**scope,"requestId":12})
+        for attempt in range(2):
+            owner.deferred_events=batch*2+[dict(batch[0],id=11),dict(batch[0],id=12)]
+            Workbench.reject_deferred_requests(owner)
+            self.assertFalse(owner.deferred_events)
+            self.assertEqual(owner.session.evidence.requests,{"turn"})
+            self.assertEqual(list(owner.unresolved_requests(batch)),[])
+            for msg in batch:Workbench.handle_server_request(owner,msg)
+        self.assertEqual(owner.rpc.mock_calls,[call.reject(i) for i in range(len(batch))])
+        self.assertEqual(owner.approvals,{11:scope})
 
     def test_request_resolution_scope(self):
         scope={"threadId":"first","turnId":"turn"}

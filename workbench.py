@@ -64,7 +64,7 @@ from qol_ui import accessible, name_controls, icon_button, ConversationFind, Act
 from settings_ui import SettingsWindow, shortcut_label
 from diagnostics_model import token_usage
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
-    COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview, verified_resume_policy)
+    COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview, verified_resume_policy, FilePreviews)
 
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
 MIN_SIDE_WIDTHS = {"workspaces":245,"inspector":300}
@@ -212,9 +212,9 @@ class Workbench(Adw.ApplicationWindow):
         self.efforts=[]
         self.updating_picker=False
         self.approvals={}
-        self.reviewed_request_ids=set()
         self.resolved_requests=ResolvedRequests()
         self.review_items={}
+        self.file_previews=FilePreviews()
         self.active_approval_policy="never"
         self.active_sandbox_mode="read-only"
         self.session_data = []
@@ -1088,7 +1088,9 @@ class Workbench(Adw.ApplicationWindow):
         self.stop_btn.set_tooltip_text("Interrupt current turn" if self.session.execution.can_stop else "Waiting for server to confirm the turn identity")
         self.prompt.set_editable(self.pending_steer is None and self.session.phase!="starting" and self.session.operation not in ("start","resume","reconcile","snapshot"))
         if hasattr(self,"reconnect_btn"):
-            uncertain=self.session.phase in ("uncertain","archived") or self.session.required_policy is not None
+            uncertain=(self.session.phase in ("uncertain","archived") or self.session.required_policy is not None
+                       or any(r["method"]==FILE_APPROVAL and not self.file_previews.available(r["params"])
+                              for r in self.approvals.values()))
             self.reconnect_btn.set_label("Recheck session" if self.ready else "Reconnect")
             self.reconnect_btn.set_visible((uncertain and self.ready) or (not self.ready and self.rpc is None and self.workspace_selected))
             self.reconnect_btn.set_sensitive(self.session.operation is None and not self.session.evidence.interrupt
@@ -1239,6 +1241,17 @@ class Workbench(Adw.ApplicationWindow):
         self.approval_dropdown.set_selected(0)
         self.permissions_changed()
 
+    def refresh_file_reviews(self,key=None):
+        changed=False
+        for record in self.approvals.values():
+            if record["method"]!=FILE_APPROVAL or (key and key!=record["item_key"]):continue
+            params=record["params"]
+            title,preview,allow,warning=approval_preview(FILE_APPROVAL,params,self.file_previews.item(params))
+            record.update(token=object(),title=title,preview=preview,accept=allow,warning=warning)
+            changed=True
+        if changed:
+            self.render_approvals();self.update_controls()
+
     def render_approvals(self, show=False):
         while (child:=self.approval_rows.get_first_child()):
             self.approval_rows.remove(child)
@@ -1277,16 +1290,19 @@ class Workbench(Adw.ApplicationWindow):
         if reviewed_token is not None and reviewed_token is not record["token"]:
             self.set_status("Approval changed · review the latest request");return
         if decision=="accept" and not record["accept"]:return
+        if decision=="accept" and record["method"]==FILE_APPROVAL:
+            params=record["params"]
+            _,preview,allow,_=approval_preview(FILE_APPROVAL,params,self.file_previews.item(params))
+            if reviewed_token is not record["token"] or not allow or preview!=record["preview"]:return
         if record["threadId"]!=self.thread_id or record["turnId"]!=self.turn_id or not self.busy:return
         if not self.ready or not self.session.execution.can_interact:return
         if decision=="accept" and (self.active_approval_policy=="never" or self.active_sandbox_mode=="unknown"):return
         # Remove before sending to make the callback one-shot; never replay an uncertain result.
         self.approvals.pop(request_id,None)
-        self.reviewed_request_ids.add(request_id)
         self.render_approvals();self.update_controls()
         try:
             if not self.rpc:raise RuntimeError("App-server disconnected")
-            self.rpc.respond(request_id,{"decision":decision})
+            if not self.resolved_requests.reply_once(self.rpc,request_id,record,{"decision":decision}):return
             self.log("Approval decision sent: "+decision+" · "+record["title"])
         except Exception:
             self.log("Approval delivery failed or uncertain. Do not retry automatically.")
@@ -1310,17 +1326,16 @@ class Workbench(Adw.ApplicationWindow):
                     and record["turnId"]==self.turn_id)
 
     def receive_questions(self,ident,params):
-        if ident in self.reviewed_request_ids or ident in self.questions or ident in self.approvals:return
+        if self.resolved_requests.matches(ident,params) or ident in self.questions or ident in self.approvals:return
         active=bool(self.ready and self.thread_id and self.turn_id and self.session.operation is None
                     and self.session.execution.can_interact and self.active_sandbox_mode!="unknown" and params.get("threadId")==self.thread_id
                     and params.get("turnId")==self.turn_id)
         if not active or len(self.questions)>=8:
-            self.rpc.reject(ident)
-            if active:self.reviewed_request_ids.add(ident)
+            self.resolved_requests.reply_once(self.rpc,ident,params)
             return
         try:questions=parse_questions(params)
         except ValueError:
-            self.rpc.reject(ident);self.reviewed_request_ids.add(ident)
+            self.resolved_requests.reply_once(self.rpc,ident,params)
             self.log("Unsupported interactive question declined.");return
         blocking=params.get("isBlocking",True) is not False
         card=QuestionCard(self,ident,questions,blocking)
@@ -1339,10 +1354,10 @@ class Workbench(Adw.ApplicationWindow):
         record=self.questions[ident]
         try:payload={"answers":{}} if skip else question_response(record["questions"],values)
         except ValueError as e:self.set_status(str(e));return
-        self.remove_questions(ident);self.reviewed_request_ids.add(ident)
+        self.remove_questions(ident)
         self.refresh_request_controls()
         try:
-            self.rpc.respond(ident,payload)
+            if not self.resolved_requests.reply_once(self.rpc,ident,record,payload):return
             self.log("Agent questions skipped." if skip else "Agent answers submitted.")
         except Exception:
             self.session.phase="uncertain"
@@ -1414,8 +1429,7 @@ class Workbench(Adw.ApplicationWindow):
     def clear_turn_reviews(self):
         for ident in list(self.questions):self.remove_questions(ident)
         self.approvals.clear()
-        self.reviewed_request_ids.clear()
-        self.review_items.clear()
+        self.review_items.clear();self.file_previews.clear()
         self.render_approvals()
 
     def resolve_server_request(self,params):
@@ -1435,7 +1449,7 @@ class Workbench(Adw.ApplicationWindow):
         # because a repeated notification reached disabled controls.
         if params.get("threadId")!=self.thread_id:return False
         record=self.approvals.get(ident) or self.questions.get(ident)
-        return ident in self.reviewed_request_ids or bool(record and record["turnId"]==params.get("turnId"))
+        return bool(record and record["turnId"]==params.get("turnId"))
 
     def unresolved_requests(self,events):
         for event in unresolved_events(events,resolutions=self.resolved_requests):
@@ -1443,32 +1457,42 @@ class Workbench(Adw.ApplicationWindow):
                     and self.known_request(event["id"],event.get("params") or {})):continue
             yield event
 
+    def reject_deferred_requests(self):
+        # Keep identity evidence even when verification fails. A duplicate
+        # already awaiting human review must stay unanswered.
+        self.session.defer_requests(self.deferred_events)
+        for event in self.unresolved_requests(self.deferred_events):
+            if "id" in event and "method" in event and self.rpc:
+                try:self.resolved_requests.reply_once(self.rpc,event["id"],event.get("params") or {})
+                except Exception:self.log("Request rejection delivery uncertain. No retry.")
+        self.deferred_events.clear()
+
     def handle_server_request(self,message):
         method=message["method"]; ident=message["id"];params=message.get("params") or {}
         if self.resolved_requests.matches(ident,params) or self.known_request(ident,params):return
         # No implicit grants. Only exact requests belonging to the current active turn can wait for review.
         if method==QUESTION_METHOD:self.receive_questions(ident,params)
         elif method==PERMISSION_APPROVAL:
-            self.rpc.respond(ident,{"permissions":{},"scope":"turn"})
+            self.resolved_requests.reply_once(self.rpc,ident,params,{"permissions":{},"scope":"turn"})
             self.log("Additional permission profile declined: no automatic or broad grants")
         elif method in REVIEWABLE:
-            if ident in self.reviewed_request_ids or ident in self.questions:return
+            if ident in self.questions:return
             active=(self.ready and self.session.execution.can_interact and
                     params.get("threadId")==self.thread_id and params.get("turnId")==self.turn_id)
             if not active or self.active_approval_policy=="never" or self.active_sandbox_mode=="unknown" or (ident not in self.approvals and len(self.approvals)>=8):
-                self.reviewed_request_ids.add(ident)
-                self.rpc.respond(ident,{"decision":"decline"})
+                self.resolved_requests.reply_once(self.rpc,ident,params,{"decision":"decline"})
                 self.log("Approval declined by policy or inactive turn")
             elif ident not in self.approvals:
                 key=(params.get("threadId"),params.get("turnId"),params.get("itemId"))
-                title,preview,allow,warning=approval_preview(method,params,self.review_items.get(key))
+                item=self.file_previews.item(params) if method==FILE_APPROVAL else self.review_items.get(key)
+                title,preview,allow,warning=approval_preview(method,params,item)
                 self.approvals[ident]={"token":object(),"title":title,"preview":preview,"accept":allow,"warning":warning,
                                        "threadId":params["threadId"],"turnId":params["turnId"],
                                        "method":method,"params":dict(params),"item_key":key}
                 self.log("Approval awaiting review: "+title)
                 self.render_approvals(show=True);self.update_controls()
         else:
-            self.rpc.reject(ident)
+            self.resolved_requests.reply_once(self.rpc,ident,params)
             self.log("Unsupported server request declined: "+method)
             self.set_status("Unsupported agent request · see Activity")
             self.say("Workbench","This client does not yet support "+method+". The request was declined; no permission was granted.")
@@ -2603,6 +2627,10 @@ class Workbench(Adw.ApplicationWindow):
         self.save_draft()
         self.session.begin_operation("reconcile" if recover else "resume",ident)
         self.deferred_events.clear()
+        def need_file_history():
+            return (any(r["method"]==FILE_APPROVAL for r in self.approvals.values())
+                    or any(e.get("method") in (FILE_APPROVAL,"item/fileChange/patchUpdated")
+                           for e in self.deferred_events))
         self.update_controls()
         def failed(kind):
             if kind=="archived":
@@ -2610,12 +2638,7 @@ class Workbench(Adw.ApplicationWindow):
                     self.session.mark_archived(activity_uncertain=bool(self.deferred_events or self.pending_submission))
                     self.active_sandbox_mode="unknown";self.active_approval_policy="never";self.clear_turn_reviews()
                 self.session.end_operation()
-                self.session.defer_requests(self.deferred_events)
-                for event in self.unresolved_requests(self.deferred_events):
-                    if "id" in event and "method" in event and self.rpc:
-                        try:self.rpc.reject(event["id"])
-                        except Exception:pass
-                self.deferred_events.clear()
+                self.reject_deferred_requests()
                 return
             if recover and kind=="rpc" and not self.deferred_events and ident==self.thread_id and self.session.abandon_unsent():
                 self.save_draft()
@@ -2625,13 +2648,7 @@ class Workbench(Adw.ApplicationWindow):
                 self.switch_thread(ident)
                 self.session.suspend_execution()
             self.session.end_operation()
-            self.session.defer_requests(self.deferred_events)
-            # Never replay an unreviewed pending approval to a different conversation.
-            for event in self.unresolved_requests(self.deferred_events):
-                if "id" in event and "method" in event and self.rpc:
-                    try:self.rpc.reject(event["id"])
-                    except Exception:pass
-            self.deferred_events.clear()
+            self.reject_deferred_requests()
         attempts=0
         previously_excluded=set(self.session.excluded_turns) if self.thread_id==ident else set()
         def check():
@@ -2674,7 +2691,7 @@ class Workbench(Adw.ApplicationWindow):
                         if self.session.guard_assignment(observed):self.hold_foreground()
                 mixed=((same and self.session.unbound_activity) or terminal_conflict(inline,events)
                        or (len(active)>1 and not (same and self.session.provisional_turn)))
-                needs_history=(mixed or requests or (same and (self.session.awaiting_history or self.session.evidence.requests
+                needs_history=(mixed or requests or need_file_history() or (same and (self.session.awaiting_history or self.session.evidence.requests
                                                              or self.session.pending_turns))
                                or any(e.get("method") in ("turn/started","turn/completed") for e in events)
                                or (status=="active" and not any(t["status"]=="inProgress" for t in inline))
@@ -2753,32 +2770,34 @@ class Workbench(Adw.ApplicationWindow):
                     # here would replay the stale transition we just ruled out.
                     self.deferred_events=[e for e in events if e.get("method") not in
                                           ("turn/started","turn/completed","thread/status/changed")]
-                    finish(result,{**thread,"turns":[turn] if state=="active" else []},original)
+                    finish(result,{**thread,"turns":[turn] if state=="active" else []})
                     if verified and state!="active":self.workflow.observe_history(verified)
                 def request_page(params,listed,error):
-                    if not mixed and not self.session.awaiting_history:params["itemsView"]="notLoaded"
+                    if not mixed and not self.session.awaiting_history and not need_file_history():params["itemsView"]="notLoaded"
                     self.request("thread/turns/list",params,listed,error)
                 inspect_turn_history(ident,request_page,current,classify,commit,retry,incomplete,self.set_status)
             self.request("thread/resume",{"threadId":ident,"excludeTurns":True},resumed,failed)
-        def finish(result,thread,original=None):
+        def finish(result,thread):
             self.archived_draft_keys.discard(key)
             self.switch_thread(ident)
-            prior=original or self.turn_id
-            expected=self.session.required_policy
-            if expected is None and (original or self.approvals or self.questions):
-                expected=(self.active_sandbox_mode,self.active_approval_policy)
             self.session.hydrate(thread)
-            self.session.required_policy=None
-            if not self.session.busy:self.clear_turn_reviews()
-            elif self.turn_id:self.prune_turn_requests()
-            self.active_sandbox_mode,self.active_approval_policy=verified_resume_policy(result,self.project)
+            actual=verified_resume_policy(result,self.project)
+            self.session.verify_policy(actual)
+            self.active_sandbox_mode,self.active_approval_policy=actual
             if self.turn_id in self.session.excluded_turns:
                 self.active_sandbox_mode="unknown";self.active_approval_policy="never"
-            elif self.turn_id and self.turn_id==prior and expected is not None:
-                # A verified identity permits exact Stop. A changed or unknown
-                # policy cannot reactivate previous approval or question cards.
-                if self.active_sandbox_mode=="unknown" or expected!=(self.active_sandbox_mode,self.active_approval_policy):
-                    self.session.required_policy=expected
+            if not self.session.busy:self.clear_turn_reviews()
+            elif self.turn_id:
+                self.prune_turn_requests()
+                # Pending assignments may have switched the thread before
+                # finish. Include revisions buffered before that switch too.
+                for event in self.deferred_events:
+                    p=event.get("params") or {}
+                    if p.get("threadId")==ident and p.get("turnId")==self.turn_id:
+                        self.file_previews.observe(event.get("method"),p,checking=True)
+                current=next((t for t in thread.get("turns",[]) if t.get("id")==self.turn_id),None)
+                self.file_previews.reconcile(ident,current or {"id":self.turn_id})
+                self.refresh_file_reviews()
             preserve=recover and self.history_view_context==self.draft_key()
             if not preserve:
                 self.reset_transcript()
@@ -2804,7 +2823,7 @@ class Workbench(Adw.ApplicationWindow):
             queued,self.deferred_events=self.deferred_events,[]
             # Resume verification is complete before any pending request
             # becomes actionable. Resolved requests receive no second reply.
-            for event in self.unresolved_requests(queued):self.handle_message(event)
+            for event in self.unresolved_requests(queued):self.handle_message(event,replayed=True)
             if self.turn_id:
                 self.ensure_agent_turn({"id":self.turn_id},self.session.phase)
                 if self.session.execution.can_interact and self.workflow.pending_task(self.turn_id):
@@ -2844,7 +2863,8 @@ class Workbench(Adw.ApplicationWindow):
             self.pending_submission=(generation,self.draft_key(),raw,display_input(inputs),attachments,client_id,skills)
             self.finish_streams();self.clear_turn_reviews()
             options=self.selection_options()
-            self.active_sandbox_mode,self.active_approval_policy=self.permission_selection()
+            policy=self.permission_selection()
+            self.active_sandbox_mode,self.active_approval_policy=policy
             self.update_controls()
             params={"threadId":self.thread_id,"input":inputs,"clientUserMessageId":client_id,"cwd":str(self.project)}
             params.update(turn_permissions(self.active_sandbox_mode,self.active_approval_policy,self.project));params["approvalsReviewer"]="user"
@@ -2856,7 +2876,7 @@ class Workbench(Adw.ApplicationWindow):
                 turn=result["turn"]
                 if result.get("threadId",self.thread_id)!=self.thread_id:
                     raise ValueError("Launch acknowledgement belongs to another conversation")
-                self.verify_submission(generation,turn)
+                self.verify_submission(generation,turn,policy)
             def failed(kind):
                 self.session.start_failed(generation,kind=="rpc")
                 if generation==self.session.generation and not self.turn_id:
@@ -2929,7 +2949,7 @@ class Workbench(Adw.ApplicationWindow):
         self.clear_sent_draft(record["context"],record["raw"],record["attachments"],record["skills"])
         if self.turn_id==record["turn"]:self.set_status("Steering accepted · agent running")
 
-    def verify_submission(self,generation,turn):
+    def verify_submission(self,generation,turn,policy):
         """Keep the launch provisional until all other observed identities are scoped."""
         thread=self.thread_id
         transport=self.transport_generation
@@ -2941,9 +2961,10 @@ class Workbench(Adw.ApplicationWindow):
                     and self.session.generation==generation and self.session.awaiting_launch)
         def bind(confirmed):
             if not current() or self.disputed_launch(confirmed):return
-            if not self.session.acknowledge_submission(generation,confirmed,self.launch_events):
+            if not self.session.acknowledge_submission(generation,confirmed,self.launch_events,policy=policy):
                 if self.session.unbound_activity:self.hold_foreground()
                 return
+            self.active_sandbox_mode,self.active_approval_policy=policy
             terminal=confirmed["status"] in TERMINAL
             self.turn_started({"id":ident,"status":"inProgress"} if terminal else confirmed,
                               acknowledged=True)
@@ -3025,6 +3046,8 @@ class Workbench(Adw.ApplicationWindow):
             if self.session.operation=="snapshot":
                 self.session.end_operation();self.reset_agent_activity()
                 self.log("An active turn was observed before submission; the unsent draft was preserved.")
+            if not external and self.workflow.review_running():
+                self.session.bound_policy=(turn["id"],("read-only","never"))
             self.ensure_agent_turn(turn,"running")
             self.workflow.turn_started(turn)
             self.prune_turn_requests()
@@ -3100,7 +3123,7 @@ class Workbench(Adw.ApplicationWindow):
         self.say("Codex error",message);self.log(message)
         self.set_status("Agent error · "+("retrying" if will_retry else "see conversation"))
 
-    def handle_message(self,m):
+    def handle_message(self,m,*,replayed=False):
         if hasattr(self,"agents") and self.agents.message(m):return False
         p=m.get("params") or {}
         deferred=(self.session.operation in ("resume","reconcile") and p.get("threadId")==self.session.target)
@@ -3126,6 +3149,12 @@ class Workbench(Adw.ApplicationWindow):
                 if request or method in ("turn/started","turn/completed"):self.session.active_hint=True
                 self.launch_events.append(m)
                 return False
+        # A failed history lookup must never roll back a revision. Process
+        # updates before buffering and do not replay them over verified history.
+        if (not replayed and self.thread_id and p.get("threadId")==self.thread_id
+                and (deferred or (self.turn_id and p.get("turnId")==self.turn_id))):
+            key=self.file_previews.observe(method,p,checking=deferred or not self.session.execution.can_interact)
+            if key:self.refresh_file_reviews(key)
         # Inspect identity before dispatch, including a question or approval
         # which precedes both the turn/start notice and the runtime edge.
         if self.thread_id and p.get("threadId")==self.thread_id and (request or deferred):
@@ -3260,21 +3289,10 @@ class Workbench(Adw.ApplicationWindow):
         elif method=="item/started":
             item=p.get("item",{})
             if item.get("type")=="userMessage":self.remember_user_item(p.get("turnId"),item)
-            if item.get("type") in ("commandExecution","fileChange"):
+            if item.get("type")=="commandExecution":
                 if len(self.review_items)>=512:self.review_items.pop(next(iter(self.review_items)))
                 self.review_items[(p.get("threadId"),p.get("turnId"),item.get("id"))]=AgentPool.approval_item(item)
             self.log("Started: "+str(item.get("type","item")))
-        elif method=="item/fileChange/patchUpdated":
-            key=(p.get("threadId"),p.get("turnId"),p.get("itemId"))
-            if key in self.review_items and isinstance(p.get("changes"),list):
-                self.review_items[key]=AgentPool.approval_item({"type":"fileChange","changes":p["changes"]})
-                updated=False
-                for review in self.approvals.values():
-                    if review["method"]==FILE_APPROVAL and review["item_key"]==key:
-                        title,preview,allow,warning=approval_preview(FILE_APPROVAL,review["params"],self.review_items[key])
-                        review.update(token=object(),title=title,preview=preview,accept=allow,warning="Proposed changes updated. Review the latest preview. "+warning)
-                        updated=True
-                if updated:self.render_approvals()
         elif method=="turn/completed":
             if p.get("threadId")==self.thread_id and self.thread_id:self.complete_turn(p.get("turn",{}))
         return False

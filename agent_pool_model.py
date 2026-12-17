@@ -6,6 +6,7 @@ from pathlib import Path
 from workflow_model import WorkflowStore, record, STATES
 from session_controller import TERMINAL,new_runtime_activity,disputed_outcomes
 from agent_activity import TurnActivity
+from permission_policy import FilePreviews
 from execution_evidence import ExecutionEvidence,validated_page
 
 ROLES=("Planner","Implementer","Reviewer","Tester","Custom")
@@ -284,6 +285,7 @@ class AgentJob:
         self.tokens=None
         self.requests={}
         self.items={}
+        self.file_previews=FilePreviews()
         self.reviewed=set()
         self.steering=False
         self.reconciling=False

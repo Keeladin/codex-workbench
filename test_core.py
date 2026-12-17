@@ -188,6 +188,66 @@ class PermissionPolicyTests(unittest.TestCase):
         self.assertFalse(approval_preview(FILE_APPROVAL,{**p,"grantRoot":"/home"},changes)[2])
         self.assertFalse(approval_preview(FILE_APPROVAL,p,None)[2])
 
+
+    def test_file_preview_scope_freshness_and_completion(self):
+        from permission_policy import FilePreviews
+        cache=FilePreviews()
+        p={"threadId":"thread","turnId":"turn","itemId":"patch"}
+        def file_item(diff):
+            return {"type":"fileChange","id":"patch","status":"inProgress","changes":[{"path":"f","diff":diff}]}
+        def reconcile(*items):
+            cache.reconcile("thread",{"id":"turn","status":"inProgress","items":list(items)})
+        original=file_item("+original")
+        revised=file_item("+revised")
+        cache.observe("item/started",{**p,"item":original})
+        original["changes"][0]["diff"]="+mutated"
+        self.assertEqual(cache.item(p)["changes"][0]["diff"],"+original")
+        for key in p:
+            other={**p,key:"elsewhere"}
+            self.assertFalse(cache.available(other))
+            cache.observe("item/fileChange/patchUpdated",{**other,"changes":[]})
+            self.assertTrue(cache.available(p))
+        cache.observe("item/fileChange/patchUpdated",{**p,"changes":revised["changes"]},checking=True)
+        self.assertIsNone(cache.item(p))
+        for items in ((),(original,),(revised,revised),({**revised,"id":"other"},),
+                      ({**revised,"type":"commandExecution"},),({**revised,"status":"completed"},)):
+            reconcile(*items)
+            self.assertIsNone(cache.item(p))
+        reconcile(revised)
+        cache.observe("item/started",{**p,"item":original})
+        self.assertEqual(cache.item(p)["changes"],revised["changes"])
+        cache.observe("item/completed",{**p,"item":revised})
+        reconcile(revised)
+        self.assertIsNone(cache.item(p))
+        cache.clear()
+        reconcile(revised)
+        self.assertTrue(cache.available(p))
+
+    def test_invalid_update_never_falls_back_to_cached_file(self):
+        from permission_policy import FilePreviews,FILE_APPROVAL,approval_preview
+        cache=FilePreviews()
+        p={"threadId":"thread","turnId":"turn","itemId":"patch"}
+        valid=[{"path":"demo.txt","diff":"+original"}]
+        for invalid in (None,[],[{}],[{"diff":"+data","path":" "}],[{"path":"x","diff":""}],
+                        [{"path":"demo.txt","diff":"a"*120001}],valid*101):
+            cache.observe("item/fileChange/patchUpdated",{**p,"changes":valid})
+            self.assertTrue(cache.available(p))
+            cache.observe("item/fileChange/patchUpdated",{**p,"changes":invalid})
+            self.assertFalse(approval_preview(FILE_APPROVAL,p,cache.item(p))[2])
+            cache.reconcile("thread",{"id":"turn","items":[{"id":"patch","type":"fileChange","changes":valid}]})
+            self.assertIsNone(cache.item(p))
+
+    def test_exact_workspace_policy_on_resume(self):
+        from permission_policy import verified_resume_policy,turn_permissions
+        cwd="/tmp/project"
+        policy=turn_permissions("workspace-write","on-request",cwd)["sandboxPolicy"]
+        def verified(**changes):
+            return verified_resume_policy({"sandbox":{**policy,**changes},"approvalPolicy":"on-request","approvalsReviewer":"user"},cwd)
+        self.assertEqual(verified(),("workspace-write","on-request"))
+        for changes in ({"writableRoots":[cwd+"/sub"]},{"writableRoots":[cwd,"/tmp"]},{"excludeSlashTmp":True},
+                        {"excludeTmpdirEnvVar":True},{"networkAccess":True}):
+            self.assertEqual(verified(**changes),("unknown","never"))
+
 class WorkspaceTests(unittest.TestCase):
     def test_file_tree_and_previews(self):
         from workspace_data import directory_entries,preview_file
@@ -452,6 +512,22 @@ class GitHubAuthStatusTests(unittest.TestCase):
 
 
 class SessionControllerTests(unittest.TestCase):
+    def test_acknowledged_policy_survives_disconnect_without_queued_decisions(self):
+        from session_controller import SessionController
+        controller=SessionController();controller.select("thread")
+        live={"id":"active","status":"inProgress"}
+        policy=("read-only","on-request")
+        generation=controller.begin_submission()
+        self.assertTrue(controller.acknowledge_submission(generation,live,policy=policy))
+        controller.observe_started(live)
+        for effective in (("workspace-write","on-request"),("read-only","untrusted"),("unknown","never"),policy):
+            controller.disconnected()
+            controller.hydrate({"id":"thread","turns":[live],"status":{"type":"active"}})
+            controller.verify_policy(effective)
+            self.assertTrue(controller.execution.can_stop)
+            self.assertEqual(controller.bound_policy,("active",policy))
+            self.assertEqual(controller.execution.can_interact,effective==policy)
+
     def test_interrupt_bound_to_single_attempt_and_transport(self):
         from execution_evidence import ExecutionEvidence
         e=ExecutionEvidence("thread")

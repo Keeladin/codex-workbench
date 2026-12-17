@@ -438,9 +438,12 @@ class WorkflowPanel(Gtk.Box):
                 if (p:=task.get("pending")) and p["thread"]==thread and p.get("outcome")}
 
     def pending_verifications(self,thread):
+        """Every pending capture must still be newest, even after unseen work."""
         if not self.board:return {}
-        return {p["turn"]:set(p["verify_turns"]) for task in self.board["tasks"]
-                if (p:=task.get("pending")) and p["thread"]==thread and p.get("verify_turns")}
+        # An empty set means no competing ID was known before disconnect.
+        # The key still makes Recheck inspect the original turn and the head.
+        return {p["turn"]:set(p.get("verify_turns",())) for task in self.board["tasks"]
+                if (p:=task.get("pending")) and p["thread"]==thread}
 
     def guard_checkpoint(self,thread,ident,others):
         """Keep only execution IDs on disk until scoped history proves ownership."""

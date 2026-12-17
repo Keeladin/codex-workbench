@@ -661,9 +661,9 @@ def main():
             assert not any(c["turn"]==retired["id"] for c in wf.board["checkpoints"])
         # Neither a completion of unknown origin nor an interactive request
         # may claim a submission before a start or an exact RPC reply.
+        win.sandbox_dropdown.set_selected(0);win.approval_dropdown.set_selected(1)
         prompt.set_text("Unconfirmed submission");send_prompt()
         notification("turn/completed",{"turn":{"id":"not-loaded","status":"completed"}})
-        win.active_sandbox_mode="read-only";win.active_approval_policy="on-request"
         live_request={"id":8500,"method":"item/commandExecution/requestApproval","params":{
             "threadId":win.thread_id,"turnId":"genuine","itemId":"live","command":"echo live","cwd":str(project)}}
         win.handle_message(live_request)
@@ -940,8 +940,8 @@ def main():
         print("PASS interrupted launch verification preserves draft and withholds unowned execution controls",flush=True)
         def recovery_request_pair(tag,rid):
             active={"id":tag,"status":"inProgress"}
+            win.sandbox_dropdown.set_selected(0);win.approval_dropdown.set_selected(1)
             prompt.set_text("Recovery fixture "+tag);send_prompt()
-            win.active_sandbox_mode="read-only";win.active_approval_policy="on-request"
             result("turn/start",{"turn":active})
             scope={"threadId":win.thread_id,"turnId":tag}
             approval={**live_request,"id":rid,"params":{**live_request["params"],**scope}}
@@ -1079,6 +1079,118 @@ def main():
             assert sum(c["turn"]==live["id"] for c in wf.board["checkpoints"])==int(not newer)
             win.cancel_pending()
         print("PASS held foreground ownership across workflow reload with no stored answers",flush=True)
+        def approval_turn(tag):
+            active={"id":"approval-"+tag,"status":"inProgress"}
+            win.sandbox_dropdown.set_selected(0);win.approval_dropdown.set_selected(1)
+            prompt.set_text("Review "+tag);send_prompt();result("turn/start",{"turn":active})
+            assert win.can_steer() and win.session.bound_policy==(active["id"],("read-only","on-request"))
+            return active
+        def close_approval_turn(active):
+            notification("turn/completed",{"turn":dict(active,status="completed")})
+            assert not win.busy and not win.session.bound_policy
+            win.cancel_pending()
+        for ix,case in enumerate(("empty","pending","resolved","buffered")):
+            active=approval_turn(case)
+            rid=19400+ix
+            scope={"threadId":win.thread_id,"turnId":active["id"]}
+            msg={**live_request,"id":rid,"params":{**live_request["params"],**scope}}
+            if case in ("pending","resolved"):win.handle_message(msg)
+            win.stop_turn();error("turn/interrupt");win.recover_session()
+            if case=="resolved":notification("serverRequest/resolved",{**scope,"requestId":rid})
+            if case=="buffered":win.handle_message(msg)
+            result("thread/resume",{"thread":{"id":win.thread_id,"cwd":str(project),"status":{"type":"active"}},
+                "sandbox":{"type":"workspaceWrite","networkAccess":False,"writableRoots":[str(project)]},
+                "approvalsReviewer":"user","approvalPolicy":"on-request"})
+            result("thread/turns/list",{"data":[active]})
+            assert not win.session.execution.can_interact and not win.can_steer()
+            assert win.stop_btn.get_sensitive() and win.reconnect_btn.get_visible() and win.reconnect_btn.get_sensitive()
+            if case=="pending":
+                token=win.approvals[rid]["token"]
+                win.decide_approval(rid,"accept",token);assert rid in win.approvals
+            else:assert rid not in win.approvals
+            win.recover_session();resume_active();result("thread/turns/list",{"data":[active]})
+            if case=="pending":win.decide_approval(rid,"decline")
+            assert win.can_steer() and not win.reconnect_btn.get_visible()
+            close_approval_turn(active)
+        print("PASS bound permissions keep Stop and Recheck available across four decision queue states",flush=True)
+
+        active=approval_turn("duplicates")
+        win.stop_turn();error("turn/interrupt");win.recover_session();resume_active()
+        scope={"threadId":win.thread_id,"turnId":active["id"],"itemId":"rejected"}
+        duplicates=[{**live_request,"id":19420,"params":{**live_request["params"],**scope}},
+                    {"id":19421,"method":"item/fileChange/requestApproval","params":scope},
+                    {"id":19422,"method":"item/tool/requestUserInput","params":{**scope,"isBlocking":True,
+                     "questions":[{"id":"fixture","header":"Input","question":"Test value","isOther":True,"options":None}]}},
+                    {"id":19423,"method":"item/permissions/requestApproval","params":scope}]
+        for msg in duplicates:win.handle_message(msg)
+        error("thread/turns/list")
+        win.recover_session();resume_active()
+        for msg in duplicates:win.handle_message(msg)
+        result("thread/turns/list",{"data":[active]})
+        for msg in duplicates:
+            win.handle_message(msg)
+            assert sum(i==msg["id"] for i,v in rpc.responses)==1
+        assert not win.questions and not win.approvals and win.can_steer()
+        close_approval_turn(active)
+        print("PASS one reply per rejected decision through failed verification and replay",flush=True)
+
+        def patch_item(content):
+            return {"id":"file-op","type":"fileChange","status":"inProgress",
+                    "changes":[{"path":"demo.txt","diff":"@@ fixture +"+content,"kind":{"type":"add"}}]}
+        for ix,mode in enumerate(("rpc","timeout","foreign")):
+            active=approval_turn("patch-"+mode)
+            scope={"threadId":win.thread_id,"turnId":active["id"],"itemId":"file-op"}
+            rid=19430+ix
+            notification("item/started",{**scope,"item":patch_item("ORIGINAL")})
+            win.handle_message({"id":rid,"method":"item/fileChange/requestApproval","params":scope})
+            card=win.approvals[rid];old=card["token"]
+            assert card["accept"] and "ORIGINAL" in card["preview"]
+            win.stop_turn();error("turn/interrupt");win.recover_session();resume_active()
+            assert rpc.calls[-1][2]["itemsView"]=="full"
+            notification("item/fileChange/patchUpdated",{**scope,"changes":patch_item("REVISED")["changes"]})
+            assert old is not card["token"] and not card["accept"] and "ORIGINAL" not in card["preview"]
+            fail_verification(mode)
+            for items,valid in (([],False),([patch_item("ORIGINAL")],False),([patch_item("REVISED")],True)):
+                win.recover_session();resume_active()
+                result("thread/turns/list",{"data":[dict(active,items=items)]})
+                if not valid:
+                    assert not card["accept"] and win.reconnect_btn.get_visible()
+            assert card["accept"] and "REVISED" in card["preview"] and "ORIGINAL" not in card["preview"]
+            before=len(rpc.responses)
+            win.decide_approval(rid,"accept",old);win.decide_approval(rid,"accept")
+            assert len(rpc.responses)==before and rid in win.approvals
+            win.decide_approval(rid,"decline",card["token"]);assert rid not in win.approvals
+            close_approval_turn(active)
+        print("PASS revised foreground patches invalidate callbacks across history errors, timeouts and foreign replies",flush=True)
+        # The target may switch while resuming a stored task. An update
+        # received before that switch still outranks an older history item.
+        active=approval_turn("reopen")
+        target=win.thread_id
+        assert wf.pending_task(active["id"])
+        scope={"threadId":target,"turnId":active["id"],"itemId":"file-op"}
+        win.disconnected();win.switch_thread("previous-foreground")
+        rpc=Transport();win.rpc=rpc;win.ready=True
+        win.open_thread(target)
+        notification("item/fileChange/patchUpdated",{**scope,"changes":patch_item("REVISED")["changes"]})
+        win.handle_message({"id":19445,"method":"item/fileChange/requestApproval","params":scope})
+        result("thread/resume",{"thread":{"id":target,"cwd":str(project),"status":{"type":"active"}},
+                                 "approvalPolicy":"on-request","approvalsReviewer":"user",
+                                 "sandbox":{"type":"readOnly","networkAccess":False}})
+        result("thread/turns/list",{"data":[dict(active,items=[patch_item("ORIGINAL")])]})
+        card=win.approvals[19445]
+        assert not card["accept"] and "ORIGINAL" not in card["preview"] and win.reconnect_btn.get_visible()
+        win.recover_session();resume_active()
+        result("thread/turns/list",{"data":[dict(active,items=[patch_item("REVISED")])]})
+        assert card["accept"] and "REVISED" in card["preview"]
+        old=card["token"]
+        notification("item/fileChange/patchUpdated",{**scope,"changes":patch_item("LATEST")["changes"]})
+        assert old is not card["token"] and "LATEST" in card["preview"] and "REVISED" not in card["preview"]
+        win.decide_approval(19445,"accept",old);assert not rpc.responses
+        win.decide_approval(19445,"accept",card["token"])
+        assert rpc.responses==[(19445,{"decision":"accept"})]
+        close_approval_turn(active)
+        print("PASS file preview updates before a saved task opens and after controls return",flush=True)
+
         def remove_recovery_fixture(board):
             board["tasks"]=[t for t in board["tasks"] if t["id"]!=task["id"]]
             board["checkpoints"]=[c for c in board["checkpoints"] if c["task"]!=task["id"]]
@@ -1833,6 +1945,27 @@ def main():
             assert set(a.requests)=={2203,2204} and len(rpc.responses)==before and pool.can_answer_questions(2204)
             pool.decide(a,2203,"decline");pool.answer_questions(2204,{},skip=True)
             assert not a.requests and rpc.responses[-2:]==[(2203,{"decision":"decline"}),(2204,{"answers":{}})]
+            scope={"threadId":a.data["thread"],"turnId":"agent-turn-a","itemId":"file-op"}
+            notification("item/started",{**scope,"item":patch_item("ORIGINAL")})
+            win.handle_message({"id":19490,"method":"item/fileChange/requestApproval","params":scope})
+            file_card=a.requests[19490];prior=file_card["token"]
+            assert file_card["preview"][2] and "ORIGINAL" in file_card["preview"][1]
+            pool.stop_dialog();pool.dialog.response("apply")
+            win.handle_message({"id":rpc.calls[-1][0],"error":{"message":"Active turn mismatch"}})
+            pool.recheck();pool_result("thread/resume",a_recovered)
+            notification("item/fileChange/patchUpdated",{**scope,"changes":patch_item("REVISED")["changes"]})
+            assert prior is not file_card["token"] and not file_card["preview"][2]
+            win.handle_message({"id":rpc.calls[-1][0],"error":{"message":"History unavailable"}})
+            for items,valid in (([],False),([patch_item("ORIGINAL")],False),([patch_item("REVISED")],True)):
+                assert pool.buttons["recheck"].get_sensitive()
+                pool.recheck();pool_result("thread/resume",a_recovered)
+                pool_result("thread/turns/list",{"data":[{"id":"agent-turn-a","status":"inProgress","items":items}]})
+                if not valid:assert not file_card["preview"][2]
+            assert file_card["preview"][2] and "REVISED" in file_card["preview"][1]
+            pool.decide(a,19490,"accept",reviewed_token=prior);pool.decide(a,19490,"accept")
+            assert 19490 in a.requests
+            pool.decide(a,19490,"decline",reviewed_token=file_card["token"]);assert not a.requests
+            print("PASS agent file approval requires a matching full patch after failed Recheck",flush=True)
             # A different effective policy is not eligible to present or accept approvals.
             pool.disconnected();select_agent(a);pool.recheck()
             win.handle_message({**request,"id":2206})
