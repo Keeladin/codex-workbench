@@ -233,6 +233,25 @@ def gh_command(repo,args,timeout=45):
     if result.returncode:raise RuntimeError("GitHub CLI operation failed. Check sign-in, repository name, visibility and connectivity.")
     return result.stdout.strip()
 
+def github_auth_status(repo=None):
+    """Return (state, login); never return or display credential output."""
+    gh=shutil.which("gh")
+    if not gh:return "missing",None
+    env={**os.environ,"GH_HOST":"github.com","GH_PROMPT_DISABLED":"1"}
+    try:
+        result=subprocess.run([gh,"api","user","--jq",".login"],cwd=repo or Path.home(),
+                              env=env,capture_output=True,text=True,timeout=12)
+    except (OSError,subprocess.TimeoutExpired):return "unverified",None
+    login=result.stdout.strip()
+    if result.returncode==0 and re.fullmatch(r"[A-Za-z0-9-]+",login):
+        return "authenticated",login
+    # gh reports missing/invalid credentials separately from transport failures.
+    hint=result.stderr.lower()
+    if result.returncode==4 or any(marker in hint for marker in (
+            "gh auth login","not logged in","bad credentials","http 401","requires authentication")):
+        return "signed_out",None
+    return "unverified",None
+
 def github_account(repo):
     try:account=gh_command(repo,["api","user","--jq",".login"])
     except Exception:raise RuntimeError("GitHub CLI is not authenticated or GitHub is unavailable. Use Repository → GitHub sign in.")

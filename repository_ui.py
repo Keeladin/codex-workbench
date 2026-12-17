@@ -1,6 +1,7 @@
 """Compact Git repository administration menu and reviewed dialogs."""
 from pathlib import Path
 import threading
+import time
 import gi
 gi.require_version("Gtk","4.0")
 gi.require_version("Adw","1")
@@ -29,12 +30,22 @@ class RepositoryControls:
     def __init__(self,inspector,top,toolbar):
         self.inspector=inspector;self.owner=inspector.owner
         self.buttons={}
+        self.auth_state="unchecked";self.auth_login=None;self.auth_checking=False
+        self.auth_checked_at=0.0;self.login_poll=0;self.login_deadline=0.0;self.closed=False
+        self.auth_button=Gtk.Button(tooltip_text="Refresh GitHub sign-in status")
+        self.auth_button.add_css_class("flat");self.auth_button.add_css_class("github-auth")
+        line=Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,spacing=4)
+        self.auth_icon=Gtk.Image.new_from_icon_name("dialog-information-symbolic")
+        self.auth_label=label("GitHub · not checked");self.auth_label.set_ellipsize(3);self.auth_label.set_max_width_chars(22)
+        line.append(self.auth_icon);line.append(self.auth_label);self.auth_button.set_child(line)
+        self.auth_button.connect("clicked",lambda *_:self.refresh_auth(force=True))
         self.menu=Gtk.MenuButton(label="Repository",tooltip_text="Repository settings, remotes, branches and history")
         self.menu.add_css_class("flat");top.append(self.menu)
         pop=Gtk.Popover();content=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=3)
         for setter in (content.set_margin_top,content.set_margin_bottom,content.set_margin_start,content.set_margin_end):setter(5)
         def group(title,items):
             head=label(title);head.add_css_class("dim-label");head.add_css_class("caption")
+            if title=="GitHub":self.auth_menu_header=head
             content.append(head)
             for key,title,icon,callback in items:
                 b=Gtk.Button();b.add_css_class("flat")
@@ -56,6 +67,7 @@ class RepositoryControls:
             ("abort","Abort merge…","edit-undo-symbolic",self.review_abort)])
         content.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
         group("GitHub",[
+            ("auth_refresh","Refresh GitHub status","view-refresh-symbolic",lambda:self.refresh_auth(force=True)),
             ("signin","GitHub sign in…","system-users-symbolic",self.github_signin),
             ("github_create","Create GitHub repository…","folder-new-symbolic",lambda:self.review_github(False)),
             ("publish","Publish current branch…","go-up-symbolic",lambda:self.review_github(True))])
@@ -65,11 +77,13 @@ class RepositoryControls:
         scroll=Gtk.ScrolledWindow();scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC)
         scroll.set_max_content_height(530);scroll.set_min_content_width(250);scroll.set_propagate_natural_width(True);scroll.set_propagate_natural_height(True);scroll.set_child(content)
         pop.set_child(scroll);self.menu.set_popover(pop)
+        pop.connect("show",lambda *_:self.refresh_auth())
         def action(icon,tip,cb):
             b=Gtk.Button(icon_name=icon,tooltip_text=tip);b.add_css_class("flat")
             b.connect("clicked",lambda *_:cb());toolbar.append(b);return b
         self.fetch_btn=action("network-transmit-receive-symbolic","Fetch remote changes",self.review_fetch)
         self.pull_btn=action("go-down-symbolic","Review and pull (fast-forward only)",self.review_pull)
+        self.render_auth_status()
 
     def update(self):
         ins=self.inspector
@@ -80,10 +94,59 @@ class RepositoryControls:
             self.buttons[key].set_sensitive(ready)
         self.buttons["init"].set_sensitive(free and bool(ins.workspace) and not ins.repo and not ins.refreshing)
         for key in ("clone","signin","github_create"):self.buttons[key].set_sensitive(free)
+        self.buttons["auth_refresh"].set_sensitive(not self.auth_checking)
         ent=ins.selected
         discardable=bool(ent and (ent.status=="??" or ent.status[1] in ("M","D","T") and ent.status not in ("UU","UD","DU","AA","DD","AU","UA")))
         self.buttons["discard"].set_sensitive(ready and discardable)
         self.fetch_btn.set_sensitive(ready);self.pull_btn.set_sensitive(ready)
+
+    def render_auth_status(self):
+        states={
+            "unchecked":("GitHub · not checked","dialog-information-symbolic","GitHub authentication has not been checked."),
+            "checking":("GitHub · checking…","view-refresh-symbolic","Verifying the active GitHub account…"),
+            "authenticated":("GitHub · "+str(self.auth_login),"emblem-ok-symbolic","Verified GitHub CLI account: @"+str(self.auth_login)+"."),
+            "signed_out":("GitHub · signed out","dialog-warning-symbolic","Sign in through Repository → GitHub sign in."),
+            "unverified":("GitHub · unverified","dialog-information-symbolic","Could not verify authentication. Check connectivity or sign in again."),
+            "missing":("GitHub · CLI missing","dialog-warning-symbolic","Install GitHub CLI (gh) to use GitHub actions.")
+        }
+        state="checking" if self.auth_checking else self.auth_state
+        text,icon,tip=states.get(state,states["unchecked"])
+        self.auth_label.set_text(text);self.auth_icon.set_from_icon_name(icon)
+        self.auth_button.set_tooltip_text(tip+" Click to refresh.")
+        self.auth_button.set_sensitive(not self.auth_checking)
+        self.auth_menu_header.set_text(text)
+        self.auth_menu_header.set_tooltip_text(tip)
+        for name in ("github-auth-ok","github-auth-warning"):self.auth_button.remove_css_class(name)
+        if state=="authenticated":self.auth_button.add_css_class("github-auth-ok")
+        elif state in ("signed_out","missing"):self.auth_button.add_css_class("github-auth-warning")
+        self.buttons["auth_refresh"].set_sensitive(not self.auth_checking)
+
+    def refresh_auth(self,force=False):
+        if self.closed or self.auth_checking:return
+        if not force and self.auth_checked_at and time.monotonic()-self.auth_checked_at<60:return
+        self.auth_checking=True;self.render_auth_status()
+        cwd=self.inspector.workspace or Path.home()
+        def work():
+            try:state,login=git.github_auth_status(cwd)
+            except Exception:state,login="unverified",None
+            def done():
+                if self.closed:return False
+                self.auth_state=state;self.auth_login=login
+                self.auth_checked_at=time.monotonic();self.auth_checking=False
+                self.render_auth_status()
+                return False
+            GLib.idle_add(done)
+        threading.Thread(target=work,daemon=True).start()
+
+    def poll_login(self):
+        if self.closed or time.monotonic()>self.login_deadline or self.auth_state=="authenticated" and not self.auth_checking:
+            self.login_poll=0;return False
+        self.refresh_auth(force=True)
+        return True
+
+    def close(self):
+        self.closed=True
+        if self.login_poll:GLib.source_remove(self.login_poll);self.login_poll=0
 
     def dialog(self,title,body,confirm,callback,child=None,destructive=False):
         d=Adw.MessageDialog(transient_for=self.owner,heading=title,body=body)
@@ -297,6 +360,10 @@ class RepositoryControls:
         try:
             executable=git.github_cli()
             self.owner.terminal([executable,"auth","login","--hostname","github.com"],cwd=self.inspector.workspace or Path.home())
+            self.owner.set_status("Complete GitHub sign-in in the terminal; checking automatically.")
+            self.login_deadline=time.monotonic()+180
+            self.refresh_auth(force=True)
+            if not self.login_poll:self.login_poll=GLib.timeout_add_seconds(4,self.poll_login)
         except Exception as e:self.inform("GitHub sign in",str(e))
 
     def review_github(self,publish):

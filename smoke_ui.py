@@ -24,6 +24,8 @@ def main():
         root=Path(directory);projects=root/"projects";projects.mkdir()
         w.PROJECTS=projects;w.STATE=root/"workspaces.json";w.LAYOUT_STATE=root/"layout.json"
         w.Workbench.check_cli=lambda *a,**k:None
+        import git_repository as auth_test
+        auth_test.github_auth_status=lambda *_:("authenticated","fixture-user")
         app=Adw.Application(application_id="local.codex.WorkbenchSmoke",flags=Gio.ApplicationFlags.NON_UNIQUE)
         assert app.register(None)
         css=Gtk.CssProvider();css.load_from_data(w.CSS)
@@ -103,6 +105,21 @@ def main():
         # Exercise the new Repository menu dialogs without displaying windows.
         from git_repository import remotes,current_tip,branch_plan
         controls=ins.repo_controls
+        wait_for(lambda:controls.auth_state=="authenticated" and not controls.auth_checking)
+        assert controls.auth_label.get_text()=="GitHub · fixture-user"
+        assert controls.auth_button.has_css_class("github-auth-ok")
+        auth_test.github_auth_status=lambda *_:("signed_out",None)
+        controls.auth_button.emit("clicked")
+        wait_for(lambda:controls.auth_state=="signed_out" and not controls.auth_checking)
+        assert "signed out" in controls.auth_label.get_text()
+        auth_test.github_auth_status=lambda *_:("unverified",None)
+        controls.refresh_auth(force=True)
+        wait_for(lambda:controls.auth_state=="unverified" and not controls.auth_checking)
+        assert "unverified" in controls.auth_label.get_text()
+        auth_test.github_auth_status=lambda *_:("authenticated","fixture-user")
+        controls.refresh_auth(force=True)
+        wait_for(lambda:controls.auth_state=="authenticated" and not controls.auth_checking)
+        print("PASS GitHub account indicator, manual refresh and auth-state distinction",flush=True)
         assert controls.menu.get_sensitive() and controls.fetch_btn.get_sensitive() and controls.pull_btn.get_sensitive()
         assert not controls.buttons["init"].get_sensitive()
         assert all(controls.buttons[k].get_sensitive() for k in ("remotes","clone","history","branch_create","switch","merge","abort","signin","github_create","publish","discard"))

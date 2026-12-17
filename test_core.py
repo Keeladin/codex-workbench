@@ -327,5 +327,25 @@ class RepositoryLifecycleTests(unittest.TestCase):
             self.assertFalse(g.merge_in_progress(repo));self.assertEqual(f.read_text(),"main\n")
             self.assertEqual(g.current_tip(repo),(main,main_tip))
 
+class GitHubAuthStatusTests(unittest.TestCase):
+    def test_status_does_not_report_credentials_or_confuse_network_with_logout(self):
+        from unittest.mock import patch
+        from subprocess import CompletedProcess,TimeoutExpired
+        from git_repository import github_auth_status
+        with patch("git_repository.shutil.which",return_value="/usr/bin/gh"),patch("git_repository.subprocess.run") as run:
+            run.return_value=CompletedProcess([],0,"fixture-user\n","")
+            self.assertEqual(github_auth_status(),("authenticated","fixture-user"))
+            self.assertEqual(run.call_args.args[0],["/usr/bin/gh","api","user","--jq",".login"])
+            run.return_value=CompletedProcess([],4,"","Please run gh auth login")
+            self.assertEqual(github_auth_status(),("signed_out",None))
+            run.return_value=CompletedProcess([],1,"","could not connect to GitHub")
+            self.assertEqual(github_auth_status(),("unverified",None))
+            run.return_value=CompletedProcess([],1,"","HTTP 401")
+            self.assertEqual(github_auth_status(),("signed_out",None))
+            run.side_effect=TimeoutExpired("gh",12)
+            self.assertEqual(github_auth_status(),("unverified",None))
+        with patch("git_repository.shutil.which",return_value=None):
+            self.assertEqual(github_auth_status(),("missing",None))
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,7 @@ from chat_markdown import configure_markdown, insert_markdown
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.1.11"
+VERSION = "0.1.12"
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
 MIN_SIDE_WIDTHS = {"workspaces":245,"inspector":300}
 MAX_SIDE_WIDTHS = {"workspaces":720,"inspector":850}
@@ -38,6 +38,9 @@ window { background: @window_bg_color; }
 .sidebar { background: @sidebar_bg_color; }
 .inspector { background: @sidebar_bg_color; }
 .inspector-tabs > button { min-width: 0; padding: 6px 8px; }
+.github-auth { min-height: 0; padding: 3px 5px; font-size: 11px; }
+.github-auth-ok { color: @success_color; }
+.github-auth-warning { color: @warning_color; }
 .section-label { font-weight: 700; font-size: 11px; letter-spacing: 1px; opacity: .72; }
 .heading { font-size: 19px; font-weight: 650; }
 .statusbar { padding: 6px 12px; background: @headerbar_bg_color; }
@@ -384,6 +387,7 @@ class Workbench(Adw.ApplicationWindow):
             toggle.set_active(drawer.get_show_sidebar())
         self.apply_side_widths()
         self.save_layout()
+        if drawer is self.right_drawer and drawer.get_show_sidebar():self.poll_git_once()
 
     def save_layout(self):
         try:
@@ -521,6 +525,7 @@ class Workbench(Adw.ApplicationWindow):
     def poll_git_once(self):
         if self.right_drawer.get_show_sidebar() and self.tabs.get_visible_child_name()=="git":
             self.git_inspector.refresh(quiet=True)
+            self.git_inspector.repo_controls.refresh_auth()
 
     def poll_git(self):
         self.poll_git_once()
@@ -531,6 +536,7 @@ class Workbench(Adw.ApplicationWindow):
 
     def toggle_inspector_drawer(self):
         self.right_drawer.set_show_sidebar(not self.right_drawer.get_show_sidebar())
+        self.poll_git_once()
 
     def open_reference(self):
         self.right_drawer.set_show_sidebar(True)
@@ -1377,7 +1383,7 @@ class Workbench(Adw.ApplicationWindow):
 
     def quit_client(self,*_):
         if getattr(self,"git_poll",0):GLib.source_remove(self.git_poll);self.git_poll=0
-        self.file_explorer.stop_monitors();self.terminal_panel.close()
+        self.file_explorer.stop_monitors();self.terminal_panel.close();self.git_inspector.repo_controls.close()
         if self.rpc:self.rpc.close()
         return False
 
