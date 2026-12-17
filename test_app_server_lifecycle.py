@@ -249,6 +249,18 @@ stream_max_retries = 0
                         assert provisional.acknowledge_submission(ticket,new_turn,batch)
                         assert provisional.observe_started(new_turn) and provisional.execution.can_interact
                         print("PASS real CLI launch reply after an unseen historical start and completion",flush=True)
+                        # Check both possible directions of an unfamiliar request
+                        # using the same actual CLI history and turn identities.
+                        for owned,unfamiliar,expected in ((live_turn,turn,"verified"),(turn,live_turn,"mixed")):
+                            held=SessionController();held.select(ident)
+                            generation=held.begin_submission()
+                            assert held.acknowledge_submission(generation,owned)
+                            assert held.observe_started(owned)
+                            assert held.observe_identity(unfamiliar["id"],request=True)
+                            assert held.provisional_turn==owned["id"] and not held.execution.can_stop
+                            assert held.busy and not held.execution.can_interact and not held.excluded_turns
+                            assert held.assignment_status(owned["id"],scan,held.pending_turns)==expected
+                        print("PASS post-ack request verification against older and newer real CLI turns",flush=True)
                         # A remembered ID must stay inert across an unsuccessful
                         # history request, including delivery of its late completion.
                         stale=SessionController();stale.select(ident);stale.begin_turn()

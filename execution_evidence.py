@@ -132,15 +132,35 @@ class ExecutionEvidence:
                                bool(assigned and ident not in self.excluded))
 
 
-def unresolved_events(events, reviewed=None):
-    """Do not show or answer an already resolved server request."""
-    resolved = {(e["params"].get("requestId"), e["params"].get("turnId"))
-                for e in events if e.get("method") == "serverRequest/resolved" and e.get("params")}
+class ResolvedRequests:
+    """Connection-local request identities. Keep no question or command payloads."""
+
+    def __init__(self):
+        self.keys = set()
+
+    def remember(self, params):
+        thread, turn, ident = params.get("threadId"), params.get("turnId"), params.get("requestId")
+        if thread and valid_id(ident):
+            self.keys.add((thread, turn, ident))
+
+    def matches(self, ident, params):
+        thread, turn = params.get("threadId"), params.get("turnId")
+        # The server may omit turnId. Request IDs then apply within this
+        # connection and thread, never to a different conversation.
+        return ((thread, turn, ident) in self.keys or (thread, None, ident) in self.keys)
+
+
+def unresolved_events(events, reviewed=None, *, resolutions=None):
+    """Skip resolved requests regardless of arrival order or verification outcome."""
+    if resolutions is None:
+        resolutions = ResolvedRequests()
     for event in events:
-        if "id" in event and "method" in event:
-            turn = (event.get("params") or {}).get("turnId")
-            if (event["id"], turn) in resolved or (event["id"], None) in resolved:
-                if reviewed is not None:
-                    reviewed.add(event["id"])
-                continue
+        if event.get("method") == "serverRequest/resolved":
+            resolutions.remember(event.get("params") or {})
+    for event in events:
+        if ("id" in event and "method" in event
+                and resolutions.matches(event["id"], event.get("params") or {})):
+            if reviewed is not None:
+                reviewed.add(event["id"])
+            continue
         yield event

@@ -504,6 +504,30 @@ class SessionControllerTests(unittest.TestCase):
         self.assertEqual(c.classify_launch(live,events,history),("incomplete",None))
         self.assertTrue(c.busy and c.awaiting_launch and not c.execution.can_interact)
 
+    def test_confirmed_assignment_survives_unfamiliar_identity_until_proven_mixed(self):
+        from session_controller import SessionController
+        from agent_pool_model import RecheckHistory
+        for request in (False,True):
+            c=SessionController();c.select("t")
+            current={"id":"live","status":"inProgress"}
+            self.assertTrue(c.acknowledge_submission(c.begin_submission(),current))
+            self.assertTrue(c.observe_started(current))
+            if request:self.assertTrue(c.observe_identity("other",request=True))
+            else:self.assertFalse(c.observe_started({"id":"other","status":"inProgress"}))
+            self.assertEqual(c.provisional_turn,"live")
+            self.assertFalse(c.execution.can_interact or c.execution.can_stop)
+            self.assertTrue(c.busy and not c.excluded_turns)
+            c.disconnected()
+            c.hydrate({"id":"t","status":{"type":"idle"}})
+            self.assertTrue(c.busy and c.verification_required)
+            scan=RecheckHistory("t");scan.append({"data":[current],"nextCursor":"older"})
+            self.assertEqual(c.assignment_status(c.provisional_turn,scan,c.pending_turns),"scan")
+            scan.append({"data":[{"id":"other","status":"interrupted"}]})
+            self.assertEqual(c.assignment_status(c.provisional_turn,scan,c.pending_turns),"verified")
+            c.observe_runtime("idle");c.observe_runtime("active")
+            self.assertTrue(c.unbound_activity and not c.provisional_turn)
+            self.assertIn("live",c.excluded_turns)
+
     def test_provisional_launch_permutations(self):
         from agent_pool_model import RecheckHistory
         from itertools import permutations

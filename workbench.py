@@ -37,7 +37,7 @@ import time
 import uuid
 from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
 from rpc_protocol import ProtocolError
-from execution_evidence import validated_page,validate_turns,unresolved_events
+from execution_evidence import ResolvedRequests,validated_page,validate_turns,unresolved_events
 from private_state import read_json, write_json, private_directory
 from session_controller import (SessionController, DraftStore, PendingRequest, is_reference_slash_command,
                                 archived_resume_error, disputed_outcomes, execution_identity, TERMINAL)
@@ -213,6 +213,7 @@ class Workbench(Adw.ApplicationWindow):
         self.updating_picker=False
         self.approvals={}
         self.reviewed_request_ids=set()
+        self.resolved_requests=ResolvedRequests()
         self.review_items={}
         self.active_approval_policy="never"
         self.active_sandbox_mode="read-only"
@@ -1087,7 +1088,7 @@ class Workbench(Adw.ApplicationWindow):
         self.stop_btn.set_tooltip_text("Interrupt current turn" if self.session.execution.can_stop else "Waiting for server to confirm the turn identity")
         self.prompt.set_editable(self.pending_steer is None and self.session.phase!="starting" and self.session.operation not in ("start","resume","reconcile","snapshot"))
         if hasattr(self,"reconnect_btn"):
-            uncertain=self.session.phase in ("uncertain","archived")
+            uncertain=self.session.phase in ("uncertain","archived") or self.session.required_policy is not None
             self.reconnect_btn.set_label("Recheck session" if self.ready else "Reconnect")
             self.reconnect_btn.set_visible((uncertain and self.ready) or (not self.ready and self.rpc is None and self.workspace_selected))
             self.reconnect_btn.set_sensitive(self.session.operation is None and not self.session.evidence.interrupt
@@ -1417,8 +1418,34 @@ class Workbench(Adw.ApplicationWindow):
         self.review_items.clear()
         self.render_approvals()
 
+    def resolve_server_request(self,params):
+        """A failed resume or history RPC cannot undo a server decision."""
+        ident=params.get("requestId")
+        record=self.approvals.get(ident) or self.questions.get(ident)
+        if record and record["threadId"]==params.get("threadId") and not params.get("turnId"):
+            params={**params,"turnId":record["turnId"]}
+        self.resolved_requests.remember(params)
+        if not record or not self.resolved_requests.matches(ident,record):return
+        self.approvals.pop(ident,None)
+        self.remove_questions(ident)
+        self.render_approvals();self.update_controls()
+
+    def known_request(self,ident,params):
+        # A request already awaiting review must not be auto-declined
+        # because a repeated notification reached disabled controls.
+        if params.get("threadId")!=self.thread_id:return False
+        record=self.approvals.get(ident) or self.questions.get(ident)
+        return ident in self.reviewed_request_ids or bool(record and record["turnId"]==params.get("turnId"))
+
+    def unresolved_requests(self,events):
+        for event in unresolved_events(events,resolutions=self.resolved_requests):
+            if ("id" in event and "method" in event
+                    and self.known_request(event["id"],event.get("params") or {})):continue
+            yield event
+
     def handle_server_request(self,message):
         method=message["method"]; ident=message["id"];params=message.get("params") or {}
+        if self.resolved_requests.matches(ident,params) or self.known_request(ident,params):return
         # No implicit grants. Only exact requests belonging to the current active turn can wait for review.
         if method==QUESTION_METHOD:self.receive_questions(ident,params)
         elif method==PERMISSION_APPROVAL:
@@ -2139,6 +2166,7 @@ class Workbench(Adw.ApplicationWindow):
         if self.rpc or not self.executable or self.auth_state!="authenticated" or self.closing:return
         self.set_status("Connecting to local app-server…")
         self.transport_generation+=1;generation=self.transport_generation
+        self.resolved_requests=ResolvedRequests()
         try:
             slots=threading.BoundedSemaphore(16)
             def enqueue(message):
@@ -2173,6 +2201,7 @@ class Workbench(Adw.ApplicationWindow):
     def disconnected(self,generation=None):
         if self.closing or (generation is not None and generation!=self.transport_generation):return False
         self.transport_generation+=1
+        self.resolved_requests=ResolvedRequests()
         was_busy=self.busy
         self.finish_streams();self.save_draft()
         if self.pending_steer:
@@ -2547,7 +2576,13 @@ class Workbench(Adw.ApplicationWindow):
         self.open_thread(row.thread["id"])
 
     def hold_foreground(self):
-        """Mixed execution evidence permits only a fresh identity check."""
+        """Lock controls while evidence is incomplete. Retire only proven ambiguity."""
+        if self.session.provisional_turn:
+            saved=self.workflow.guard_checkpoint(self.thread_id,self.session.provisional_turn,self.session.pending_turns)
+            self.set_status("Unfamiliar turn · Recheck session to verify ownership" if saved else
+                            "Checkpoint verification could not be saved · Recheck before closing")
+            self.update_controls()
+            return
         self.active_sandbox_mode="unknown";self.active_approval_policy="never"
         self.clear_turn_reviews()
         if self.launch_events:
@@ -2576,7 +2611,7 @@ class Workbench(Adw.ApplicationWindow):
                     self.active_sandbox_mode="unknown";self.active_approval_policy="never";self.clear_turn_reviews()
                 self.session.end_operation()
                 self.session.defer_requests(self.deferred_events)
-                for event in unresolved_events(self.deferred_events):
+                for event in self.unresolved_requests(self.deferred_events):
                     if "id" in event and "method" in event and self.rpc:
                         try:self.rpc.reject(event["id"])
                         except Exception:pass
@@ -2592,7 +2627,7 @@ class Workbench(Adw.ApplicationWindow):
             self.session.end_operation()
             self.session.defer_requests(self.deferred_events)
             # Never replay an unreviewed pending approval to a different conversation.
-            for event in unresolved_events(self.deferred_events):
+            for event in self.unresolved_requests(self.deferred_events):
                 if "id" in event and "method" in event and self.rpc:
                     try:self.rpc.reject(event["id"])
                     except Exception:pass
@@ -2609,13 +2644,16 @@ class Workbench(Adw.ApplicationWindow):
                 if thread["id"]!=ident or Path(thread.get("cwd") or self.project).resolve()!=Path(self.project).resolve():
                     raise RuntimeError("Server returned a different conversation or workspace")
                 saved=self.workflow.pending_outcomes(ident)
-                if saved:
+                guards=self.workflow.pending_verifications(ident)
+                if saved or guards:
                     self.switch_thread(ident)
                     self.session.begin_operation("reconcile",ident)
+                    for assignment,others in guards.items():
+                        self.session.pending_turns.update(others | {assignment})
                     for turn_id,outcome in saved.items():
                         self.session.retain_terminal(turn_id,outcome)
                 same=self.thread_id==ident
-                known=self.turn_id if same else None
+                known=(self.session.provisional_turn or self.turn_id) if same else None
                 inline=thread.get("turns",[])
                 validate_turns(inline,ident)
                 retired={t["id"] for t in inline if t["status"] in TERMINAL}
@@ -2631,7 +2669,11 @@ class Workbench(Adw.ApplicationWindow):
                         if observed and observed not in retired:active.add(observed)
                 status=(thread.get("status") or {}).get("type")
                 requests=any("id" in e and execution_identity(e) not in retired for e in events)
-                mixed=(same and self.session.unbound_activity) or len(active)>1 or terminal_conflict(inline,events)
+                if same and len(active)>1:
+                    for observed in active:
+                        if self.session.guard_assignment(observed):self.hold_foreground()
+                mixed=((same and self.session.unbound_activity) or terminal_conflict(inline,events)
+                       or (len(active)>1 and not (same and self.session.provisional_turn)))
                 needs_history=(mixed or requests or (same and (self.session.awaiting_history or self.session.evidence.requests
                                                              or self.session.pending_turns))
                                or any(e.get("method") in ("turn/started","turn/completed") for e in events)
@@ -2677,13 +2719,31 @@ class Workbench(Adw.ApplicationWindow):
                     pending=self.session.pending_turns | self.session.evidence.requests
                     return reconcile_agent(status,history.turns,history.cursor,events,round_start,known,pending,retired)
                 def commit(state,turn,history):
+                    original=self.session.provisional_turn
+                    held=set(guards)
+                    if original:held.add(original)
+                    required=self.session.pending_turns | self.session.evidence.requests
+                    for assignment in held:
+                        ownership=self.session.assignment_status(assignment,history,required)
+                        if ownership=="mixed":
+                            # Even a newer finished turn invalidates a snapshot
+                            # of the original task. A running replacement is Stop-only.
+                            self.session.excluded_turns.add(assignment)
+                            self.session.require_recheck(assignment,*required)
+                            self.hold_foreground()
+                        elif ownership!="verified":
+                            incomplete("history");return
+                        elif not self.workflow.guard_checkpoint(ident,assignment,None):
+                            incomplete("workflow");return
                     if state=="active" and (known or self.session.awaiting_history) and turn["id"]!=known:
                         self.session.require_recheck(turn["id"])
                         self.hold_foreground()
                     if self.session.unbound_activity:
                         if not self.workflow.exclude_ambiguous_turns():incomplete("workflow");return
                         self.session.confirm_runtime(history.turns)
-                    verified=[t for t in history.turns if t["id"] in self.session.awaiting_history]
+                    self.session.provisional_turn=None
+                    verified=[t for t in history.turns if t["id"] in self.session.awaiting_history
+                              or (t["id"] in held and t["status"] in TERMINAL)]
                     self.session.awaiting_history.clear()
                     self.session.pending_turns.clear()
                     self.session.evidence.requests.clear()
@@ -2693,22 +2753,32 @@ class Workbench(Adw.ApplicationWindow):
                     # here would replay the stale transition we just ruled out.
                     self.deferred_events=[e for e in events if e.get("method") not in
                                           ("turn/started","turn/completed","thread/status/changed")]
-                    finish(result,{**thread,"turns":[turn] if state=="active" else []})
+                    finish(result,{**thread,"turns":[turn] if state=="active" else []},original)
                     if verified and state!="active":self.workflow.observe_history(verified)
                 def request_page(params,listed,error):
                     if not mixed and not self.session.awaiting_history:params["itemsView"]="notLoaded"
                     self.request("thread/turns/list",params,listed,error)
                 inspect_turn_history(ident,request_page,current,classify,commit,retry,incomplete,self.set_status)
             self.request("thread/resume",{"threadId":ident,"excludeTurns":True},resumed,failed)
-        def finish(result,thread):
+        def finish(result,thread,original=None):
             self.archived_draft_keys.discard(key)
             self.switch_thread(ident)
+            prior=original or self.turn_id
+            expected=self.session.required_policy
+            if expected is None and (original or self.approvals or self.questions):
+                expected=(self.active_sandbox_mode,self.active_approval_policy)
             self.session.hydrate(thread)
+            self.session.required_policy=None
             if not self.session.busy:self.clear_turn_reviews()
             elif self.turn_id:self.prune_turn_requests()
             self.active_sandbox_mode,self.active_approval_policy=verified_resume_policy(result,self.project)
             if self.turn_id in self.session.excluded_turns:
                 self.active_sandbox_mode="unknown";self.active_approval_policy="never"
+            elif self.turn_id and self.turn_id==prior and expected is not None:
+                # A verified identity permits exact Stop. A changed or unknown
+                # policy cannot reactivate previous approval or question cards.
+                if self.active_sandbox_mode=="unknown" or expected!=(self.active_sandbox_mode,self.active_approval_policy):
+                    self.session.required_policy=expected
             preserve=recover and self.history_view_context==self.draft_key()
             if not preserve:
                 self.reset_transcript()
@@ -2727,14 +2797,19 @@ class Workbench(Adw.ApplicationWindow):
             if recover and self.pending_submission:
                 self.say("Workbench","A previous prompt had uncertain delivery. Its draft was preserved; check this conversation before sending it again. Workbench did not retry.")
                 self.pending_submission=None
-            self.set_status("Active turn recovered · Stop is available" if self.session.execution.can_stop else
+            self.set_status("Permissions changed · Stop only · Recheck session" if self.session.required_policy else
+                            "Active turn recovered · Stop is available" if self.session.execution.can_stop else
                             "Turn identity unconfirmed · recheck session before sending" if self.session.phase=="uncertain" else
                             "Connected · conversation ready")
             queued,self.deferred_events=self.deferred_events,[]
             # Resume verification is complete before any pending request
             # becomes actionable. Resolved requests receive no second reply.
-            for event in unresolved_events(queued,self.reviewed_request_ids):self.handle_message(event)
-            if self.turn_id:self.ensure_agent_turn({"id":self.turn_id},self.session.phase)
+            for event in self.unresolved_requests(queued):self.handle_message(event)
+            if self.turn_id:
+                self.ensure_agent_turn({"id":self.turn_id},self.session.phase)
+                if self.session.execution.can_interact and self.workflow.pending_task(self.turn_id):
+                    self.session.assignment_turn=self.turn_id
+            for record in self.approvals.values():record["token"]=object()
             self.render_approvals()
             self.update_controls()
             self.load_history()
@@ -2926,7 +3001,7 @@ class Workbench(Adw.ApplicationWindow):
 
     def drain_launch_events(self,ident):
         queued,self.launch_events=self.launch_events,[]
-        for event in unresolved_events(queued,self.reviewed_request_ids):
+        for event in self.unresolved_requests(queued):
             params=event.get("params") or {}
             method=event["method"]
             observed=(params.get("turn") or {}).get("id") if method in ("turn/started","turn/completed") else params.get("turnId")
@@ -2934,8 +3009,7 @@ class Workbench(Adw.ApplicationWindow):
                 # A request for a different turn is denied by the exact-ID
                 # policy. Do not feed it back as a new execution after the reply.
                 self.handle_server_request(event)
-            elif ident and method!="turn/started" and (observed==ident or
-                    (not observed and method=="serverRequest/resolved")):
+            elif ident and method!="turn/started" and observed==ident:
                 self.handle_message(event)
 
     def turn_started(self,turn,*,acknowledged=False):
@@ -2957,7 +3031,7 @@ class Workbench(Adw.ApplicationWindow):
             if acknowledged:self.accept_submission(turn["id"])
             self.set_status("Agent running")
             if acknowledged:self.drain_launch_events(turn["id"])
-        elif self.session.unbound_activity:
+        elif self.session.unbound_activity or self.session.provisional_turn:
             self.hold_foreground();return
         self.update_controls()
 
@@ -2989,10 +3063,15 @@ class Workbench(Adw.ApplicationWindow):
         if not self.session.observe_completed(turn):
             ident=turn.get("id")
             ticket=self.session.evidence.interrupt
-            if ticket and ticket.turn_id==ident and ticket.completion:
-                self.workflow.retain_outcome(self.thread_id,ident,ticket.completion["status"])
-            elif ident in self.session.awaiting_history:
-                self.workflow.retain_outcome(self.thread_id,ident,self.session.terminal_outcomes[ident])
+            if ((ticket and ticket.turn_id==ident and ticket.completion)
+                    or ident in self.session.awaiting_history):
+                # Retire a disputed capture before the Stop callback, Recheck
+                # or shutdown can recover it from the first persisted label.
+                if ident in self.session.excluded_turns:
+                    saved=self.workflow.retire_disputed(self.thread_id,ident)
+                    self.update_controls()
+                    if not saved:self.set_status("Checkpoint dispute could not be saved · Recheck before closing")
+                else:self.workflow.retain_outcome(self.thread_id,ident,turn.get("status"))
             return
         if self.session.operation=="snapshot":
             self.session.end_operation();self.reset_agent_activity()
@@ -3024,18 +3103,25 @@ class Workbench(Adw.ApplicationWindow):
     def handle_message(self,m):
         if hasattr(self,"agents") and self.agents.message(m):return False
         p=m.get("params") or {}
+        deferred=(self.session.operation in ("resume","reconcile") and p.get("threadId")==self.session.target)
+        if m.get("method")=="serverRequest/resolved":
+            # Resolve before either buffer. Leave any queued request as
+            # execution evidence, but never present or answer it again.
+            if p.get("threadId") and (deferred or p["threadId"]==self.thread_id):
+                self.resolve_server_request(p)
+            return False
         if p.get("threadId") and p.get("threadId")!=self.thread_id and (
                 p.get("turnId") or m.get("method") in ("turn/started","turn/completed") or
                 (m.get("method")=="thread/status/changed" and (p.get("status") or {}).get("type")=="active")):
             for key in tuple(self.drafts.recovery):
                 if key[1]==p["threadId"]:self.drafts.remember_recovery(key,None)
-        deferred=(self.session.operation in ("resume","reconcile") and p.get("threadId")==self.session.target)
         request="id" in m and "method" in m
+        if request and self.known_request(m["id"],p):return False
         method=m.get("method")
         if (not deferred and self.thread_id and p.get("threadId")==self.thread_id
                 and self.session.awaiting_launch and self.pending_submission):
             observed=(p.get("turn") or {}).get("id") if method in ("turn/started","turn/completed") else p.get("turnId")
-            if ((observed and observed not in self.session.finished) or method=="serverRequest/resolved"):
+            if observed and observed not in self.session.finished:
                 if len(self.launch_events)>=128:raise ProtocolError("Launch event buffer full")
                 if request or method in ("turn/started","turn/completed"):self.session.active_hint=True
                 self.launch_events.append(m)
@@ -3049,6 +3135,7 @@ class Workbench(Adw.ApplicationWindow):
                 if observed not in self.session.finished:self.session.observe_activity()
                 if deferred and request:
                     self.session.defer_requests([m])
+                    if self.session.guard_assignment(observed):self.hold_foreground()
                 elif self.session.observe_identity(observed,request=request):
                     self.hold_foreground()
             elif deferred and method=="thread/status/changed" and (self.turn_id or self.session.unbound_activity):
@@ -3098,7 +3185,7 @@ class Workbench(Adw.ApplicationWindow):
             if (method.startswith(("turn/","item/")) or (method=="thread/status/changed" and (p.get("status") or {}).get("type")=="active")):
                 self.session.observe_activity()
             return False
-        if (method.startswith(("item/","turn/","thread/")) or method=="serverRequest/resolved") and (not self.thread_id or p.get("threadId")!=self.thread_id):return False
+        if method.startswith(("item/","turn/","thread/")) and (not self.thread_id or p.get("threadId")!=self.thread_id):return False
         if p.get("threadId")==self.thread_id and self.thread_id:
             item=p.get("item")
             raw_id=p.get("turnId")
@@ -3160,14 +3247,6 @@ class Workbench(Adw.ApplicationWindow):
                 if self.agent_activity and self.agent_activity.phase not in TERMINAL:
                     self.agent_activity.phase="uncertain";self.agent_activity.changed()
                 self.render_approvals();self.update_controls()
-        elif method=="serverRequest/resolved":
-            request=self.approvals.get(p.get("requestId")) or self.questions.get(p.get("requestId"))
-            if request and p.get("turnId") and p["turnId"]!=request["turnId"]:return False
-            if p.get("requestId") not in self.approvals and p.get("requestId") not in self.questions:return False
-            self.approvals.pop(p.get("requestId"),None)
-            self.remove_questions(p.get("requestId"))
-            self.reviewed_request_ids.add(p.get("requestId"))
-            self.render_approvals();self.update_controls()
         elif method=="item/agentMessage/delta":
             key=(p.get("turnId"),p.get("itemId")) if p.get("turnId") and p.get("itemId") else None
             self.append_stream(p.get("itemId"),p.get("delta",""),key)

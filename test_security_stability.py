@@ -9,6 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 from backend import Rpc
+from execution_evidence import ResolvedRequests,unresolved_events
 from rpc_protocol import parse_frame,encode_frame,ProtocolError
 from private_state import read_json,write_json
 from workspace_data import preview_file,directory_entries,_git,git_status
@@ -133,6 +134,38 @@ class SecurityTests(unittest.TestCase):
                          ({**p,"command":"a"*160000},{}),({**p,"threadId":""},{})):
             with self.subTest(bad=tuple(bad.keys())):self.assertFalse(approval_preview(COMMAND_APPROVAL,bad,item)[2])
         self.assertFalse(approval_preview(FILE_APPROVAL,p,{"changes":[{"path":"x","diff":"a"*160000}]})[2])
+
+    def test_resolution_across_failed_checks(self):
+        scope={"threadId":"thread","turnId":"turn"}
+        for method in (COMMAND_APPROVAL,FILE_APPROVAL,"item/tool/requestUserInput"):
+            request={"id":17,"method":method,"params":scope}
+            resolved={"method":"serverRequest/resolved","params":{**scope,"requestId":17}}
+            for events in ([request,resolved],[resolved,request],[request,request,resolved,resolved]):
+                with self.subTest(method=method,order=[e["method"] for e in events]):
+                    connection=ResolvedRequests()
+                    drained=list(unresolved_events(events,resolutions=connection))
+                    self.assertNotIn(request,drained)
+                    # Either RPC may fail. Discard the entire batch, then
+                    # replay the same request on two later history attempts.
+                    for _ in range(2):
+                        self.assertEqual(list(unresolved_events([request],resolutions=connection)),[])
+                    self.assertEqual(list(unresolved_events([request],resolutions=ResolvedRequests())),[request])
+
+    def test_request_resolution_scope(self):
+        scope={"threadId":"first","turnId":"turn"}
+        connection=ResolvedRequests()
+        connection.remember({**scope,"requestId":0})
+        self.assertTrue(connection.matches(0,scope))
+        self.assertFalse(connection.matches("0",scope))
+        self.assertFalse(connection.matches(0,{**scope,"threadId":"second"}))
+        self.assertFalse(connection.matches(0,{**scope,"turnId":"other"}))
+        connection.remember({"threadId":"first","requestId":"server-id"})
+        self.assertTrue(connection.matches("server-id",scope))
+        self.assertFalse(connection.matches("server-id",{**scope,"threadId":"second"}))
+        request={"method":COMMAND_APPROVAL,"id":13,"params":scope}
+        for other in ({"threadId":"second","turnId":"turn"},{**scope,"turnId":"other"},{"threadId":"second"},{}):
+            event={"method":"serverRequest/resolved","params":{**other,"requestId":13}}
+            self.assertEqual(list(unresolved_events([request,event])),[request,event])
 
     def test_resume_policy_fail_closed(self):
         base={"sandbox":{"type":"workspaceWrite","networkAccess":False,"writableRoots":["/tmp/fixture"]},"approvalPolicy":"on-request","approvalsReviewer":"user"}

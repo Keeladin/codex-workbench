@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.10 — 2026-12-17
+
+- Retire disputed foreground checkpoints as soon as completion reports conflict. Keep the task linked and prevent reopening the conversation from recreating the checkpoint.
+- Remove resolved approvals and questions immediately. A failed resume, timeout or invalid history response cannot restore a resolved decision on retry.
+- Verify unfamiliar turns before and after launch acknowledgement using the same history checks. Preserve the original assignment and pending decisions while verifying older activity. Keep steering and decisions inactive if permissions changed.
+- Remember which turn IDs need verification after restart. Withhold the original checkpoint if a newer execution has already finished. No approval text or answers are stored in this record.
+
 ## 1.0.9 — 2026-12-17
 
 - Match each Stop reply to its connection, conversation, turn and interrupt attempt. Hold early completions until the reply arrives. A failed interrupt requires Recheck even if an error arrived first.

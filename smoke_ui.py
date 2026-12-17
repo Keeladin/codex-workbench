@@ -362,7 +362,14 @@ def main():
         result("thread/resume",{"thread":{"id":win.thread_id,"cwd":str(project),"status":{"type":"active"}}})
         result("thread/turns/list",{"data":[{"id":"turn-1","status":"inProgress"}]})
         assert win.stop_btn.get_sensitive() and win.turn_id=="turn-1"
-        assert win.approval_rows.get_sensitive()
+        assert not win.approval_rows.get_sensitive() and win.reconnect_btn.get_visible()
+        assert 901 in win.approvals and len(rpc.responses)==before
+        win.recover_session()
+        result("thread/resume",{"thread":{"id":win.thread_id,"cwd":str(project),"status":{"type":"active"}},
+               "sandbox":{"type":"workspaceWrite","networkAccess":False,"writableRoots":[str(project)]},
+               "approvalPolicy":"on-request","approvalsReviewer":"user"})
+        result("thread/turns/list",{"data":[{"id":"turn-1","status":"inProgress"}]})
+        assert win.stop_btn.get_sensitive() and win.approval_rows.get_sensitive()
         win.decide_approval(901,"decline");assert rpc.responses[-1]==(901,{"decision":"decline"})
         notification("turn/completed",{"turn":{"id":"turn-1","status":"failed","error":{"message":"fixture agent failed"}}})
         assert not win.busy and win.turn_id is None and "fixture agent failed" in names(win.buffer)
@@ -931,6 +938,147 @@ def main():
         assert not any(c["turn"] in (live["id"],other["id"],prior["id"]) for c in wf.board["checkpoints"])
         prompt.set_text("");win.cancel_pending()
         print("PASS interrupted launch verification preserves draft and withholds unowned execution controls",flush=True)
+        def recovery_request_pair(tag,rid):
+            active={"id":tag,"status":"inProgress"}
+            prompt.set_text("Recovery fixture "+tag);send_prompt()
+            win.active_sandbox_mode="read-only";win.active_approval_policy="on-request"
+            result("turn/start",{"turn":active})
+            scope={"threadId":win.thread_id,"turnId":tag}
+            approval={**live_request,"id":rid,"params":{**live_request["params"],**scope}}
+            question={"id":rid+1,"method":"item/tool/requestUserInput","params":{**scope,"isBlocking":True,
+                      "questions":[{"id":"secret","header":"Input","question":"Test value",
+                                    "isOther":True,"isSecret":True,"options":None}]}}
+            win.handle_message(approval);win.handle_message(question)
+            assert wf.pending_task(tag) and rid in win.approvals
+            field=win.questions[rid+1]["card"].fields["secret"][2]
+            field.set_text("temporary-fixture-only")
+            return active,approval,question,field
+
+        # Retire visible and queued decisions immediately on the same connection.
+        # A subsequent history error or timeout cannot resurrect their controls.
+        for ix,mode in enumerate(("resume","rpc","timeout","foreign")):
+            rid=15000+10*ix
+            active,approval,question,field=recovery_request_pair("resolve-"+mode,rid)
+            scope={"turnId":active["id"]}
+            before=len(rpc.responses)
+            win.stop_turn();error("turn/interrupt")
+            win.recover_session()
+            if mode!="resume":resume_active()
+            notification("serverRequest/resolved",{"turnId":"elsewhere","requestId":rid})
+            notification("serverRequest/resolved",{"threadId":"elsewhere","requestId":rid+1})
+            assert rid in win.approvals and rid+1 in win.questions
+            queued=[{**approval,"id":rid+2},{**question,"id":rid+3}]
+            for msg in queued:win.handle_message(msg)
+            for offset in range(4):
+                params={"requestId":rid+offset}
+                if offset%2==0:params.update(scope)
+                notification("serverRequest/resolved",params)
+            assert not win.approvals and not win.questions and field.get_text()==""
+            if mode=="resume":error("thread/resume")
+            else:fail_verification(mode)
+            assert win.busy and not win.can_steer() and len(rpc.responses)==before
+            win.recover_session();resume_active()
+            for msg in [approval,question,*queued]:win.handle_message(msg)
+            result("thread/turns/list",{"data":[active]})
+            for msg in [approval,question,*queued]:win.handle_message(msg)
+            assert win.can_steer() and win.stop_btn.get_sensitive() and not win.approvals and not win.questions
+            assert len(rpc.responses)==before
+            notification("turn/completed",{"turn":dict(active,status="completed")})
+            assert not win.busy
+            win.cancel_pending()
+        print("PASS resolved foreground decisions, secret erasure, four Recheck failures and duplicate delivery",flush=True)
+
+        # History, not the order of the launch reply and an unrelated request,
+        # decides whether the original assignment and its controls may return.
+        for ix,method in enumerate((*methods,"turn/started")):
+            rid=15100+10*ix
+            active,approval,question,field=recovery_request_pair(f"known-assignment-{ix}",rid)
+            old={"id":f"unseen-older-{ix}","status":"interrupted"}
+            prior_token=win.approvals[rid]["token"]
+            if method=="turn/started":notification(method,{"turn":dict(old,status="inProgress")})
+            else:
+                win.handle_message({**approval,"id":rid+2,"method":method,
+                                    "params":{**approval["params"],"turnId":old["id"]}})
+                assert sum(i==rid+2 for i,_ in rpc.responses)==1
+            assert_locked("")
+            assert win.reconnect_btn.get_visible() and wf.pending_task(active["id"])
+            assert rid in win.approvals and rid+1 in win.questions and not win.can_answer_questions(rid+1)
+            before=len(rpc.responses)
+            win.handle_message(approval);win.handle_message(question)
+            win.decide_approval(rid,"accept",prior_token);win.answer_questions(rid+1,{},skip=True)
+            assert len(rpc.responses)==before and field.get_text()=="temporary-fixture-only"
+            if ix==0:
+                win.recover_session();resume_active();fail_verification("rpc")
+                assert_locked("")
+                win.recover_session()
+                result("thread/resume",{"thread":payload,"approvalPolicy":"never","approvalsReviewer":"user",
+                       "sandbox":{"type":"readOnly","networkAccess":False}})
+                result("thread/turns/list",{"data":[active,old]})
+                assert win.stop_btn.get_sensitive() and not win.can_answer_questions(rid+1)
+                assert not win.approval_rows.get_sensitive() and win.reconnect_btn.get_visible()
+            win.recover_session();resume_active()
+            if ix==1:
+                page={"data":[active]+[{"id":f"earlier-confirmed-{j}","status":"completed"} for j in range(11)],
+                      "nextCursor":"old-assignment"}
+                result("thread/turns/list",page)
+                assert rpc.calls[-1][2]["cursor"]=="old-assignment"
+                assert_locked("")
+                result("thread/turns/list",{"data":[old]})
+                assert_locked("")
+                result("thread/turns/list",page)
+            else:result("thread/turns/list",{"data":[active,old]})
+            assert win.turn_id==active["id"] and win.stop_btn.get_sensitive() and not win.can_steer()
+            assert wf.pending_task(active["id"]) and not wf.pending_task(old["id"])
+            assert win.can_answer_questions(rid+1) and field.get_text()=="temporary-fixture-only"
+            win.decide_approval(rid,"accept",prior_token)
+            assert len(rpc.responses)==before and rid in win.approvals
+            win.decide_approval(rid,"decline");win.answer_questions(rid+1,{},skip=True)
+            assert win.can_steer() and len(rpc.responses)==before+2 and not field.get_text()
+            notification("turn/completed",{"turn":dict(active,status="completed")})
+            assert not win.busy
+            assert [c["turn"] for c in wf.board["checkpoints"] if c["turn"] in (active["id"],old["id"])]==[active["id"]]
+            win.cancel_pending()
+        print("PASS post-ack stale requests and starts preserve assignment, policy, answers and one checkpoint",flush=True)
+
+        for ix,newer in enumerate((False,True)):
+            rid=15200+ix*10
+            active,approval,question,field=recovery_request_pair(f"held-completion-{ix}",rid)
+            other={"id":f"independent-{ix}","status":"completed"}
+            win.handle_message({**approval,"id":rid+2,"params":{**approval["params"],"turnId":other["id"]}})
+            terminal=dict(active,status="completed")
+            notification("turn/completed",{"turn":terminal})
+            assert_locked("")
+            assert not any(c["turn"]==active["id"] for c in wf.board["checkpoints"])
+            win.recover_session();result("thread/resume",{"thread":idle_payload})
+            result("thread/turns/list",{"data":[other,terminal] if newer else [terminal,other]})
+            assert not win.busy and not field.get_text() and not win.approvals and not win.questions
+            assert sum(c["turn"]==active["id"] for c in wf.board["checkpoints"])==int(not newer)
+            assert not wf.pending_task(active["id"])
+            win.cancel_pending()
+        print("PASS held foreground completion requires newest verified assignment even when both turns ended",flush=True)
+        # Reopen before Recheck. Only the persisted identities and history
+        # are available after transport loss. The cards and answers must be gone.
+        for ix,newer in enumerate((True,False)):
+            rid=15300+ix*10
+            live,req,question,field=recovery_request_pair(f"reload-held-{ix}",rid)
+            other={"id":f"independent-reload-{ix}","status":"completed","items":[]}
+            win.handle_message({**req,"id":rid+2,"params":{**req["params"],"turnId":other["id"]}})
+            end=dict(live,status="completed",items=[])
+            notification("turn/completed",{"turn":end})
+            assert other["id"] in wf.pending_verifications(win.thread_id)[live["id"]]
+            assert "temporary-fixture-only" not in wf.store.path.read_text()
+            win.disconnected();win.session.select(win.thread_id);wf.board=wf.store.load()
+            assert not field.get_text() and not win.approvals and not win.questions
+            rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session()
+            result("thread/resume",{"thread":idle_payload})
+            assert_locked("")
+            history=[other,end] if newer else [end,other]
+            result("thread/turns/list",{"data":history})
+            wf.observe_history(history)
+            assert not win.busy and not wf.pending_task(live["id"])
+            assert sum(c["turn"]==live["id"] for c in wf.board["checkpoints"])==int(not newer)
+            win.cancel_pending()
+        print("PASS held foreground ownership across workflow reload with no stored answers",flush=True)
         def remove_recovery_fixture(board):
             board["tasks"]=[t for t in board["tasks"] if t["id"]!=task["id"]]
             board["checkpoints"]=[c for c in board["checkpoints"] if c["task"]!=task["id"]]

@@ -11,11 +11,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from execution_evidence import TERMINAL
+from rpc_protocol import valid_id
 from workspace_data import git_status, _git
 
 STATES = ("To do", "In progress", "Blocked", "Done")
 LIMIT = 4 * 1024 * 1024
 MAX_RECORDS = 100
+MAX_GUARD_TURNS = 32
+
+
+def valid_guard(turns):
+    return (isinstance(turns,list) and 0<len(turns)<=MAX_GUARD_TURNS
+            and all(isinstance(t,str) and len(t)<=256 and valid_id(t) for t in turns)
+            and len(set(turns))==len(turns))
 
 
 def now():
@@ -85,6 +93,8 @@ class WorkflowStore:
                         raise ValueError("Invalid pending checkpoint.")
                     if "outcome" in pending and (not isinstance(pending["outcome"],str) or pending["outcome"] not in TERMINAL):
                         raise ValueError("Invalid checkpoint outcome.")
+                    if "verify_turns" in pending and not valid_guard(pending["verify_turns"]):
+                        raise ValueError("Invalid checkpoint verification identities.")
                 if key=="reviews" and not isinstance(item.get("event_turn",""),str):
                     raise ValueError("Invalid review event identity.")
                 seen.add(item["id"])
@@ -118,6 +128,20 @@ class WorkflowStore:
 
 def active_task(board, thread):
     return next((t for t in board["tasks"] if thread and t["thread"] == thread and t["status"] == "In progress"), None)
+
+
+def pending_tasks(board, thread, turns):
+    """Select captures by their original identity, independent of later task edits."""
+    return [task for task in board["tasks"] if (pending := task.get("pending"))
+            and pending["thread"] == thread and pending["turn"] in turns]
+
+
+def retire_pending(board, thread, turns):
+    """Withdraw automatic checkpoint eligibility without unlinking or editing the task."""
+    matches = pending_tasks(board, thread, turns)
+    for task in matches:
+        task.pop("pending")
+    return bool(matches)
 
 
 def link_task(board, task_id, thread):

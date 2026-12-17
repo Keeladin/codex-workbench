@@ -3,12 +3,57 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from agent_activity import TurnActivity
 from agent_snapshot import WorkspaceSnapshot
 from workflow_model import (WorkflowStore, record, active_task, link_task, review_target,
                             checkpoint, add_checkpoint, report_text)
+
+
+def replay_interrupts(directory, *, reopen):
+    """Exercise the real handlers with disposable storage and no display or CLI."""
+    from types import MethodType
+    from unittest.mock import Mock
+    from workbench import Workbench, WorkflowPanel, SessionController
+
+    class Panel:
+        closed=False
+        launch_review_id=None
+        def __getattr__(self,name):
+            return MethodType(getattr(WorkflowPanel,name),self)
+        def render(self):pass
+        def message(self,text):pass
+
+    results=[]
+    for conflict in (False,True):
+        for acknowledged in (False,True):
+            thread=f"fixture-{conflict}-{acknowledged}"
+            session=SessionController();session.select(thread)
+            owner=Mock(session=session,thread_id=thread,turn_id="same-id",transport_generation=1)
+            owner.ensure_agent_turn.return_value=None
+            owner.draft_key.return_value=(directory,thread)
+            owner.complete_turn=MethodType(Workbench.complete_turn,owner)
+            panel=Panel();panel.owner=owner;owner.workflow=panel
+            panel.store=WorkflowStore(Path(directory)/"state",directory)
+            panel.board=panel.store.load();panel.capture={}
+            turn={"id":owner.turn_id,"status":"inProgress"}
+            terminal=dict(turn,status="failed")
+            if reopen:
+                session.hydrate({"id":thread,"status":{"type":"idle"},"turns":[terminal]})
+                panel.observe_history([terminal]);panel.observe_history([terminal])
+            else:
+                task=record(title="Test",notes="",thread=thread,status="In progress")
+                panel.mutate(lambda board:board["tasks"].append(task))
+                session.begin_turn();session.observe_started(turn);panel.turn_started(turn)
+                Workbench.stop_turn(owner)
+                owner.complete_turn(terminal)
+                owner.complete_turn(dict(turn,status="completed") if conflict else terminal)
+                if acknowledged:owner.request.call_args.args[2]({})
+            results.append([bool(active_task(panel.board,thread)),bool(panel.pending_task(turn["id"])),
+                            sum(c["thread"]==thread for c in panel.board["checkpoints"])])
+    return results
 
 
 class WorkflowTests(unittest.TestCase):
@@ -42,6 +87,34 @@ class WorkflowTests(unittest.TestCase):
             for invalid in ("inProgress","unknown",42,{}):
                 pending["outcome"]=invalid;store.save(board)
                 with self.assertRaisesRegex(ValueError,"checkpoint outcome"):store.load()
+
+    def test_pending_history_verification_is_bounded_and_optional(self):
+        with tempfile.TemporaryDirectory() as d:
+            store=WorkflowStore(Path(d)/"state",d);board=store.load()
+            pending=dict(thread="t",turn="live",title="Task",notes="",status="In progress")
+            board["tasks"].append(record(title="Task",notes="",thread="t",status="In progress",pending=pending))
+            pending["verify_turns"]=["other"]
+            store.save(board)
+            self.assertEqual(store.load(),board)
+            for invalid in ([],[""],"bad",[3],["a","a"],["a"*257],[str(i) for i in range(33)]):
+                pending["verify_turns"]=invalid
+                store.save(board)
+                with self.assertRaisesRegex(ValueError,"verification identities"):store.load()
+
+    def test_disputed_capture_stays_retired_in_fresh_process(self):
+        with tempfile.TemporaryDirectory() as d:
+            # Rows are matching outcomes before/after the interrupt reply,
+            # then conflicting outcomes before/after. All use the same turn ID
+            # on different conversations. No Recheck occurs before reopening.
+            def run(phase):
+                probe=("import json,sys; from test_workflow import replay_interrupts; "
+                       "print(json.dumps(replay_interrupts(sys.argv[1],reopen=sys.argv[2]=='read')))")
+                output=subprocess.check_output([sys.executable,"-c",probe,d,phase],
+                                               cwd=Path(__file__).resolve().parent,text=True,timeout=15)
+                return json.loads(output)
+            # Each result is [task still linked, pending checkpoint, saved count].
+            self.assertEqual(run("write"),[[True,True,0],[True,False,1],[True,False,0],[True,False,0]])
+            self.assertEqual(run("read"),[[True,False,1],[True,False,1],[True,False,0],[True,False,0]])
 
     def test_task_link_exclusive_and_status(self):
         board={"tasks":[record(title="First",notes="",status="To do",thread=""),record(title="Second",notes="",status="Blocked",thread="")]}

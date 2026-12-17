@@ -6,8 +6,9 @@ from pathlib import Path
 from gi.repository import Adw, Gtk, GLib
 from inspector_views import column, row, label, action, scrolled, clear_list, expanded_preview
 from agent_activity import TurnActivity
-from workflow_model import (WorkflowStore, STATES, TERMINAL, record, active_task, link_task,
-                            review_target, report_text, checkpoint, add_checkpoint, refresh_checkpoint, transfer_replacement_task)
+from workflow_model import (WorkflowStore, STATES, TERMINAL, record, active_task, link_task, valid_guard,
+                            review_target, report_text, checkpoint, add_checkpoint, refresh_checkpoint,
+                            transfer_replacement_task, pending_tasks, retire_pending)
 
 
 class WorkflowPanel(Gtk.Box):
@@ -436,33 +437,52 @@ class WorkflowPanel(Gtk.Box):
         return {p["turn"]:p["outcome"] for task in self.board["tasks"]
                 if (p:=task.get("pending")) and p["thread"]==thread and p.get("outcome")}
 
+    def pending_verifications(self,thread):
+        if not self.board:return {}
+        return {p["turn"]:set(p["verify_turns"]) for task in self.board["tasks"]
+                if (p:=task.get("pending")) and p["thread"]==thread and p.get("verify_turns")}
+
+    def guard_checkpoint(self,thread,ident,others):
+        """Keep only execution IDs on disk until scoped history proves ownership."""
+        if not self.board or not pending_tasks(self.board,thread,{ident}):return True
+        existing=self.pending_verifications(thread).get(ident,set())
+        required=(existing | set(others))-{ident} if others is not None else set()
+        if required==existing:return True
+        if required and not valid_guard(list(required)):
+            # Never truncate evidence and then attribute a mixed snapshot.
+            return self.retire_disputed(thread,ident)
+        def update(board):
+            for task in pending_tasks(board,thread,{ident}):
+                if required:task["pending"]["verify_turns"]=sorted(required)
+                else:task["pending"].pop("verify_turns",None)
+        return self.mutate(update)
+
     def retain_outcome(self,thread,ident,status):
-        """Persist only the status on the exact pending task, never the event."""
-        if not self.board:return
-        def matches(task):
-            p=task.get("pending") or {}
-            return p.get("thread")==thread and p.get("turn")==ident and "outcome" not in p
-        if any(matches(task) for task in self.board["tasks"]):
-            def store(board):
-                for task in board["tasks"]:
-                    if matches(task):task["pending"]["outcome"]=status
-            self.mutate(store)
+        """Store a single outcome only while all observations agree."""
+        if not self.board or status not in TERMINAL:return True
+        matches=pending_tasks(self.board,thread,{ident})
+        if any(t["pending"].get("outcome",status)!=status for t in matches):
+            return self.retire_disputed(thread,ident)
+        if all("outcome" in t["pending"] for t in matches):return True
+        def store(board):
+            for task in pending_tasks(board,thread,{ident}):
+                task["pending"]["outcome"]=status
+        return self.mutate(store)
+
+    def _retire_captures(self,thread,turns):
+        for ident in turns:
+            self.capture.pop((thread,ident),None)
+        if not self.board or not pending_tasks(self.board,thread,turns):return True
+        return self.mutate(lambda board:retire_pending(board,thread,turns))
+
+    def retire_disputed(self,thread,ident):
+        """Withdraw ownership now, even while the interrupt reply is outstanding."""
+        if thread==self.owner.thread_id:
+            self.owner.session.excluded_turns.add(ident)
+        return self._retire_captures(thread,{ident})
 
     def exclude_ambiguous_turns(self):
-        """Retire only interrupted checkpoint captures, keeping the task link."""
-        thread=self.owner.thread_id
-        excluded=self.owner.session.excluded_turns
-        for ident in excluded:
-            self.capture.pop((thread,ident),None)
-        def affected(task):
-            pending=task.get("pending") or {}
-            return pending.get("thread")==thread and pending.get("turn") in excluded
-        if self.board and any(affected(t) for t in self.board["tasks"]):
-            def retire(board):
-                for task in board["tasks"]:
-                    if affected(task):task.pop("pending")
-            return self.mutate(retire)
-        return True
+        return self._retire_captures(self.owner.thread_id,self.owner.session.excluded_turns)
 
     def turn_started(self, turn):
         ident = turn.get("id")
@@ -494,10 +514,10 @@ class WorkflowPanel(Gtk.Box):
         self.save_task_checkpoint(turn,model)
 
     def pending_task(self,ident):
-        for task in self.board["tasks"]:
-            pending=task.get("pending") or {}
-            if pending.get("thread")==self.owner.thread_id and pending.get("turn")==ident:
-                return {**task,**pending}
+        if not self.board:return None
+        matches=pending_tasks(self.board,self.owner.thread_id,{ident})
+        if len(matches)==1:
+            return {**matches[0],**matches[0]["pending"]}
         return None
 
     def save_task_checkpoint(self,turn,model,recovery=False):
@@ -505,10 +525,14 @@ class WorkflowPanel(Gtk.Box):
         # Only the task captured at a verified start or its exact persisted
         # association can own the result. A newer task link proves nothing.
         key=(self.owner.thread_id,ident)
-        task=self.capture.get(key) or self.pending_task(ident)
-        if not self.owner.session.can_checkpoint(turn,assigned=bool(task)):return
+        pending=self.pending_task(ident)
+        if pending and pending.get("verify_turns"):return
+        task=self.capture.get(key) or pending
         expected=self.pending_outcomes(self.owner.thread_id).get(ident)
-        if expected and expected!=turn["status"]:return
+        if expected and expected!=turn["status"]:
+            self.retire_disputed(self.owner.thread_id,ident)
+            return
+        if not self.owner.session.can_checkpoint(turn,assigned=bool(task)):return
         self.capture.pop(key,None)
         entry=checkpoint(task,self.store.workspace,self.owner.thread_id,ident,turn["status"],model)
         def change(board):
