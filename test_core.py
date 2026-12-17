@@ -41,6 +41,81 @@ for line in sys.stdin:
                 rpc.proc.stdin.close()
                 rpc.proc.stdout.close()
 
+class ItemHistoryTests(unittest.TestCase):
+    params={"threadId":"thread","limit":12,"sortDirection":"desc","itemsView":"full"}
+    header={"id":"turn","status":"completed","itemsView":"notLoaded","items":[]}
+    row={"turnId":"turn","item":{"id":"item","type":"agentMessage","text":"saved"}}
+
+    def test_large_page_preserves_all_intermediate_messages_without_large_frames(self):
+        from session_history import request_turn_page,page_messages,ITEM_PAGE_SIZE
+        from rpc_protocol import MAX_FRAME,encode_frame,parse_frame
+        headers=[dict(self.header,id=str(i)) for i in range(12)]
+        data="x"*(MAX_FRAME//10)
+        pages=[];calls=[]
+        def request(method,params,done,failed):
+            calls.append(method)
+            if method=="thread/turns/list":
+                self.assertEqual(params["itemsView"],"notLoaded")
+                result={"data":headers,"nextCursor":"older"}
+            else:
+                self.assertEqual(method,"thread/items/list")
+                self.assertEqual(params["limit"],ITEM_PAGE_SIZE)
+                turn=params["turnId"]
+                def entry(item):return {"turnId":turn,"item":item}
+                if "cursor" in params:
+                    self.assertEqual(params["cursor"],"next-"+turn)
+                    result={"data":[entry({"id":"b","type":"agentMessage","text":"end "+turn})]}
+                else:
+                    result={"data":[entry({"id":"a","type":"agentMessage","text":"start "+turn}),
+                                    entry({"id":"cmd","type":"commandExecution","aggregatedOutput":data})],
+                            "nextCursor":"next-"+turn}
+            raw=encode_frame({"id":len(calls),"result":result})
+            done(parse_frame(raw)["result"])
+        self.assertGreater(len(data)*12,MAX_FRAME)
+        request_turn_page(request,self.params,lambda:True,pages.append,self.fail,transcript=True)
+        self.assertEqual(len(calls),25)
+        self.assertEqual(pages[0]["nextCursor"],"older")
+        turns=pages[0]["data"]
+        self.assertEqual([text for _,_,text in page_messages(turns)],
+                         [f"{part} {i}" for i in reversed(range(12)) for part in ("start","end")])
+        self.assertEqual(len(turns[0]["items"]),3)
+        self.assertTrue(all(len(t["items"])==2 for t in turns[1:]))
+
+    def test_reject_ambiguous_or_wrong_item_pages_atomically(self):
+        from session_history import request_turn_page,ITEM_PAGE_SIZE
+        for bad in ({"data":[dict(self.row,turnId="wrong")]},{"data":[self.row],"threadId":"foreign"},
+                    {"data":[self.row,self.row]},{"data":[dict(self.row,item={})]},
+                    {"data":[],"nextCursor":"loop"},{"data":[self.row],"nextCursor":"loop"},
+                    {"data":[self.row]*(ITEM_PAGE_SIZE+1)},{"data":[self.row],"nextCursor":42}):
+            with self.subTest(keys=list(bad)):
+                errors=[]
+                def request(method,params,done,failed):
+                    if method=="thread/turns/list":done({"data":[self.header]})
+                    else:done(bad)
+                request_turn_page(request,self.params,lambda:True,self.fail,errors.append,transcript=True)
+                self.assertEqual(errors,["history"])
+
+    def test_disputed_execution_or_revision_during_read_cannot_restore_controls(self):
+        from session_history import request_turn_page
+        head={"data":[self.header],"itemsRevision":"original"}
+        for changed in (dict(head,itemsRevision="changed"),dict(head,nextCursor="new"),
+                        dict(head,data=[dict(self.header,status="inProgress")]),dict(head,data=[])):
+            replies=iter((head,{"data":[self.row]},changed))
+            errors=[]
+            request_turn_page(lambda method,p,done,fail:done(next(replies)),self.params,lambda:True,self.fail,errors.append)
+            self.assertEqual(errors,["history"])
+
+    def test_history_item_limits_preserve_atomic_delivery(self):
+        from session_history import request_turn_page
+        from unittest.mock import patch
+        for limit in ("MAX_ITEM_PAGES","MAX_RETAINED_BYTES"):
+            errors=[]
+            replies=iter(({"data":[self.header]},{"data":[self.row],"nextCursor":"more"}))
+            with patch("session_history."+limit,1):
+                request_turn_page(lambda method,p,done,fail:done(next(replies)),self.params,lambda:True,self.fail,errors.append)
+            self.assertEqual(errors,["limit"])
+
+
 class ReferenceAndHistoryTests(unittest.TestCase):
     def test_multiline_clap_help(self):
         from catalog import parse_help,merge_reference

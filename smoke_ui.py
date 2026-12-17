@@ -1146,13 +1146,21 @@ def main():
             card=win.approvals[rid];old=card["token"]
             assert card["accept"] and "ORIGINAL" in card["preview"]
             win.stop_turn();error("turn/interrupt");win.recover_session();resume_active()
-            assert rpc.calls[-1][2]["itemsView"]=="full"
+            assert rpc.calls[-1][2]["itemsView"]=="notLoaded"
             notification("item/fileChange/patchUpdated",{**scope,"changes":patch_item("REVISED")["changes"]})
             assert old is not card["token"] and not card["accept"] and "ORIGINAL" not in card["preview"]
             fail_verification(mode)
             for items,valid in (([],False),([patch_item("ORIGINAL")],False),([patch_item("REVISED")],True)):
                 win.recover_session();resume_active()
-                result("thread/turns/list",{"data":[dict(active,items=items)]})
+                if valid:
+                    head={"data":[dict(active,items=[],itemsView="notLoaded")],"itemsRevision":"same"}
+                    result("thread/turns/list",head)
+                    assert not card["accept"] and not win.session.execution.can_interact
+                    result("thread/items/list",{"data":[{"turnId":active["id"],"item":items[0]}]})
+                    assert not card["accept"] and not win.session.execution.can_interact
+                    result("thread/turns/list",head)
+                else:
+                    result("thread/turns/list",{"data":[dict(active,items=items)]})
                 if not valid:
                     assert not card["accept"] and win.reconnect_btn.get_visible()
             assert card["accept"] and "REVISED" in card["preview"] and "ORIGINAL" not in card["preview"]
@@ -1338,9 +1346,9 @@ def main():
         metadata={"id":"history-fixture","cwd":str(project),"status":{"type":"idle"},"turns":[]}
         result("thread/resume",{"thread":metadata,"turnsBackwardsCursor":"latest-anchor"})
         params=rpc.calls[-1][2]
-        assert params["cursor"]=="latest-anchor" and params["sortDirection"]=="desc" and params["limit"]==12 and params["itemsView"]=="full"
+        assert params["cursor"]=="latest-anchor" and params["sortDirection"]=="desc" and params["limit"]==12 and params["itemsView"]=="notLoaded"
         assert win.history_button.get_visible() and not win.history_button.get_sensitive()
-        reply_page("full",{"data":[history_turn("t3","three"),history_turn("t2","two")],"nextCursor":"older-anchor"})
+        reply_page("notLoaded",{"data":[history_turn("t3","three"),history_turn("t2","two")],"nextCursor":"older-anchor"})
         plain=names(win.buffer)
         assert plain.index("Question two")<plain.index("Answer two")<plain.index("Question three")<plain.index("Answer three")
         assert win.history_button.get_sensitive() and win.history_button.get_label()=="Load older messages"
@@ -1350,11 +1358,46 @@ def main():
         win.load_history();assert rpc.calls[-1][2]["cursor"]=="older-anchor"
         oldest=history_turn("t1","one")
         oldest["items"][1]["text"]="Answer one\n\n"+chr(96)*3+"python\ndef past():\n    return 1\n"+chr(96)*3
-        reply_page("full",{"data":[history_turn("t2","two"),oldest],"nextCursor":None})
+        reply_page("notLoaded",{"data":[history_turn("t2","two"),oldest],"nextCursor":None})
         plain=names(win.buffer)
         assert plain.index("Question one")<plain.index("Question two")<plain.index("Question three")
         assert plain.count("Question two")==1 and plain.count("Answer two")==1 and "def past" in plain
         assert not win.history_bar.get_visible()
+        # A same-thread reconnect can receive string-valued MCP status
+        # before the app-server supplies its structured thread status.
+        win.recover_session()
+        def startup(status):
+            win.receive_message(win.transport_generation,{"method":"mcpServer/startupStatus/updated",
+                "params":{"threadId":"history-fixture","name":"history-mcp","status":status}})
+            assert win.ready and win.rpc is rpc
+        startup("starting");startup("ready")
+        assert win.session.operation=="reconcile" and not win.session.active_hint
+        result("thread/resume",{"thread":metadata})
+        assert win.integrations.startup[("history-mcp",None)]=="ready"
+        startup({"type":"active"})
+        assert not win.busy and win.integrations.startup[("history-mcp",None)]=="ready"
+        print("PASS MCP startup during same-thread reconnect preserves runtime identity and connection",flush=True)
+        def header(turn):
+            return {**turn,"items":[],"itemsView":"notLoaded"}
+        sample=history_turn("t4","four")
+        reply_page("notLoaded",{"data":[header(sample)]})
+        assert rpc.calls[-1][1]=="thread/items/list" and rpc.calls[-1][2]["turnId"]=="t4"
+        entries=[{"turnId":"t4","item":i} for i in sample["items"]]
+        result("thread/items/list",{"data":entries[:1],"nextCursor":"more-items"})
+        assert "Question four" not in names(win.buffer) and rpc.calls[-1][2]["cursor"]=="more-items"
+        error("thread/items/list")
+        assert win.history_button.get_label()=="Retry history" and win.ready
+        win.load_history();reply_page("notLoaded",{"data":[header(sample)]})
+        result("thread/items/list",{"data":entries})
+        assert names(win.buffer).count("Question four")==1 and names(win.buffer).count("Answer four")==1
+        win.open_thread("history-fixture")
+        result("thread/resume",{"thread":metadata})
+        reply_page("notLoaded",{"data":[header(sample)]})
+        late=rpc.calls[-1][0]
+        win.switch_thread("stale-switch")
+        win.handle_message({"id":late,"result":{"data":entries,"nextCursor":"unused"}})
+        assert rpc.calls[-1][0]==late and "Answer four" not in names(win.buffer)
+        print("PASS bounded item reads, retry without partial messages and stale workspace isolation",flush=True)
         # Stale responses from a different thread must not touch the current transcript.
         win.open_thread("history-fixture")
         result("thread/resume",{"thread":metadata,"turnsBackwardsCursor":"latest-anchor"})
@@ -1414,7 +1457,7 @@ def main():
         notification("item/completed",{"turnId":"live","item":{"id":"u-live","type":"userMessage","content":[{"type":"text","text":"Question live"}]}})
         notification("item/agentMessage/delta",{"turnId":"live","itemId":"a-live","delta":"Answer "})
         live=history_turn("live","live","inProgress")
-        reply_page("full",{"data":[live,history_turn("t3","three")],"nextCursor":"older-live"})
+        reply_page("notLoaded",{"data":[live,history_turn("t3","three")],"nextCursor":"older-live"})
         notification("item/completed",{"turnId":"live","item":live["items"][1]})
         plain=names(win.buffer)
         assert plain.count("Question live")==1 and plain.count("Answer live")==1
@@ -1422,7 +1465,7 @@ def main():
         # History loading cannot unlock or disable the active agent.
         win.load_history();error("thread/turns/list")
         assert win.busy and win.stop_btn.get_sensitive() and win.history_button.get_sensitive()
-        win.load_history();reply_page("full",{"data":[history_turn("t2","two")],"nextCursor":None})
+        win.load_history();reply_page("notLoaded",{"data":[history_turn("t2","two")],"nextCursor":None})
         assert win.busy and win.stop_btn.get_sensitive()
         notification("turn/completed",{"turn":{"id":"live","status":"completed"}})
         assert not win.busy
@@ -1430,7 +1473,7 @@ def main():
         win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session()
         result("thread/resume",{"thread":metadata,"turnsBackwardsCursor":"latest-anchor"})
         assert "Question two" in names(win.buffer)
-        reply_page("full",{"data":[live,history_turn("t3","three")],"nextCursor":"older-again"})
+        reply_page("notLoaded",{"data":[live,history_turn("t3","three")],"nextCursor":"older-again"})
         plain=names(win.buffer)
         assert plain.count("Question live")==1 and plain.count("Answer three")==1 and "Question two" in plain
         # A disconnected partial stream is replaced by the saved completed message,
@@ -1446,7 +1489,7 @@ def main():
         assert "Partial fixture response" in names(win.buffer)
         rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session()
         result("thread/resume",{"thread":metadata,"turnsBackwardsCursor":"partial-anchor"})
-        reply_page("full",{"data":[{"id":"partial-turn","status":"completed","items":[user_item,
+        reply_page("notLoaded",{"data":[{"id":"partial-turn","status":"completed","items":[user_item,
             {"type":"agentMessage","id":"a-partial","text":"Partial fixture response finished","completedAtMs":1}]}],"nextCursor":None})
         plain=names(win.buffer)
         assert plain.count("Partial fixture prompt")==1 and plain.count("Partial fixture response")==1
@@ -1959,7 +2002,12 @@ def main():
             for items,valid in (([],False),([patch_item("ORIGINAL")],False),([patch_item("REVISED")],True)):
                 assert pool.buttons["recheck"].get_sensitive()
                 pool.recheck();pool_result("thread/resume",a_recovered)
-                pool_result("thread/turns/list",{"data":[{"id":"agent-turn-a","status":"inProgress","items":items}]})
+                head={"data":[{"id":"agent-turn-a","status":"inProgress","items":[],"itemsView":"notLoaded"}]}
+                pool_result("thread/turns/list",head)
+                assert not a.assignment_verified
+                pool_result("thread/items/list",{"data":[{"turnId":"agent-turn-a","item":item} for item in items]})
+                assert not a.assignment_verified
+                pool_result("thread/turns/list",head)
                 if not valid:assert not file_card["preview"][2]
             assert file_card["preview"][2] and "REVISED" in file_card["preview"][1]
             pool.decide(a,19490,"accept",reviewed_token=prior);pool.decide(a,19490,"accept")

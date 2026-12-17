@@ -175,6 +175,18 @@ stream_max_retries = 0
                     controller.hydrate({**resumed,"turns":[current]})
                 assert controller.busy and controller.turn_id==turn["id"], "Active resume failed"
                 print("PASS installed app-server active resume and exact turn identity",flush=True)
+                from session_history import request_turn_page
+                reads=[];pages=[];failures=[]
+                def history_request(method,params,done,failed):
+                    reads.append(method)
+                    done(request(method,params))
+                request_turn_page(history_request,{"threadId":ident,"itemsView":"full","limit":12,"sortDirection":"desc"},
+                                  lambda:True,pages.append,failures.append)
+                assert not failures and reads==["thread/turns/list","thread/items/list","thread/turns/list"],(failures,reads)
+                latest=pages[0]["data"][0]
+                assert latest["id"]==turn["id"] and latest["status"]=="inProgress"
+                assert any(item["type"]=="userMessage" for item in latest["items"])
+                print("PASS installed app-server turn headers, scoped item page and active identity revalidation",flush=True)
                 policy=verified_resume_policy(resume,project)
                 controller.verify_policy(policy)
                 assert controller.bound_policy==(turn["id"],policy) and controller.execution.can_interact

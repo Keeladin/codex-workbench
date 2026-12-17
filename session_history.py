@@ -1,8 +1,117 @@
 """Conversation history paging, independent of agent lifecycle and GTK."""
 from dataclasses import dataclass
+import json
+import time
+from execution_evidence import validated_page
 from interaction import display_input
+from rpc_protocol import valid_id
 
 PAGE_SIZE = 12
+ITEM_PAGE_SIZE = 24
+MAX_ITEM_PAGES = 256
+MAX_RETAINED_BYTES = 24 * 1024 * 1024
+MESSAGE_TYPES = {"userMessage","agentMessage","enteredReviewMode","exitedReviewMode"}
+
+
+def request_turn_page(request,params,current,done,failed,*,transcript=False):
+    """Load a logical turn page without one unbounded reply of saved tool output.
+
+    For supervision, only the head and any running turn need item details.
+    Use the server's scoped item cursors and verify the head again before
+    handing the assembled page to the execution controller.
+    """
+    if not current():return
+    if params.get("itemsView")!="full":
+        request("thread/turns/list",params,done,failed)
+        return
+    thread=params["threadId"]
+    headers={**params,"itemsView":"notLoaded"}
+    deadline=time.monotonic()+35
+    def valid():
+        if not current():return False
+        if time.monotonic()>deadline:
+            failed("limit");return False
+        return True
+
+    def read_headers(result):
+        if not valid():return
+        try:turns,cursor,_=validated_page(result,thread,params["limit"])
+        except ValueError:failed("history");return
+        if any(t.get("itemsView") not in (None,"full","notLoaded") or
+               (t.get("itemsView")=="notLoaded" and t.get("items")) for t in turns):
+            failed("history");return
+        # Inline items from servers that already supplied them need no fetch.
+        page=[dict(t) for t in turns]
+        targets=[t for i,t in enumerate(page) if t.get("itemsView")=="notLoaded"
+                 and (transcript or i==0 or t["status"]=="inProgress")]
+        if not targets:
+            done(result);return
+        pages=retained=0
+
+        def finish(latest):
+            if not valid():return
+            try:check,next_cursor,_=validated_page(latest,thread,params["limit"])
+            except ValueError:failed("history");return
+            if ([(t["id"],t["status"]) for t in check]!=[(t["id"],t["status"]) for t in turns]
+                    or cursor!=next_cursor or latest.get("itemsRevision")!=result.get("itemsRevision")):
+                failed("history");return
+            done({**result,"data":page})
+
+        def read_turn(index):
+            if not valid():return
+            if index==len(targets):
+                if transcript:done({**result,"data":page})
+                else:request("thread/turns/list",headers,finish,failed)
+                return
+            turn=targets[index]
+            messages_only=transcript and turn is not page[0] and turn["status"]!="inProgress"
+            query={"threadId":thread,"turnId":turn["id"],"limit":ITEM_PAGE_SIZE,
+                   "sortDirection":"asc","deferImages":True}
+            if messages_only:query["deferOutput"]={"commandExecution":True,"mcpToolCall":True}
+            seen=set();cursors=set();items=[]
+
+            def next_items(after=None):
+                nonlocal pages
+                if pages>=MAX_ITEM_PAGES:
+                    failed("limit");return
+                pages+=1
+                request("thread/items/list",dict(query,cursor=after) if after else query,receive,failed)
+
+            def receive(batch):
+                nonlocal retained
+                if not valid():return
+                if (not isinstance(batch,dict) or batch.get("threadId",thread)!=thread
+                        or batch.get("turnId",turn["id"])!=turn["id"]):
+                    failed("history");return
+                entries=batch.get("data");after=batch.get("nextCursor")
+                if (not isinstance(entries,list) or len(entries)>ITEM_PAGE_SIZE
+                        or (after is not None and (not isinstance(after,str) or not after
+                            or len(after)>4096 or after in cursors or not entries))):
+                    failed("history");return
+                for row in entries:
+                    if (not isinstance(row,dict) or row.get("turnId")!=turn["id"]
+                            or row.get("threadId",thread)!=thread):
+                        failed("history");return
+                    item=row.get("item")
+                    if (not isinstance(item,dict) or not isinstance(item.get("type"),str)
+                            or not isinstance(item.get("id"),str) or not valid_id(item["id"])
+                            or item["id"] in seen or item.get("turnId",turn["id"])!=turn["id"]
+                            or item.get("threadId",thread)!=thread):
+                        failed("history");return
+                    seen.add(item["id"])
+                    if messages_only and item["type"] not in MESSAGE_TYPES:continue
+                    retained+=len(json.dumps(item,ensure_ascii=False).encode("utf-8"))
+                    if retained>MAX_RETAINED_BYTES:
+                        failed("limit");return
+                    items.append(item)
+                if after:
+                    cursors.add(after);next_items(after);return
+                turn.update(items=items,itemsView="summary" if messages_only else "full")
+                read_turn(index+1)
+            next_items()
+        read_turn(0)
+    request("thread/turns/list",headers,read_headers,failed)
+
 
 @dataclass(frozen=True)
 class PageRequest:

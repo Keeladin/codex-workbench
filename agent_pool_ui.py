@@ -1,5 +1,6 @@
 """Human-supervised parallel Codex conversations with exact session/turn routing."""
 from rpc_protocol import ProtocolError
+from session_history import request_turn_page
 from execution_evidence import ExecutionEvidence,unresolved_events
 import copy
 from pathlib import Path
@@ -903,7 +904,7 @@ class AgentPool(Gtk.Box):
                     self.drain_reconciliation(job,True)
                     self.owner.update_controls()
                 def request_page(params,listed,error):
-                    self.rpc_request(job,"thread/turns/list",params,listed,error)
+                    request_turn_page(lambda *args:self.rpc_request(job,*args),params,current,listed,error)
                 inspect_turn_history(thread_id,request_page,current,classify,commit,retry,failed,self.say)
             self.rpc_request(job,"thread/resume",{"threadId":thread_id,"excludeTurns":True},resumed,failed)
         def restored(result):

@@ -610,8 +610,11 @@ class IntegrationsPanel(Gtk.Box):
             self.update_actions()
         elif method=="mcpServer/oauthLogin/completed":self.oauth_completed(params)
         elif method=="mcpServer/startupStatus/updated":
-            if self.owner.thread_id and params.get("threadId")==self.owner.thread_id and params.get("name") and params.get("status") in STATUS:
-                self.startup[(params["name"],params.get("environmentId"))]=params["status"]
+            name=params.get("name");status=params.get("status");environment=params.get("environmentId")
+            if (self.owner.thread_id and params.get("threadId")==self.owner.thread_id
+                    and isinstance(name,str) and name and isinstance(status,str) and status in STATUS
+                    and (environment is None or isinstance(environment,str))):
+                self.startup[(name,environment)]=status
                 if self.visible():self.render_mcp()
 
     def close(self):

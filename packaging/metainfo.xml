@@ -13,6 +13,9 @@
   <launchable type="desktop-id">za.co.jacomvp.CodexWorkbench.desktop</launchable>
   <url type="homepage">https://github.com/Keeladin/codex-workbench</url>
   <releases>
+    <release version="1.0.12" date="2026-12-17" type="stable">
+      <description><p>Reconnect with MCP servers enabled and load long conversations in smaller batches. Verify the current turn again before restoring controls.</p></description>
+    </release>
     <release version="1.0.11" date="2026-12-17" type="stable">
       <description><p>Review the latest file changes before approval. Keep permissions tied to the active turn, prevent duplicate replies and verify checkpoint ownership after restart.</p></description>
     </release>

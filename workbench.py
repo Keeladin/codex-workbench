@@ -41,7 +41,7 @@ from execution_evidence import ResolvedRequests,validated_page,validate_turns,un
 from private_state import read_json, write_json, private_directory
 from session_controller import (SessionController, DraftStore, PendingRequest, is_reference_slash_command,
                                 archived_resume_error, disputed_outcomes, execution_identity, TERMINAL)
-from session_history import HistoryPager, PAGE_SIZE, page_messages, message_text
+from session_history import HistoryPager, PAGE_SIZE, page_messages, message_text, request_turn_page
 from interaction import (QUESTION_METHOD,attachment,validate_attachments,build_input,display_input,parse_questions,question_response)
 from interaction_ui import AttachmentBar,QuestionCard
 from integrations_ui import IntegrationsPanel
@@ -1785,7 +1785,8 @@ class Workbench(Adw.ApplicationWindow):
             self.render_history(turns,token.mode)
             self.observe_saved_activity(turns,token.mode)
             self.update_history_controls()
-        self.request("thread/turns/list",params,done,failed)
+        request_turn_page(self.request,params,lambda:self.history.current(token,self.draft_key()),
+                          done,failed,transcript=True)
 
     def log(self,message):
         buf=self.activity.get_buffer();buf.insert(buf.get_end_iter(),str(message)[:5000]+"\n")
@@ -2127,7 +2128,7 @@ class Workbench(Adw.ApplicationWindow):
         text=method+" · "+detail
         self.log("Request "+kind+": "+text)
         self.set_status("Request "+kind+": "+method+" · see Activity")
-        if method not in ("thread/list","model/list","thread/turns/list") and context==self.draft_key():
+        if method not in ("thread/list","model/list","thread/turns/list","thread/items/list") and context==self.draft_key():
             self.say("Codex error",text)
 
     def request_failed(self,record,message,kind):
@@ -2774,7 +2775,7 @@ class Workbench(Adw.ApplicationWindow):
                     if verified and state!="active":self.workflow.observe_history(verified)
                 def request_page(params,listed,error):
                     if not mixed and not self.session.awaiting_history and not need_file_history():params["itemsView"]="notLoaded"
-                    self.request("thread/turns/list",params,listed,error)
+                    request_turn_page(self.request,params,current,listed,error)
                 inspect_turn_history(ident,request_page,current,classify,commit,retry,incomplete,self.set_status)
             self.request("thread/resume",{"threadId":ident,"excludeTurns":True},resumed,failed)
         def finish(result,thread):
@@ -3003,7 +3004,7 @@ class Workbench(Adw.ApplicationWindow):
                 return
             attempts+=1
             def page(params,listed,error):
-                self.request("thread/turns/list",params,listed,error)
+                request_turn_page(self.request,params,current,listed,error)
             inspect_turn_history(thread,page,current,classify,commit,check,failed,self.set_status)
         check()
 
@@ -3176,7 +3177,10 @@ class Workbench(Adw.ApplicationWindow):
                 if old.get("id") in self.session.finished and (method=="turn/started" or
                         self.session.terminal_outcomes[old["id"]]==old.get("status")):
                     return False
-            if self.session.target==self.thread_id and (p.get("turnId") or method in ("turn/started","turn/completed") or (p.get("status") or {}).get("type")=="active"):
+            # MCP startup uses a string status. Only a thread lifecycle
+            # notification carries runtime status or proves active work.
+            active_notice=method=="thread/status/changed" and (p.get("status") or {}).get("type")=="active"
+            if self.session.target==self.thread_id and (p.get("turnId") or method in ("turn/started","turn/completed") or active_notice):
                 self.session.observe_activity()
             if method=="turn/completed":
                 turn=p.get("turn") or {}

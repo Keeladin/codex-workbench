@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.12 — 2026-12-17
+
+- Fix a disconnect when an MCP server reports startup progress during conversation recovery. Only conversation status events can establish runtime activity.
+- Load long conversations in small batches of saved items. Preserve progress updates, final responses and the existing 8 MiB limit per reply. Retry a failed page without showing partial results.
+- Check the turn identities and saved revision again after loading details for Recheck. Keep approvals and agent controls unavailable if the evidence changes during the read.
+
 ## 1.0.11 — 2026-12-17
 
 - Invalidate old file approval buttons as soon as a revised patch arrives. Require a complete matching preview after recovery for foreground sessions and background agents.
