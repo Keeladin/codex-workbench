@@ -1,4 +1,4 @@
-# Security and stability — 1.0.2
+# Security and stability
 
 ## Trust boundary
 
@@ -7,6 +7,8 @@ Codex Workbench is a local GTK client, not an isolation boundary or a replacemen
 ## Release hardening (introduced in 0.9.0)
 
 - Decode bounded 8 MiB UTF-8 JSON-lines app-server frames; reject malformed envelopes, duplicate fields, invalid IDs, invalid Unicode, non-finite numbers and excessive nesting/complexity. Bound the GUI event backlog. Stop the affected transport on invalid input or stalled/partial writes, with no automatic resend or approval replay. Connection recovery uses exact conversation/turn identities; unknown resumed permission settings disable steering, approval acceptance and interactive answers, while interruption remains available once the active turn is verified.
+- The only size recovery exception is a rejected saved-item read with the local CLI’s exact response prefix, pending numeric request ID and matching turn ID. Discard the line without decoding the payload, using at most 64 KiB per discard step, 32 MiB total and three seconds after the frame limit is reached. Close on ambiguous, truncated or over-budget input. Retry only that read at the same cursor with a smaller limit. A discarded reply cannot establish execution authority or checkpoint contents.
+- Store at most 128 size hints in the private history-limits.json file, keyed by a digest of conversation and turn IDs. A zero hint skips automatic transcript detail reads for that turn. Explicit retries and supervision still require fresh evidence.
 - Require exact scoped approval details and a complete bounded preview. Changed file patches invalidate old button callbacks; no persistent permission grants. Require explicit human review on new foreground turns.
 - Open file previews and snapshot content via no-follow directory descriptors. Reject symlink escapes and non-regular preview targets. Check attachment identity again before sending, refuse modified images, and bound prompt size.
 - Strip inherited Git repository redirection and config-injection variables; disable external Git transport helpers, fsmonitor and untracked-cache optimizations. Block repository-local executable filters on affected operations. Refuse a clone when Git URL rewriting changes the reviewed destination. Bound Git subprocess output and execution time.

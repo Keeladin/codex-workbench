@@ -44,6 +44,47 @@ class SecurityTests(unittest.TestCase):
                 self.assertIsNotNone(rpc.proc.poll())
             finally:rpc.close()
 
+    def test_large_read_exception_only_for_exact_pending_history(self):
+        with tempfile.TemporaryDirectory() as directory,patch("backend.MAX_FRAME",1024):
+            script=Path(directory)/"fake-cli"
+            script.write_text("""#!/usr/bin/python3
+import sys,json
+for line in sys.stdin:
+    q=json.loads(line)
+    mode=q['params']['fixture']
+    turn='wrong' if mode=='foreign' else 'same'
+    row={'turnId':turn,'item':{'id':'i','text':'x'*4096}}
+    message={'id':q['id'],'result':{'data':[row]}}
+    if mode=='event':message={'method':'turn/completed','params':row}
+    data=json.dumps(message,separators=(',',':'))
+    if mode=='truncated':
+        sys.stdout.write(data[:-1]);sys.stdout.flush();break
+    print(data,flush=True)
+    print(json.dumps({'method':'test/next','params':{}}),flush=True)
+""")
+            script.chmod(0o700)
+            for mode in ("foreign","other-method","truncated","event","exact"):
+                closed=threading.Event();next_event=threading.Event();messages=[]
+                def received(message):
+                    messages.append(message)
+                    if message.get("method")=="test/next":next_event.set()
+                rpc=Rpc(str(script),received,closed.set,directory)
+                try:
+                    method="thread/resume" if mode=="other-method" else "thread/items/list"
+                    ident=rpc.request(method,{"fixture":mode,"threadId":"thread","turnId":"same"})
+                    if mode=="exact":
+                        from rpc_protocol import HistoryOverflow
+                        self.assertTrue(next_event.wait(4))
+                        self.assertEqual(len(messages),2)
+                        self.assertEqual(messages[0]["id"],ident)
+                        self.assertIsInstance(messages[0]["error"],HistoryOverflow)
+                        self.assertFalse(closed.is_set())
+                    else:
+                        self.assertTrue(closed.wait(4),mode)
+                        self.assertFalse(messages)
+                        self.assertTrue(rpc.failure_reason)
+                finally:rpc.close()
+
     def test_stalled_rpc_write_aborts(self):
         with tempfile.TemporaryDirectory() as directory:
             script=Path(directory)/"fake-cli"

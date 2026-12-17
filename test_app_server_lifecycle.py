@@ -12,6 +12,7 @@ import struct
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from backend import locate_codex
+from rpc_protocol import HistoryOverflow
 from session_controller import SessionController,archived_resume_error
 
 
@@ -106,6 +107,7 @@ stream_max_retries = 0
                 while time.monotonic()<deadline:
                     message=messages.get(timeout=max(.1,deadline-time.monotonic()))
                     if message.get("id")==ident and "method" not in message:
+                        if isinstance(message.get("error"),HistoryOverflow):raise OverflowError()
                         if "error" in message:raise RuntimeError(method+": "+str(message["error"].get("message")))
                         return message["result"]
                     notifications.append(message)
@@ -179,7 +181,9 @@ stream_max_retries = 0
                 reads=[];pages=[];failures=[]
                 def history_request(method,params,done,failed):
                     reads.append(method)
-                    done(request(method,params))
+                    try:result=request(method,params)
+                    except OverflowError:failed("oversized");return
+                    done(result)
                 request_turn_page(history_request,{"threadId":ident,"itemsView":"full","limit":12,"sortDirection":"desc"},
                                   lambda:True,pages.append,failures.append)
                 assert not failures and reads==["thread/turns/list","thread/items/list","thread/turns/list"],(failures,reads)
@@ -218,6 +222,70 @@ stream_max_retries = 0
                 controller.hydrate(resumed)
                 assert not controller.busy,"Completed thread resumed as active"
                 print("PASS installed app-server idle resume",flush=True)
+                # Exercise the exact 24-item overflow in a disposable second CLI profile.
+                src=next(codex_home.rglob("*"+ident+"*.jsonl"))
+                rows=[json.loads(line) for line in src.read_text().splitlines()]
+                final=rows.pop()
+                assert final["payload"]["type"]=="turn_aborted"
+                template=next(r for r in rows if r["payload"].get("type")=="item_completed")
+                base=rows
+                for scenario in ("concentrated","image","single"):
+                    rows=base.copy()
+                    if scenario=="concentrated":
+                        for n in range(22):
+                            text=f"sample-{n} "+("x"*450000 if n<20 else "end")
+                            item={"type":"UserMessage","id":f"turn-message-{n}","content":[{"type":"text","text":text,"text_elements":[]}]}
+                            rows.append(dict(template,ordinal=len(rows),payload=dict(template["payload"],item=item)))
+                    else:
+                        if scenario=="image":
+                            import base64
+                            encoded=base64.b64encode(image.read_bytes()+bytes(7*1024*1024)).decode()
+                            content=[{"type":"text","text":"Image fixture","text_elements":[]},
+                                     {"type":"image","image_url":"data:image/png;base64,"+encoded}]
+                        else:
+                            content=[{"type":"text","text":"x"*(9*1024*1024),"text_elements":[]}]
+                        item={"type":"UserMessage","id":"large-item","content":content}
+                        rows.append(dict(template,ordinal=len(rows),payload=dict(template["payload"],item=item)))
+                    rows.append(dict(final,ordinal=len(rows)))
+                    probe=root/scenario;probe.mkdir()
+                    path=probe/src.relative_to(codex_home);path.parent.mkdir(parents=True)
+                    path.write_text("".join(json.dumps(r)+"\n" for r in rows))
+                    (probe/"config.toml").write_text(config)
+                    saved=rpc;old_messages=messages;messages=queue.Queue()
+                    notifications_before=notifications;notifications=[]
+                    rpc=Rpc(executable,messages.put,lambda:None,project,env=dict(env,CODEX_HOME=str(probe)),stderr=stderr)
+                    try:
+                        request("initialize",{"clientInfo":{"name":"offline","version":"1.0.13"},"capabilities":{"experimentalApi":True}})
+                        rpc.notify("initialized")
+                        request("thread/resume",{"threadId":ident,"excludeTurns":True})
+                        if scenario=="concentrated":
+                            oversized=rpc.request("thread/items/list",{"threadId":ident,"turnId":turn["id"],"limit":24,"sortDirection":"asc"})
+                            while True:
+                                reply=messages.get(timeout=5)
+                                if reply.get("id")==oversized and "method" not in reply:break
+                            assert isinstance(reply.get("error"),HistoryOverflow)
+                            print("PASS oversize reply rejected and drained",flush=True)
+                        pages=[];reads=[];failures=[]
+                        request_turn_page(history_request,{"threadId":ident,"itemsView":"full","limit":12,"sortDirection":"desc"},
+                                          lambda:True,pages.append,failures.append,transcript=True)
+                        from session_history import page_messages
+                        assert not failures and len(pages)==1
+                        loaded=list(page_messages(pages[0]["data"]))
+                        if scenario=="image":
+                            assert len(loaded)==2 and "[Image attachment]" in loaded[-1][2]
+                            assert "imageRef" in str(pages) and len(str(pages))<32000
+                            print("PASS oversized attachment returned as a reference by the installed CLI",flush=True)
+                        elif scenario=="single":
+                            assert not loaded and pages[0]["omitted"]==[turn["id"]]
+                            assert request("thread/turns/list",{"threadId":ident,"limit":1,"itemsView":"notLoaded"})["data"]
+                            print("PASS installed CLI single 9 MiB item omitted with connection available",flush=True)
+                        else:
+                            assert len(loaded)==23 and len(reads)>3
+                            for n,(_,_,text) in enumerate(loaded[1:]):
+                                assert text==f"sample-{n} "+("x"*450000 if n<20 else "end")
+                            print("PASS installed CLI loaded 23 messages in one turn including twenty 450 KB items",flush=True)
+                    finally:
+                        rpc.close();rpc=saved;messages=old_messages;notifications=notifications_before
                 # A deliberately malformed first input must be definitively
                 # rejected by the isolated app-server, without calling a provider.
                 fresh=request("thread/start",{"cwd":str(project),"sandbox":"read-only","approvalPolicy":"never","model":"fixture-model"})["thread"]

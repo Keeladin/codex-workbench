@@ -36,12 +36,12 @@ import threading
 import time
 import uuid
 from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
-from rpc_protocol import ProtocolError
+from rpc_protocol import ProtocolError,HistoryOverflow
 from execution_evidence import ResolvedRequests,validated_page,validate_turns,unresolved_events
 from private_state import read_json, write_json, private_directory
 from session_controller import (SessionController, DraftStore, PendingRequest, is_reference_slash_command,
                                 archived_resume_error, disputed_outcomes, execution_identity, TERMINAL)
-from session_history import HistoryPager, PAGE_SIZE, page_messages, message_text, request_turn_page
+from session_history import HistoryLimits, HistoryPager, PAGE_SIZE, page_messages, message_text, request_turn_page
 from interaction import (QUESTION_METHOD,attachment,validate_attachments,build_input,display_input,parse_questions,question_response)
 from interaction_ui import AttachmentBar,QuestionCard
 from integrations_ui import IntegrationsPanel
@@ -195,6 +195,7 @@ class Workbench(Adw.ApplicationWindow):
         self.stream_segments = {}
         self.stream_entries = {}
         self.history = HistoryPager()
+        self.history_limits=HistoryLimits(STATE.with_name('history-limits.json'))
         self.history_items = {}
         self.local_user_messages = {}
         self.history_boundary = None
@@ -401,6 +402,10 @@ class Workbench(Adw.ApplicationWindow):
         self.history_button=button("Load older messages",self.load_history,"Load the preceding page of saved conversation turns")
         self.history_button.add_css_class("flat")
         self.history_bar.append(self.history_button)
+        self.history_retry=button("Retry details",lambda *_:self.load_history(retry=True),
+                                  "Retry the first omitted page one item at a time")
+        self.history_retry.add_css_class("flat")
+        self.history_bar.append(self.history_retry)
         self.history_hint=label("","dim-label");self.history_hint.set_hexpand(True);self.history_hint.set_ellipsize(3)
         self.history_bar.append(self.history_hint);center.append(self.history_bar)
         self.history_bar.set_visible(False)
@@ -1088,10 +1093,12 @@ class Workbench(Adw.ApplicationWindow):
         self.stop_btn.set_tooltip_text("Interrupt current turn" if self.session.execution.can_stop else "Waiting for server to confirm the turn identity")
         self.prompt.set_editable(self.pending_steer is None and self.session.phase!="starting" and self.session.operation not in ("start","resume","reconcile","snapshot"))
         if hasattr(self,"reconnect_btn"):
-            uncertain=(self.session.phase in ("uncertain","archived") or self.session.required_policy is not None
+            incomplete=bool(self.thread_id and not self.session.busy and hasattr(self,"workflow")
+                            and self.workflow.pending_outcomes(self.thread_id))
+            uncertain=(incomplete or self.session.phase in ("uncertain","archived") or self.session.required_policy is not None
                        or any(r["method"]==FILE_APPROVAL and not self.file_previews.available(r["params"])
                               for r in self.approvals.values()))
-            self.reconnect_btn.set_label("Recheck session" if self.ready else "Reconnect")
+            self.reconnect_btn.set_label(("Retry checkpoint" if incomplete else "Recheck session") if self.ready else "Reconnect")
             self.reconnect_btn.set_visible((uncertain and self.ready) or (not self.ready and self.rpc is None and self.workspace_selected))
             self.reconnect_btn.set_sensitive(self.session.operation is None and not self.session.evidence.interrupt
                                              and self.auth_state!="checking")
@@ -1699,14 +1706,18 @@ class Workbench(Adw.ApplicationWindow):
     def update_history_controls(self):
         if not hasattr(self,"history_bar"):return
         relevant=self.thread_id and self.history.context==self.draft_key()
-        self.history_bar.set_visible(bool(relevant and (self.history.available or self.history.pending or self.history.error)))
+        self.history_bar.set_visible(bool(relevant and (self.history.available or self.history.pending or self.history.error or self.history.omitted)))
         if not relevant:return
         loading=self.history.pending is not None
+        self.history_retry.set_visible(bool(self.history.omitted))
+        self.history_retry.set_sensitive(self.ready and not loading and self.session.operation is None)
         self.history_button.set_visible(self.history.available)
         self.history_button.set_label("Loading…" if loading else "Retry history" if self.history.error else "Load older messages" if not self.history.first else "Load messages")
         self.history_button.set_sensitive(self.ready and self.history.available and not loading and self.session.operation is None)
         status=("Loading recent history…" if self.history.first else "Loading older history…") if loading else (
             self.history.error or (f"{len(self.history.loaded)} saved turns loaded" if self.history.loaded else "Conversation history"))
+        if self.history.omitted and not loading:
+            status=f"Lightweight history · {len(self.history.omitted)} oversized turn(s) omitted"
         self.history_hint.set_text(status)
         self.history_hint.set_tooltip_text(status)
 
@@ -1742,7 +1753,25 @@ class Workbench(Adw.ApplicationWindow):
         # Prepend in chronological order, using surviving message marks as anchors
         # for overlapping pages and messages already received from the live stream.
         client_ids={(turn["id"],item["id"]):item.get("clientId") for turn in turns for item in turn.get("items") or [] if isinstance(item,dict) and item.get("id") and item.get("type")=="userMessage"}
-        for key,who,text in reversed(list(page_messages(turns))):
+        messages=[]
+        for turn in reversed(turns):
+            if turn["id"] in self.history.omitted:
+                # Preserve chronological placement even if newer messages
+                # arrive or the user loads earlier pages before retrying.
+                messages.append(((turn["id"],None),"Workbench","Oversized turn omitted · use Retry details."))
+            else:
+                visible=list(page_messages([turn]))
+                if not visible and (turn["id"],None) in self.history_items:
+                    self.replace_history_item((turn["id"],None),"Workbench","No saved text for this turn.")
+                messages.extend(visible)
+        for key,who,text in reversed(messages):
+            placeholder=(key[0],None)
+            if key[1] is not None and placeholder in self.history_items and key not in self.history_items:
+                record=self.replace_history_item(placeholder,who,text)
+                self.history_items.pop(placeholder)
+                self.history_items[key]=record
+                boundary=record[0]
+                continue
             existing=self.user_history_record(key,text,client_ids.get(key)) if key and who=="You" else self.history_items.get(key) if key else None
             if existing:
                 if existing[2]:existing=self.replace_history_item(key,who,text)
@@ -1756,16 +1785,20 @@ class Workbench(Adw.ApplicationWindow):
             record=self.insert_message(self.buffer.get_iter_at_mark(boundary),who,text,True)
             self.history_items[key]=record
             boundary=record[0]
-        old=self.history_boundary;self.history_boundary=boundary
+        old=self.history_boundary
+        if mode=="details":
+            # The retried page may be anywhere in the already visible history.
+            if self.buffer.get_iter_at_mark(old).compare(self.buffer.get_iter_at_mark(boundary))<0:boundary=old
+        self.history_boundary=boundary
         if old!=boundary and not any(old is r[0] for r in self.history_items.values()):
             self.buffer.delete_mark(old)
         if viewport:GLib.idle_add(self.restore_history_viewport,self.draft_key(),self.history.epoch,viewport)
         elif follow or (mode=="initial" and self.follow_btn.get_active() and not self.find.get_visible() and not self.buffer.get_has_selection()):self.scroll_transcript()
 
-    def load_history(self,*_):
+    def load_history(self,*_,retry=False):
         if not self.ready or not self.thread_id or self.session.operation:return
         context=self.draft_key()
-        token=self.history.begin(context)
+        token=self.history.retry_details(context) if retry else self.history.begin(context)
         if token is None:return
         self.update_history_controls()
         params={"threadId":self.thread_id,"limit":PAGE_SIZE,"sortDirection":"desc","itemsView":"full"}
@@ -1783,10 +1816,11 @@ class Workbench(Adw.ApplicationWindow):
             # history generation can retire IDs or produce recovery checkpoints.
             if not self.session.remember_page(token.context[1],turns):return
             self.render_history(turns,token.mode)
-            self.observe_saved_activity(turns,token.mode)
+            if turns and turns[0]["id"] not in self.history.omitted and not retry:
+                self.observe_saved_activity(turns,token.mode)
             self.update_history_controls()
         request_turn_page(self.request,params,lambda:self.history.current(token,self.draft_key()),
-                          done,failed,transcript=True)
+                          done,failed,transcript=True,limits=self.history_limits,retry=retry)
 
     def log(self,message):
         buf=self.activity.get_buffer();buf.insert(buf.get_end_iter(),str(message)[:5000]+"\n")
@@ -2233,6 +2267,8 @@ class Workbench(Adw.ApplicationWindow):
             self.pending_steer=None
             self.say("Workbench","Steering delivery was uncertain. The draft and attachments were preserved; check the conversation before resending.")
         reason=getattr(self.rpc,"failure_reason",None)
+        oversized=getattr(self.rpc,"oversized_turn",None)
+        if isinstance(oversized,tuple):self.history_limits.remember(*oversized,0)
         health=getattr(self.rpc,"health",None)
         if health:self.last_transport_health=health.snapshot()
         self.ready=False;self.rpc=None;self.cancel_pending();self.history.cancel()
@@ -2772,10 +2808,26 @@ class Workbench(Adw.ApplicationWindow):
                     self.deferred_events=[e for e in events if e.get("method") not in
                                           ("turn/started","turn/completed","thread/status/changed")]
                     finish(result,{**thread,"turns":[turn] if state=="active" else []})
-                    if verified and state!="active":self.workflow.observe_history(verified)
+                    if verified and state!="active":
+                        self.workflow.observe_history(verified,verified=True)
+                        self.update_controls()
                 def request_page(params,listed,error):
-                    if not mixed and not self.session.awaiting_history and not need_file_history():params["itemsView"]="notLoaded"
-                    request_turn_page(self.request,params,current,listed,error)
+                    capture=bool(guards and status=="idle" and not params.get("cursor"))
+                    if not capture and not mixed and not self.session.awaiting_history and not need_file_history():
+                        params["itemsView"]="notLoaded"
+                    def detail_failed(kind):
+                        # A failed item fetch cannot establish that the thread
+                        # is idle. Recheck lifecycle separately, without allowing
+                        # those headers to finalize any task.
+                        if not current():return
+                        if capture and kind in ("rpc","timeout","oversized","limit","delivery"):
+                            def metadata(result):
+                                rows,_,_=validated_page(result,ident,params["limit"])
+                                listed({**result,"data":[dict(t,itemsView="notLoaded",items=[]) for t in rows]})
+                            self.request("thread/turns/list",dict(params,itemsView="notLoaded"),metadata,error)
+                        else:error(kind)
+                    request_turn_page(self.request,params,current,listed,detail_failed,
+                                      limits=getattr(self,"history_limits",None))
                 inspect_turn_history(ident,request_page,current,classify,commit,retry,incomplete,self.set_status)
             self.request("thread/resume",{"threadId":ident,"excludeTurns":True},resumed,failed)
         def finish(result,thread):
@@ -3004,7 +3056,7 @@ class Workbench(Adw.ApplicationWindow):
                 return
             attempts+=1
             def page(params,listed,error):
-                request_turn_page(self.request,params,current,listed,error)
+                request_turn_page(self.request,params,current,listed,error,limits=self.history_limits)
             inspect_turn_history(thread,page,current,classify,commit,check,failed,self.set_status)
         check()
 
@@ -3204,7 +3256,9 @@ class Workbench(Adw.ApplicationWindow):
             record=self.pending.pop(m["id"],None)
             if not record:return False
             if record.timeout:GLib.source_remove(record.timeout)
-            if "error" in m:
+            if record.method=="thread/items/list" and isinstance(m.get("error"),HistoryOverflow):
+                if record.on_error:record.on_error("oversized")
+            elif "error" in m:
                 self.request_failed(record,(m["error"] or {}).get("message","Unknown error"),"rpc")
             else:
                 try:record.callback(m.get("result",{}))

@@ -163,6 +163,8 @@ class WorkflowPanel(Gtk.Box):
                     thread = item.get("thread")
                     if key == "tasks":
                         subtitle = item["status"] + (" · current session" if thread and thread == self.owner.thread_id else " · linked" if thread else " · delegated" if item.get("agent") else "")
+                        if (item.get("pending") or {}).get("outcome"):
+                            subtitle+=" · checkpoint incomplete"
                     elif key == "reviews":
                         subtitle = item["status"].capitalize() + (" · report" if item["report"] else "")
                     else:
@@ -576,7 +578,7 @@ class WorkflowPanel(Gtk.Box):
             self.mark_review(entry["id"], report=text)
         return text
 
-    def observe_history(self, turns):
+    def observe_history(self, turns, *, verified=False):
         if not self.board:
             return
         for turn in turns:
@@ -586,7 +588,11 @@ class WorkflowPanel(Gtk.Box):
                 self.turn_completed(turn, None)
             elif entry and turn.get("status") == "inProgress":
                 self.mark_review(entry["id"], turn=ident, status="running")
-            elif not entry and turn.get("status") in TERMINAL and self.pending_task(ident):
+            elif verified and not entry and turn.get("status") in TERMINAL and self.pending_task(ident):
+                if turn.get("itemsView","full")!="full" or not isinstance(turn.get("items"),list):
+                    self.retain_outcome(self.owner.thread_id,ident,turn["status"])
+                    self.message("Checkpoint incomplete · retry to verify saved activity.")
+                    return
                 model=TurnActivity(self.owner.draft_key(),observed=False)
                 model.bind(turn,turn["status"]);model.hydrate_items(turn)
                 self.save_task_checkpoint(turn,model,recovery=True)

@@ -20,13 +20,21 @@ def resume_checkpoint(owner, terminal, newer):
     owner.approvals={};owner.questions={};owner.pending_submission=None
     owner.deferred_events=[];owner.launch_events=[];owner.server_models={};owner.models=[]
     owner.ready=True;owner.project=Path(owner.workflow.store.workspace)
+    owner.history_limits=None
     owner.hold_foreground=MethodType(Workbench.hold_foreground,owner)
     owner.unresolved_requests=lambda events:iter(events)
-    listed=[dict(id=f"offline-{i}",status="completed") for i in range(newer)]+[terminal]
+    listed=[dict(id=f"offline-{i}",status="completed") for i in range(newer)]+[dict(terminal,itemsView="notLoaded",items=[])]
     pages=[]
     def request(method,params,done,failed):
         if method=="thread/resume":
             done({"thread":{"id":owner.thread_id,"cwd":str(owner.project),"status":{"type":"idle"}}})
+            return
+        if method=="thread/items/list":
+            assert params["turnId"]==terminal["id"] and not newer
+            items=[dict(id="command",type="commandExecution",exitCode=0,status="completed",command="fixture"),
+                   dict(id="file",type="fileChange",status="completed",
+                        changes=[dict(path="recovered.py",diff="+fixture",kind={"type":"add"})])]
+            done({"data":[{"turnId":terminal["id"],"item":item} for item in items]})
             return
         assert method=="thread/turns/list" and params["sortDirection"]=="desc"
         start=int(params.get("cursor",0));stop=start+params["limit"]
@@ -68,7 +76,7 @@ def replay_interrupts(directory, *, reopen, newer=0, delivery="duplicate"):
             panel.store=WorkflowStore(Path(directory)/"state",directory)
             panel.board=panel.store.load();panel.capture={}
             turn={"id":owner.turn_id,"status":"inProgress"}
-            terminal=dict(turn,status="failed")
+            terminal=dict(turn,status="failed",items=[])
             if reopen:
                 resume_checkpoint(owner,terminal,newer)
             else:
@@ -154,6 +162,12 @@ class WorkflowTests(unittest.TestCase):
                 before=self.replay_in_process(d,reopen=False,delivery=delivery)
                 self.assertEqual(before[0],[True,True,0])
                 after=self.replay_in_process(d,reopen=True,newer=newer)
+                if not newer:
+                    board=WorkflowStore(Path(d)/"state",d).load()
+                    rows=[r for r in board["checkpoints"] if r["thread"]=="fixture-False-False"]
+                    self.assertEqual(len(rows),1)
+                    self.assertIn("Commands observed: 1",rows[0]["text"])
+                    self.assertIn("recovered.py",rows[0]["text"])
                 self.assertEqual(after[0],[True,False,int(not newer)])
                 self.assertEqual(after[1:],before[1:])
                 # Reopening yet again, without the competing history, cannot

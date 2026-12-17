@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.13 — 2026-12-17
+
+- Adapt saved history requests to observed item sizes. Defer images and eligible tool output. Retry a rejected item page at the same cursor with smaller batches while keeping the 8 MiB reply limit.
+- Keep other turns accessible when one item is too large. Mark the omission in the transcript, remember a per-turn size hint and offer Retry details.
+- Retrieve verified commands and file changes before creating a recovered handover. Keep incomplete checkpoints pending for retry and withhold disputed or superseded results.
+
 ## 1.0.12 — 2026-12-17
 
 - Fix a disconnect when an MCP server reports startup progress during conversation recovery. Only conversation status events can establish runtime activity.

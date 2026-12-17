@@ -7,6 +7,12 @@ MAX_FRAME=8*1024*1024
 MAX_NODES=200000
 MAX_DEPTH=64
 
+class HistoryOverflow(dict):
+    """Local error for a discarded item page. Never created by JSON decoding."""
+    def __init__(self):
+        super().__init__(code=-32001,message="Saved item page exceeds 8 MiB.")
+
+
 class ProtocolError(RuntimeError):
     pass
 

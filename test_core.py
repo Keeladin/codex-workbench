@@ -59,7 +59,7 @@ class ItemHistoryTests(unittest.TestCase):
                 result={"data":headers,"nextCursor":"older"}
             else:
                 self.assertEqual(method,"thread/items/list")
-                self.assertEqual(params["limit"],ITEM_PAGE_SIZE)
+                self.assertTrue(1<=params["limit"]<=ITEM_PAGE_SIZE)
                 turn=params["turnId"]
                 def entry(item):return {"turnId":turn,"item":item}
                 if "cursor" in params:
@@ -80,6 +80,47 @@ class ItemHistoryTests(unittest.TestCase):
                          [f"{part} {i}" for i in reversed(range(12)) for part in ("start","end")])
         self.assertEqual(len(turns[0]["items"]),3)
         self.assertTrue(all(len(t["items"])==2 for t in turns[1:]))
+
+    def test_adapt_and_retry_the_same_cursor_without_losing_scope(self):
+        from session_history import request_turn_page,HistoryLimits
+        calls=[];pages=[];limits=HistoryLimits()
+        def request(method,p,done,failed):
+            if method=="thread/turns/list":
+                done({"data":[self.header]});return
+            self.assertTrue(p["deferImages"] and all(p["deferOutput"].values()))
+            calls.append((p.get("cursor"),p["limit"]))
+            if not p.get("cursor"):
+                done({"data":[self.row],"nextCursor":"exact"})
+            elif p["limit"]>2:failed("oversized")
+            else:done({"data":[dict(self.row,item=dict(self.row["item"],id="next"))]})
+        request_turn_page(request,self.params,lambda:True,pages.append,self.fail,transcript=True,limits=limits)
+        self.assertEqual(calls,[(None,8),("exact",8),("exact",4),("exact",2)])
+        self.assertEqual(limits.limit("thread","turn"),2)
+        self.assertEqual(len(pages[0]["data"][0]["items"]),2)
+
+    def test_huge_single_item_does_not_authorize_or_poison_other_turns(self):
+        from session_history import request_turn_page,HistoryLimits,ITEM_PAGE_SIZE
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state"/"limits.json"
+            limits=HistoryLimits(path)
+            calls=[];pages=[];errors=[]
+            def request(method,p,done,failed):
+                if method=="thread/turns/list":
+                    done({"data":[self.header,dict(self.header,id="other")]});return
+                calls.append(p["turnId"])
+                if p["turnId"]=="turn":failed("oversized")
+                else:done({"data":[dict(self.row,turnId="other")]})
+            request_turn_page(request,self.params,lambda:True,pages.append,self.fail,transcript=True,limits=limits)
+            self.assertEqual(pages[0]["omitted"],["turn"])
+            self.assertEqual(pages[0]["data"][0]["items"],[])
+            self.assertEqual(len(pages[0]["data"][1]["items"]),1)
+            self.assertNotIn("turn",path.read_text())
+            restored=HistoryLimits(path);calls.clear()
+            self.assertEqual(restored.limit("other-thread","turn"),ITEM_PAGE_SIZE)
+            request_turn_page(request,self.params,lambda:True,pages.append,self.fail,transcript=True,limits=restored)
+            self.assertEqual(calls,["other"])
+            request_turn_page(request,self.params,lambda:True,self.fail,errors.append,limits=restored)
+            self.assertEqual(errors,["oversized"])
 
     def test_reject_ambiguous_or_wrong_item_pages_atomically(self):
         from session_history import request_turn_page,ITEM_PAGE_SIZE

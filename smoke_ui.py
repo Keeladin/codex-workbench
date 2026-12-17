@@ -1045,7 +1045,7 @@ def main():
             active,approval,question,field=recovery_request_pair(f"held-completion-{ix}",rid)
             other={"id":f"independent-{ix}","status":"completed"}
             win.handle_message({**approval,"id":rid+2,"params":{**approval["params"],"turnId":other["id"]}})
-            terminal=dict(active,status="completed")
+            terminal=dict(active,status="completed",items=[])
             notification("turn/completed",{"turn":terminal})
             assert_locked("")
             assert not any(c["turn"]==active["id"] for c in wf.board["checkpoints"])
@@ -1198,6 +1198,37 @@ def main():
         assert rpc.responses==[(19445,{"decision":"accept"})]
         close_approval_turn(active)
         print("PASS file preview updates before a saved task opens and after controls return",flush=True)
+
+        active=approval_turn("missed-activity")
+        assert wf.pending_task(active["id"])
+        win.disconnected();win.session.select(win.thread_id);wf.board=wf.store.load()
+        rpc=Transport();win.rpc=rpc;win.ready=True
+        records=[{"type":"commandExecution","id":"cmd","status":"completed","exitCode":0,"command":"fixture test"},
+                 {"type":"fileChange","id":"file","status":"completed",
+                  "changes":[{"path":str(project/"captured.py"),"kind":{"type":"update"},"diff":"+capture"}]}]
+        completed=dict(active,status="completed",itemsView="notLoaded",items=[])
+        headers={"data":[completed],"itemsRevision":"rev-fixture"}
+        def resume_capture():
+            win.recover_session()
+            result("thread/resume",{"thread":{"id":win.thread_id,"cwd":str(project),"status":{"type":"idle"}}})
+            result("thread/turns/list",headers)
+            assert rpc.calls[-1][1]=="thread/items/list" and rpc.calls[-1][2]["turnId"]==active["id"]
+        resume_capture();error("thread/items/list")
+        result("thread/turns/list",headers)
+        assert not win.busy and win.reconnect_btn.get_visible() and win.reconnect_btn.get_label()=="Retry checkpoint"
+        wf.observe_history([dict(completed,itemsView="summary",items=[])])
+        assert wf.pending_task(active["id"]) and not any(c["turn"]==active["id"] for c in wf.board["checkpoints"])
+        win.cancel_pending();wf.board=wf.store.load()
+        resume_capture()
+        result("thread/items/list",{"data":[{"turnId":active["id"],"item":item} for item in records]})
+        assert wf.pending_task(active["id"])
+        result("thread/turns/list",headers)
+        wf.board=wf.store.load();wf.observe_history([completed])
+        saved=[c for c in wf.board["checkpoints"] if c["turn"]==active["id"]]
+        assert len(saved)==1 and "Commands observed: 1" in saved[0]["text"] and "captured.py" in saved[0]["text"]
+        assert not wf.pending_task(active["id"]) and not win.busy
+        win.cancel_pending()
+        print("PASS missed completion waits for verified commands and changed files across item failure and retry",flush=True)
 
         def remove_recovery_fixture(board):
             board["tasks"]=[t for t in board["tasks"] if t["id"]!=task["id"]]
@@ -1398,6 +1429,35 @@ def main():
         win.handle_message({"id":late,"result":{"data":entries,"nextCursor":"unused"}})
         assert rpc.calls[-1][0]==late and "Answer four" not in names(win.buffer)
         print("PASS bounded item reads, retry without partial messages and stale workspace isolation",flush=True)
+        win.switch_thread("history-fixture");win.open_thread("history-fixture")
+        result("thread/resume",{"thread":metadata})
+        huge=history_turn("giant","giant")
+        small=history_turn("tiny","tiny")
+        reply_page("notLoaded",{"data":[header(huge),header(small)]})
+        from rpc_protocol import HistoryOverflow
+        for size in (8,4,2,1):
+            rid,method,p=rpc.calls[-1]
+            assert method=="thread/items/list" and p["limit"]==size and p["turnId"]=="giant"
+            assert p["deferImages"] and all(p["deferOutput"].values())
+            win.receive_message(win.transport_generation,{"id":rid,"error":HistoryOverflow()})
+        result("thread/items/list",{"data":[{"turnId":"tiny","item":item} for item in small["items"]]})
+        assert win.ready and win.history_retry.get_visible() and "Answer tiny" in names(win.buffer)
+        assert "Lightweight" in win.history_hint.get_text() and not win.busy
+        win.recover_session();result("thread/resume",{"thread":metadata})
+        reply_page("notLoaded",{"data":[header(huge),header(small)]})
+        assert rpc.calls[-1][2]["turnId"]=="tiny"
+        result("thread/items/list",{"data":[{"turnId":"tiny","item":item} for item in small["items"]]})
+        win.history_retry.emit("clicked")
+        reply_page("notLoaded",{"data":[header(huge),header(small)]})
+        assert rpc.calls[-1][2]["limit"]==1
+        result("thread/items/list",{"data":[{"turnId":"giant","item":huge["items"][0]}],"nextCursor":"second"})
+        result("thread/items/list",{"data":[{"turnId":"giant","item":huge["items"][1]}]})
+        result("thread/items/list",{"data":[{"turnId":"tiny","item":item} for item in small["items"]]})
+        assert not win.history_retry.get_visible() and names(win.buffer).count("Answer tiny")==1
+        assert names(win.buffer).count("Answer giant")==1 and win.ready
+        assert "Oversized turn omitted" not in names(win.buffer)
+        assert names(win.buffer).index("Answer tiny")<names(win.buffer).index("Question giant")
+        print("PASS lightweight history, deferred attachments, remembered size limits and explicit retry",flush=True)
         # Stale responses from a different thread must not touch the current transcript.
         win.open_thread("history-fixture")
         result("thread/resume",{"thread":metadata,"turnsBackwardsCursor":"latest-anchor"})
@@ -1846,6 +1906,8 @@ def main():
             wf.observe_history([{"id":"unrelated","status":"completed","items":[]}])
             assert len(wf.board["checkpoints"])==1
             wf.observe_history([{"id":"missed-turn","status":"completed","items":[]}])
+            assert len(wf.board["checkpoints"])==1
+            wf.observe_history([{"id":"missed-turn","status":"completed","items":[]}],verified=True)
             assert len(wf.board["checkpoints"])==2 and "pending" not in wf.item("tasks")
             wf.observe_history([{"id":"missed-turn","status":"completed","items":[]}])
             assert len(wf.board["checkpoints"])==2

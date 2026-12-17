@@ -1,5 +1,5 @@
 """Human-supervised parallel Codex conversations with exact session/turn routing."""
-from rpc_protocol import ProtocolError
+from rpc_protocol import ProtocolError,HistoryOverflow
 from session_history import request_turn_page
 from execution_evidence import ExecutionEvidence,unresolved_events
 import copy
@@ -482,7 +482,9 @@ class AgentPool(Gtk.Box):
             job,done,failed,timer,generation,method=self.pending.pop(m["id"])
             GLib.source_remove(timer)
             if generation==self.owner.transport_generation and not self.closed:
-                if "error" in m:
+                if method=="thread/items/list" and isinstance(m.get("error"),HistoryOverflow):
+                    failed("oversized")
+                elif "error" in m:
                     error=m.get("error") or {}
                     message=error.get("message","") if isinstance(error,dict) else ""
                     failed("archived" if method=="thread/resume" and archived_resume_error(message,job.data['thread']) else "rpc")
@@ -904,7 +906,7 @@ class AgentPool(Gtk.Box):
                     self.drain_reconciliation(job,True)
                     self.owner.update_controls()
                 def request_page(params,listed,error):
-                    request_turn_page(lambda *args:self.rpc_request(job,*args),params,current,listed,error)
+                    request_turn_page(lambda *args:self.rpc_request(job,*args),params,current,listed,error,limits=self.owner.history_limits)
                 inspect_turn_history(thread_id,request_page,current,classify,commit,retry,failed,self.say)
             self.rpc_request(job,"thread/resume",{"threadId":thread_id,"excludeTurns":True},resumed,failed)
         def restored(result):

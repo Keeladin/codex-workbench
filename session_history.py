@@ -1,19 +1,52 @@
 """Conversation history paging, independent of agent lifecycle and GTK."""
 from dataclasses import dataclass
+import hashlib
 import json
+from private_state import read_json, write_json
 import time
 from execution_evidence import validated_page
 from interaction import display_input
 from rpc_protocol import valid_id
 
 PAGE_SIZE = 12
-ITEM_PAGE_SIZE = 24
+ITEM_PAGE_SIZE = 8
+TARGET_BYTES = 2 * 1024 * 1024
 MAX_ITEM_PAGES = 256
 MAX_RETAINED_BYTES = 24 * 1024 * 1024
 MESSAGE_TYPES = {"userMessage","agentMessage","enteredReviewMode","exitedReviewMode"}
 
 
-def request_turn_page(request,params,current,done,failed,*,transcript=False):
+class HistoryLimits:
+    """Bounded recovery hints only. No paths, text, cursors or raw identities."""
+    def __init__(self,path=None):
+        self.path=path
+        self.values={}
+        if path is not None:
+            try:
+                data=read_json(path,{})
+                self.values={k:v for k,v in list(data.items())[-128:] if len(k)==64
+                             and all(c in "0123456789abcdef" for c in k)
+                             and type(v) is int and 0<=v<=ITEM_PAGE_SIZE}
+            except (OSError,ValueError,RecursionError):self.path=None
+
+    def key(self,thread,turn):
+        return hashlib.sha256((thread+"\0"+turn).encode()).hexdigest()
+
+    def limit(self,thread,turn):
+        return self.values.get(self.key(thread,turn),ITEM_PAGE_SIZE)
+
+    def remember(self,thread,turn,size):
+        key=self.key(thread,turn)
+        if self.values.get(key,ITEM_PAGE_SIZE)==size:return
+        self.values.pop(key,None)
+        if size<ITEM_PAGE_SIZE:self.values[key]=size
+        if len(self.values)>128:self.values.pop(next(iter(self.values)))
+        if self.path is not None:
+            try:write_json(self.path,self.values)
+            except (OSError,ValueError):self.path=None
+
+
+def request_turn_page(request,params,current,done,failed,*,transcript=False,limits=None,retry=False):
     """Load a logical turn page without one unbounded reply of saved tool output.
 
     For supervision, only the head and any running turn need item details.
@@ -25,6 +58,8 @@ def request_turn_page(request,params,current,done,failed,*,transcript=False):
         request("thread/turns/list",params,done,failed)
         return
     thread=params["threadId"]
+    if limits is None:limits=HistoryLimits()
+    omitted=[]
     headers={**params,"itemsView":"notLoaded"}
     deadline=time.monotonic()+35
     def valid():
@@ -60,34 +95,61 @@ def request_turn_page(request,params,current,done,failed,*,transcript=False):
         def read_turn(index):
             if not valid():return
             if index==len(targets):
-                if transcript:done({**result,"data":page})
+                if transcript:done({**result,"data":page,"omitted":omitted})
                 else:request("thread/turns/list",headers,finish,failed)
                 return
             turn=targets[index]
             messages_only=transcript and turn is not page[0] and turn["status"]!="inProgress"
-            query={"threadId":thread,"turnId":turn["id"],"limit":ITEM_PAGE_SIZE,
-                   "sortDirection":"asc","deferImages":True}
-            if messages_only:query["deferOutput"]={"commandExecution":True,"mcpToolCall":True}
+            query={"threadId":thread,"turnId":turn["id"],"sortDirection":"asc","deferImages":True,
+                   "deferOutput":{"commandExecution":True,"mcpToolCall":True}}
             seen=set();cursors=set();items=[]
+            ceiling=limits.limit(thread,turn["id"])
+            count=max(1,ceiling)
+            start_bytes=retained
+
+            def omit():
+                nonlocal retained
+                if not transcript:
+                    failed("oversized");return
+                # Partial reads are never evidence for a checkpoint or approval.
+                retained=start_bytes
+                omitted.append(turn["id"])
+                read_turn(index+1)
+            if not ceiling and transcript and not retry:
+                omit();return
 
             def next_items(after=None):
                 nonlocal pages
                 if pages>=MAX_ITEM_PAGES:
                     failed("limit");return
                 pages+=1
-                request("thread/items/list",dict(query,cursor=after) if after else query,receive,failed)
+                batch_params=dict(query,limit=count)
+                if after:batch_params["cursor"]=after
+                def rejected(kind):
+                    nonlocal count,ceiling
+                    if not valid():return
+                    if kind!="oversized":
+                        failed(kind);return
+                    ceiling=count//2
+                    limits.remember(thread,turn["id"],ceiling)
+                    if not ceiling:
+                        omit();return
+                    count=ceiling
+                    next_items(after)
+                request("thread/items/list",batch_params,receive,rejected)
 
             def receive(batch):
-                nonlocal retained
+                nonlocal retained,count
                 if not valid():return
                 if (not isinstance(batch,dict) or batch.get("threadId",thread)!=thread
                         or batch.get("turnId",turn["id"])!=turn["id"]):
                     failed("history");return
                 entries=batch.get("data");after=batch.get("nextCursor")
-                if (not isinstance(entries,list) or len(entries)>ITEM_PAGE_SIZE
+                if (not isinstance(entries,list) or len(entries)>count
                         or (after is not None and (not isinstance(after,str) or not after
                             or len(after)>4096 or after in cursors or not entries))):
                     failed("history");return
+                largest=1
                 for row in entries:
                     if (not isinstance(row,dict) or row.get("turnId")!=turn["id"]
                             or row.get("threadId",thread)!=thread):
@@ -99,13 +161,19 @@ def request_turn_page(request,params,current,done,failed,*,transcript=False):
                             or item.get("threadId",thread)!=thread):
                         failed("history");return
                     seen.add(item["id"])
+                    size=len(json.dumps(item,ensure_ascii=False).encode("utf-8"))
+                    largest=max(largest,size)
                     if messages_only and item["type"] not in MESSAGE_TYPES:continue
-                    retained+=len(json.dumps(item,ensure_ascii=False).encode("utf-8"))
+                    retained+=size
                     if retained>MAX_RETAINED_BYTES:
                         failed("limit");return
                     items.append(item)
                 if after:
+                    # Target about 2 MiB even for a run of large messages.
+                    # A sudden change in size is handled by rejected() above.
+                    count=max(1,min(ceiling,count*2,TARGET_BYTES//largest))
                     cursors.add(after);next_items(after);return
+                if not ceiling:limits.remember(thread,turn["id"],1)
                 turn.update(items=items,itemsView="summary" if messages_only else "full")
                 read_turn(index+1)
             next_items()
@@ -130,7 +198,7 @@ class HistoryPager:
         self.epoch+=1
         self.context=None;self.cursor=None;self.pending=None
         self.available=False;self.first=False;self.mode="initial"
-        self.loaded=set();self.cursors=set();self.error=None
+        self.loaded=set();self.cursors=set();self.error=None;self.omitted={}
 
     def prepare(self,context,cursor=None,catchup=False):
         # New snapshot after resume; a different context must not reuse old cursors.
@@ -144,6 +212,13 @@ class HistoryPager:
     def cancel(self):
         """Invalidate an in-flight page without throwing away the visible cursor."""
         self.epoch+=1;self.pending=None
+
+    def retry_details(self,context):
+        if self.context!=context or self.pending or not self.omitted:return None
+        self.serial+=1
+        token=PageRequest(self.epoch,context,next(iter(self.omitted.values())),"details",self.serial)
+        self.pending=token;self.error=None
+        return token
 
     def begin(self,context):
         if self.context!=context or not self.available or self.pending:return None
@@ -168,7 +243,12 @@ class HistoryPager:
             raise ValueError("Invalid history page")
         if cursor is not None and (not isinstance(cursor,str) or not cursor):
             raise ValueError("Invalid history cursor")
+        for turn in turns:self.omitted.pop(turn["id"],None)
+        for ident in result.get("omitted",[]):self.omitted[ident]=token.cursor
         self.loaded.update(t["id"] for t in turns)
+        if token.mode=="details":
+            self.pending=None;self.error=None
+            return True
         self.cursors.add(token.cursor)
         self.pending=None;self.first=False
         if cursor is not None and cursor in self.cursors:
