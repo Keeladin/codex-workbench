@@ -452,6 +452,102 @@ class GitHubAuthStatusTests(unittest.TestCase):
 
 
 class SessionControllerTests(unittest.TestCase):
+    def test_provisional_launch_permutations(self):
+        from itertools import permutations
+        from session_controller import SessionController
+        old={"id":"old","status":"inProgress"}
+        live={"id":"current","status":"inProgress"}
+        for order in permutations(("old-start","old-complete","new-start","request","active")):
+            with self.subTest(order=order):
+                c=SessionController();c.select("thread");generation=c.begin_submission()
+                batch=[]
+                for event in order:
+                    if event in ("old-start","new-start"):
+                        batch.append({"method":"turn/started","params":{"threadId":"thread","turn":old if event=="old-start" else live}})
+                    elif event=="old-complete":
+                        batch.append({"method":"turn/completed","params":{"threadId":"thread","turn":dict(old,status="interrupted")}})
+                    elif event=="request":
+                        batch.append({"id":25,"method":"item/fileChange/requestApproval","params":{"threadId":"thread","turnId":"old"}})
+                    if event=="old-start":self.assertFalse(c.observe_started(old))
+                    if event=="old-complete":self.assertFalse(c.observe_completed(dict(old,status="interrupted")))
+                    if event=="new-start":self.assertFalse(c.observe_started(live))
+                    if event=="request":self.assertFalse(c.observe_identity("old",request=True))
+                    if event=="active":c.observe_runtime("active")
+                    self.assertTrue(c.busy and c.awaiting_launch)
+                    self.assertFalse(c.turn_id or c.execution.can_stop or c.execution.can_interact)
+                    self.assertFalse(c.can_checkpoint(dict(old,status="interrupted"),assigned=True))
+                self.assertFalse(c.acknowledge_submission(generation-1,old))
+                self.assertTrue(c.acknowledge_submission(generation,live,batch))
+                self.assertIn("old",c.finished)
+                self.assertFalse(c.acknowledge_submission(generation,old))
+                self.assertTrue(c.observe_started(live) and c.execution.can_interact)
+                self.assertFalse(c.observe_completed(dict(old,status="interrupted")))
+                self.assertTrue(c.busy and c.turn_id=="current")
+
+    def test_another_start_outlives_completed_launch(self):
+        from session_controller import SessionController
+        for method in ("turn/started","item/commandExecution/requestApproval"):
+            c=SessionController();c.select("t");generation=c.begin_submission()
+            live={"id":"b","status":"inProgress"}
+            ended={"method":"turn/completed","params":{"threadId":"t","turn":dict(live,status="completed")}}
+            other={"method":method,"params":{"threadId":"t","turn":{"id":"c","status":"inProgress"}}}
+            if method!="turn/started":other.update(id=17,params={"threadId":"t","turnId":"c"})
+            self.assertFalse(c.acknowledge_submission(generation,live,[ended,other]))
+            self.assertTrue(c.busy and c.verification_required and c.unbound_activity)
+            self.assertIn("c",c.pending_turns)
+            self.assertFalse(c.execution.can_stop or c.execution.can_interact)
+            self.assertFalse(c.can_checkpoint(ended["params"]["turn"],assigned=True))
+
+    def test_submission_timeout_and_disconnect_require_fresh_identity(self):
+        from session_controller import SessionController
+        live={"id":"actual","status":"inProgress"}
+        for disconnected in (False,True):
+            c=SessionController();c.select("t");generation=c.begin_submission()
+            if disconnected:c.disconnected()
+            else:c.start_failed(generation,False)
+            self.assertFalse(c.acknowledge_submission(generation,live))
+            self.assertFalse(c.observe_started(live))
+            self.assertTrue(c.busy and c.verification_required and c.lost_launch)
+            self.assertFalse(c.execution.can_stop or c.execution.can_interact)
+            c.confirm_runtime([live])
+            c.hydrate({"id":"t","status":{"type":"active"},"turns":[live]})
+            self.assertTrue(c.execution.can_stop)
+            self.assertFalse(c.execution.can_interact)
+            self.assertTrue(c.observe_completed(dict(live,status="completed")))
+            self.assertFalse(c.can_checkpoint(dict(live,status="completed"),assigned=True))
+
+    def test_acknowledgement_scope_and_retired_id(self):
+        from session_controller import SessionController
+        c=SessionController();c.select("t")
+        c.remember_page("t",[{"id":"old","status":"failed"}])
+        generation=c.begin_submission()
+        for bad in ({"id":"old","status":"inProgress"},{"id":"new","threadId":"another","status":"inProgress"},
+                    {"id":"","status":"completed"},{"id":"new","status":"unknown"}):
+            with self.assertRaises(ValueError):c.acknowledge_submission(generation,bad)
+            self.assertTrue(c.busy and c.awaiting_launch and not c.execution.can_stop)
+        c.start_failed(generation,True)
+        self.assertFalse(c.busy)
+        self.assertFalse(c.acknowledge_submission(generation,{"id":"late","status":"inProgress"}))
+
+    def test_retained_identity_is_not_execution_authority(self):
+        from session_controller import SessionController
+        active={"id":"a","status":"inProgress"}
+        ended=dict(active,status="interrupted")
+        for cause in ("disconnect","rejected-stop","history-error"):
+            c=SessionController();c.select("thread");c.begin_turn();c.observe_started(active)
+            if cause=="disconnect":c.disconnected()
+            else:c.suspend_execution()
+            self.assertEqual(c.turn_id,"a")
+            self.assertFalse(c.execution.can_stop or c.execution.can_interact)
+            self.assertFalse(c.observe_started(active))
+            self.assertFalse(c.observe_completed(ended))
+            self.assertFalse(c.can_checkpoint(ended,assigned=True))
+            self.assertTrue(c.busy and c.verification_required and "a" in c.awaiting_history)
+            self.assertEqual(c.terminal_outcomes["a"],"interrupted")
+            with self.assertRaises(RuntimeError):c.begin_submission()
+            c.disconnected()
+            self.assertTrue(c.busy and not c.execution.can_stop)
+
     def test_inline_and_paginated_identities_are_equivalent(self):
         from session_controller import SessionController,TERMINAL
         for outcome in TERMINAL:

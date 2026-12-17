@@ -719,7 +719,12 @@ class AgentPool(Gtk.Box):
             def done(_):
                 if job.data["status"]=="interrupting":job.data["status"]="running" if job.policy_verified else "unverified";self.changed(True)
             def failed(kind):
-                if job.data["status"]=="interrupting":job.data["status"]="running" if kind=="rpc" and job.policy_verified else "unverified";self.changed(True)
+                if job.data["status"]=="interrupting" and job.data["turn"]==turn:
+                    job.live=job.policy_verified=False
+                    job.data["status"]="unverified"
+                    # Keep outstanding requests inert until same-turn verification.
+                    self.changed(True)
+                    self.say("Interrupt not confirmed · Recheck the agent")
             self.rpc_request(job,"turn/interrupt",{"threadId":job.data["thread"],"turnId":turn},done,failed)
         self.confirm("Interrupt "+job.data["name"]+"?","Interrupt only this agent's confirmed turn. Other agents continue.",stop,"Interrupt")
 

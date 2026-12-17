@@ -347,8 +347,22 @@ def main():
         assert win.busy and "temporary failure" in names(win.buffer) and "will retry" in names(win.buffer)
         notification("turn/completed",{"turn":{"id":"other","status":"completed"}})
         assert win.busy and win.turn_id=="turn-1"
-        win.stop_turn();error("turn/interrupt")
-        assert win.busy and win.stop_btn.get_sensitive()
+        win.handle_message({**request,"id":901})
+        assert 901 in win.approvals
+        win.stop_turn()
+        notification("error",{"turnId":"turn-1","error":{"message":"fixture while stopping"},"willRetry":False})
+        error("turn/interrupt")
+        before=len(rpc.responses)
+        for decision in ("decline","accept","cancel"):win.decide_approval(901,decision)
+        assert len(rpc.responses)==before and 901 in win.approvals and not win.approval_rows.get_sensitive()
+        assert win.busy and not win.stop_btn.get_sensitive() and not win.can_steer() and win.reconnect_btn.get_visible()
+        calls=len(rpc.calls);win.stop_turn();win.send_prompt();assert len(rpc.calls)==calls
+        win.recover_session()
+        result("thread/resume",{"thread":{"id":win.thread_id,"cwd":str(project),"status":{"type":"active"}}})
+        result("thread/turns/list",{"data":[{"id":"turn-1","status":"inProgress"}]})
+        assert win.stop_btn.get_sensitive() and win.turn_id=="turn-1"
+        assert win.approval_rows.get_sensitive()
+        win.decide_approval(901,"decline");assert rpc.responses[-1]==(901,{"decision":"decline"})
         notification("turn/completed",{"turn":{"id":"turn-1","status":"failed","error":{"message":"fixture agent failed"}}})
         assert not win.busy and win.turn_id is None and "fixture agent failed" in names(win.buffer)
         prompt.set_text("/srv/app inspect")
@@ -395,14 +409,23 @@ def main():
         notification("turn/completed",{"turn":{"id":"fast","status":"completed"}})
         win.handle_message({"id":start_id,"result":{"turn":{"id":"fast","status":"inProgress"}}})
         assert not win.busy and win.turn_id is None
-        # Request timeout does not unlock an already confirmed active turn.
+        # A start notice plus a timeout proves neither delivery nor ownership.
         prompt.set_text("timeout fixture")
         send_prompt()
         notification("turn/started",{"turn":{"id":"slow","status":"inProgress"}})
         ident=next(i for i,m,_ in reversed(rpc.calls) if m=="turn/start" and i in win.pending)
         GLib.source_remove(win.pending[ident].timeout);win.pending[ident].timeout=0
         win.request_timeout(ident,win.transport_generation)
-        assert win.busy and win.turn_id=="slow" and win.stop_btn.get_sensitive()
+        assert win.busy and not win.turn_id and not win.stop_btn.get_sensitive()
+        assert win.reconnect_btn.get_visible() and win.prompt_text()=="timeout fixture"
+        notification("turn/started",{"turn":{"id":"slow","status":"inProgress"}})
+        assert win.busy and not win.turn_id and not win.stop_btn.get_sensitive() and win.prompt_text()=="timeout fixture"
+        win.recover_session()
+        result("thread/resume",{"thread":{"id":win.thread_id,"cwd":str(project),"status":{"type":"active"}},
+                                 "approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":False},"approvalsReviewer":"user"})
+        result("thread/turns/list",{"data":[{"id":"slow","status":"inProgress"}]})
+        assert win.busy and win.turn_id=="slow" and win.stop_btn.get_sensitive() and not win.can_steer()
+        assert win.prompt_text()=="timeout fixture"
         notification("turn/completed",{"turn":{"id":"slow","status":"interrupted"}})
         # Failed initial thread creation preserves its draft and releases the opening lock.
         win.switch_thread(None);prompt.set_text("new conversation draft")
@@ -670,10 +693,143 @@ def main():
         assert win.prompt_text()=="Ambiguous result"
         prompt.set_text("")
         print("PASS history evidence across late completions, all request types, start acknowledgements and task ownership",flush=True)
+        # Unopened history. Neither a plausible notice nor a request owns a
+        # launch. Exercise both sides of the response with real GTK controls.
+        def assert_locked(draft):
+            assert win.busy and not win.agents.can_launch() and not win.new_btn.get_sensitive()
+            assert not win.project_list.get_sensitive() and not win.session_list.get_sensitive()
+            assert not win.stop_btn.get_sensitive() and not win.can_steer() and not win.send_btn.get_sensitive()
+            before=len(rpc.calls);win.stop_turn();win.send_prompt()
+            assert len(rpc.calls)==before and win.prompt_text()==draft
+        for i,method in enumerate(("item/commandExecution/requestApproval","item/fileChange/requestApproval",
+                                   "item/permissions/requestApproval","item/tool/requestUserInput")):
+            old={"id":f"unopened-{i}","status":"interrupted"}
+            new={"id":f"acknowledged-{i}","status":"inProgress"}
+            assert old["id"] not in win.session.finished
+            draft=f"Deliver once {i}"
+            prompt.set_text(draft);send_prompt()
+            if i%2==0:notification("turn/started",{"turn":{**old,"status":"inProgress"}})
+            assert_locked(draft)
+            stale={**live_request,"id":8800+i,"method":method,"params":{**live_request["params"],"turnId":old["id"]}}
+            win.handle_message(stale)
+            notification("thread/status/changed",{"status":{"type":"active"}})
+            if i%2==0:notification("turn/completed",{"turn":old})
+            if i!=1:notification("turn/started",{"turn":new})
+            if i==0:
+                notification("item/agentMessage/delta",{"turnId":new["id"],"itemId":"pre","delta":"Early valid delta"})
+                notification("item/completed",{"turnId":new["id"],"item":{"id":"pre","type":"agentMessage","text":"Early valid delta"}})
+            if i==3:notification("turn/completed",{"turn":{**new,"status":"completed"}})
+            assert_locked(draft)
+            assert win.pending_submission and not win.turn_id and not wf.pending_task(old["id"]) and not wf.pending_task(new["id"])
+            assert not any(c["turn"]==old["id"] for c in wf.board["checkpoints"])
+            result("turn/start",{"turn":new})
+            assert not win.pending_submission and not win.prompt_text() and not win.approvals and not win.questions
+            expected=("rejected" if i==3 else {"permissions":{},"scope":"turn"} if i==2 else {"decision":"decline"})
+            assert rpc.responses.count((8800+i,expected))==1
+            if i==0:assert names(win.buffer).count("Early valid delta")==1
+            if i!=3:
+                if i==1:notification("turn/started",{"turn":new})
+                if i==0:
+                    notification("turn/started",{"turn":{**old,"status":"inProgress"}})
+                    win.handle_message({**stale,"id":8899})
+                    assert rpc.responses[-1]==(8899,{"decision":"decline"})
+                assert win.turn_id==new["id"] and win.can_steer() and win.stop_btn.get_sensitive()
+                assert wf.pending_task(new["id"]) and not wf.pending_task(old["id"])
+                notification("turn/completed",{"turn":{**new,"status":"completed"}})
+            assert not win.busy
+            wait_for(lambda:any(c["turn"]==new["id"] and "Post-turn Git observation" in c["text"] for c in wf.board["checkpoints"]))
+            assert [c["turn"] for c in wf.board["checkpoints"] if c["turn"] in (old["id"],new["id"])]==[new["id"]]
+        print("PASS provisional launch, unopened stale starts and requests, early output, fast finish and exact checkpoints",flush=True)
+
+        # A later unseen turn cannot inherit the task from an idle thread.
+        stray={"id":"external-after-ack","status":"inProgress"}
+        notification("turn/started",{"turn":stray})
+        assert win.busy and win.stop_btn.get_sensitive() and not win.can_steer() and not wf.pending_task(stray["id"])
+        notification("turn/completed",{"turn":{**stray,"status":"completed"}})
+        assert not win.busy and not any(c["turn"]==stray["id"] for c in wf.board["checkpoints"])
+
+        def resume_active():
+            result("thread/resume",{"thread":{"id":win.thread_id,"cwd":str(project),"status":{"type":"active"}},
+                                     "approvalPolicy":"on-request","approvalsReviewer":"user",
+                                     "sandbox":{"type":"readOnly","networkAccess":False}})
+        # B completed before its launch reply, but C has already started.
+        launched={"id":"mid-launch","status":"inProgress"}
+        ended={**launched,"status":"completed"}
+        newer={"id":"during-ack","status":"inProgress"}
+        prompt.set_text("Do not replay");send_prompt()
+        notification("turn/started",{"turn":launched})
+        notification("turn/completed",{"turn":ended})
+        notification("turn/started",{"turn":newer})
+        result("turn/start",{"turn":launched})
+        assert_locked("Do not replay")
+        assert win.reconnect_btn.get_visible()
+        win.recover_session();resume_active()
+        result("thread/turns/list",{"data":[newer,ended]})
+        assert win.turn_id==newer["id"] and win.stop_btn.get_sensitive() and not win.can_steer()
+        notification("turn/completed",{"turn":{**newer,"status":"interrupted"}})
+        assert not win.busy and win.prompt_text()=="Do not replay"
+        assert not any(c["turn"] in (launched["id"],newer["id"]) for c in wf.board["checkpoints"])
+        prompt.set_text("");win.cancel_pending()
+        print("PASS newer activity before launch acknowledgement, unsolicited starts and unowned execution isolation",flush=True)
+        def fail_verification(mode):
+            rid,method,params=rpc.calls[-1]
+            assert method=="thread/turns/list" and params["threadId"]==win.thread_id
+            if mode=="rpc":error(method)
+            elif mode=="timeout":
+                GLib.source_remove(win.pending[rid].timeout);win.pending[rid].timeout=0
+                win.request_timeout(rid,win.transport_generation)
+                win.handle_message({"id":rid,"result":{"data":[new]}})
+            else:result(method,{"threadId":"other-thread","data":[new]})
+            assert win.session.verification_required and win.reconnect_btn.get_visible() and win.reconnect_btn.get_sensitive()
+        for mode in ("rpc","timeout","foreign"):
+            old={"id":"prior-"+mode,"status":"interrupted"}
+            new={"id":"now-"+mode,"status":"inProgress"}
+            prompt.set_text("Original task");send_prompt()
+            result("turn/start",{"turn":{**old,"status":"inProgress"}})
+            assert wf.pending_task(old["id"])
+            win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session()
+            resume_active();fail_verification(mode)
+            draft="Keep this draft "+mode
+            prompt.set_text(draft);assert_locked(draft)
+            notification("turn/started",{"turn":{**old,"status":"inProgress"}})
+            assert_locked(draft)
+            notification("turn/completed",{"turn":old})
+            assert_locked(draft)
+            assert not any(c["turn"]==old["id"] for c in wf.board["checkpoints"])
+            assert wf.pending_outcomes(win.thread_id).get(old["id"])=="interrupted"
+            win.recover_session();resume_active()
+            result("thread/turns/list",{"data":[new,old]})
+            assert win.busy and win.turn_id==new["id"] and win.stop_btn.get_sensitive() and not win.can_steer()
+            win.stop_turn();assert rpc.calls[-1][2]["turnId"]==new["id"]
+            error("turn/interrupt");assert_locked(draft)
+            assert win.reconnect_btn.get_visible()
+            win.recover_session();resume_active()
+            result("thread/turns/list",{"data":[new,old]})
+            assert win.stop_btn.get_sensitive() and not win.can_steer()
+            notification("turn/completed",{"turn":{**new,"status":"interrupted"}})
+            assert not win.busy and win.prompt_text()==draft
+            assert not any(c["turn"] in (new["id"],old["id"]) for c in wf.board["checkpoints"])
+            prompt.set_text("");win.cancel_pending()
+        print("PASS failed verification, stale Stop, delayed completion, withheld checkpoint and exact recovery",flush=True)
         def remove_recovery_fixture(board):
             board["tasks"]=[t for t in board["tasks"] if t["id"]!=task["id"]]
             board["checkpoints"]=[c for c in board["checkpoints"] if c["task"]!=task["id"]]
         assert wf.mutate(remove_recovery_fixture)
+        for mode in ("rpc","timeout","foreign"):
+            tid="active-open-"+mode
+            new={"id":"active-"+mode,"status":"inProgress"}
+            win.open_thread(tid)
+            result("thread/resume",{"thread":{"id":tid,"cwd":str(project),"status":{"type":"active"}}})
+            fail_verification(mode)
+            assert win.thread_id==tid
+            prompt.set_text("Never sent");assert_locked("Never sent")
+            win.recover_session();resume_active()
+            result("thread/turns/list",{"data":[new]})
+            assert win.turn_id==new["id"] and win.stop_btn.get_sensitive() and win.can_steer()
+            notification("turn/completed",{"turn":{**new,"status":"completed"}})
+            assert not win.busy and win.prompt_text()=="Never sent"
+            prompt.set_text("");win.cancel_pending()
+        print("PASS active first open stays locked after failed history, timeout and wrong-thread response",flush=True)
         win.switch_thread(None);assert win.prompt_text()=="new conversation draft"
         assert recovered_key not in win.unsent_draft_keys()
         print("PASS draft menu, cross-workspace replacement, rejected first prompt, guarded task transfer and final checkpoint",flush=True)
@@ -1427,6 +1583,17 @@ def main():
             pool.dialog.response("apply")
             assert rpc.calls[-1][1]=="turn/steer" and rpc.calls[-1][2]["expectedTurnId"]=="agent-turn-a"
             pool_result("turn/steer",{"turnId":"agent-turn-a"})
+            win.handle_message({**request,"id":2210})
+            assert 2210 in a.requests
+            pool.stop_dialog();pool.dialog.response("apply")
+            win.handle_message({"id":rpc.calls[-1][0],"error":{"message":"Active turn mismatch"}})
+            assert a.needs_recheck and not a.assignment_verified and not a.execution.can_stop
+            assert b.assignment_verified and pool.buttons["recheck"].get_sensitive()
+            assert 2210 in a.requests and not pool.can_answer_questions(2210)
+            pool.recheck();pool_result("thread/resume",a_recovered)
+            pool_result("thread/turns/list",{"data":[{"id":"agent-turn-a","status":"inProgress","items":[]}]})
+            assert a.assignment_verified and a.execution.can_stop and pool.can_answer_questions(2210)
+            pool.decide(a,2210,"decline")
             pool.stop_dialog();pool.dialog.response("apply")
             assert rpc.calls[-1][1]=="turn/interrupt" and rpc.calls[-1][2]=={"threadId":"agent-thread-a","turnId":"agent-turn-a"}
             pool_result("turn/interrupt",{})

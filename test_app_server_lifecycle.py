@@ -167,8 +167,12 @@ stream_max_retries = 0
                 controller=SessionController();controller.hydrate(resumed)
                 if controller.turn_id is None and controller.active_hint:
                     listed=request("thread/turns/list",{"threadId":ident,"limit":10,"sortDirection":"desc","itemsView":"notLoaded"})
-                    active=[t for t in listed["data"] if t["status"]=="inProgress"]
-                    if len(active)==1:controller.observe_started(active[0])
+                    from agent_pool_model import reconcile_agent
+                    from execution_evidence import validated_page
+                    turns,cursor,_=validated_page(listed,ident,10)
+                    state,current=reconcile_agent(resumed["status"]["type"],turns,cursor,[],0,None)
+                    assert state=="active" and not controller.execution.can_stop
+                    controller.hydrate({**resumed,"turns":[current]})
                 assert controller.busy and controller.turn_id==turn["id"], "Active resume failed"
                 print("PASS installed app-server active resume and exact turn identity",flush=True)
                 # Steering has an exact-turn precondition and cannot create a new turn.
@@ -226,6 +230,28 @@ stream_max_retries = 0
                         active_observation=request("thread/resume",{"threadId":ident,"excludeTurns":True})["thread"]
                         state,live_turn=reconcile_agent(active_observation["status"]["type"],race_list["data"],race_list.get("nextCursor"),[],0,turn["id"])
                         assert state=="active" and live_turn["id"]==new_turn["id"]
+                        # Leave the historical page unopened. Only the actual
+                        # launch reply may own the new foreground submission.
+                        provisional=SessionController();provisional.select(ident)
+                        ticket=provisional.begin_submission()
+                        assert not provisional.observe_started(turn)
+                        assert not provisional.observe_completed(delayed_completion)
+                        assert provisional.busy and provisional.turn_id is None
+                        assert provisional.acknowledge_submission(ticket,new_turn)
+                        assert provisional.observe_started(new_turn) and provisional.execution.can_interact
+                        print("PASS real CLI launch reply after an unseen historical start and completion",flush=True)
+                        # A remembered ID must stay inert across an unsuccessful
+                        # history request, including delivery of its late completion.
+                        stale=SessionController();stale.select(ident);stale.begin_turn()
+                        assert stale.observe_started(turn)
+                        stale.disconnected();stale.begin_operation("reconcile",ident)
+                        stale.suspend_execution();stale.end_operation()
+                        assert not stale.execution.can_stop and not stale.observe_completed(delayed_completion)
+                        assert stale.busy and not stale.can_checkpoint(delayed_completion,assigned=True)
+                        assert reconcile_agent("active",race_list["data"],race_list.get("nextCursor"),[],0,None)==("active",live_turn)
+                        still_live=request("thread/turns/list",{"threadId":ident,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"})
+                        assert still_live["data"][0]["id"]==new_turn["id"] and still_live["data"][0]["status"]=="inProgress"
+                        print("PASS stale Stop and late completion withheld while the CLI runs a new turn",flush=True)
                         # Load the real interrupted ID from a separate CLI page,
                         # then replay its original delayed completion before B binds.
                         from execution_evidence import validated_page

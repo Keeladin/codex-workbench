@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.8 — 2026-12-17
+
+- Keep the workspace locked when execution history verification fails. Retain the previous turn ID for recovery and require fresh verification before enabling controls or saving a checkpoint.
+- Return failed interruptions to Recheck for foreground conversations and background agents. Preserve pending decisions without granting access to an unverified turn.
+- Bind foreground prompts and linked tasks only after the matching launch acknowledgement. Preserve uncertain drafts and isolate stale events from unopened history.
+- Cover delayed starts, completions and requests, lost replies, history errors and independent agent interruption in automated tests.
+
 ## 1.0.7 — 2026-12-17
 
 - Share execution identity, outcome and assignment checks across foreground sessions and background agents. Validate history pages against the selected conversation before recording finished turns.

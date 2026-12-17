@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from execution_evidence import ExecutionEvidence, TERMINAL
+from execution_evidence import ExecutionEvidence, TERMINAL, validate_turns
 
 def execution_identity(event):
     """Requests and starts both identify work. Telemetry and RPC replies do not."""
@@ -78,6 +78,9 @@ class SessionController:
         self.runtime_epoch = 0
         self.pending_turns = set()
         self.unbound_activity = False
+        self.verification_required = False
+        self.awaiting_launch = False
+        self.lost_launch = False
         self.runtime_status = "unknown"
         self.fresh_unsent = False
         self.rejected_first = False
@@ -96,7 +99,8 @@ class SessionController:
 
     @property
     def execution(self):
-        verified=(self.operation is None and self.phase in ("running","uncertain")
+        verified=(not self.verification_required and not self.awaiting_launch
+                  and self.operation is None and self.phase in ("running","uncertain")
                   and not self.unbound_activity and not self.awaiting_history and not self.evidence.requests)
         return self.evidence.record(self.turn_id,"inProgress",verified=verified,
                                     assigned=self.phase=="running")
@@ -114,8 +118,9 @@ class SessionController:
 
     @property
     def busy(self):
-        return bool(self.awaiting_history or self.evidence.requests) or self.unbound_activity or self.operation is not None or self.phase in {
-            "starting", "running", "interrupting", "uncertain", "archived"}
+        return bool(self.verification_required or self.awaiting_launch or self.awaiting_history
+                    or self.evidence.requests or self.unbound_activity or self.operation is not None
+                    or self.phase in {"starting","running","interrupting","uncertain","archived"})
 
     def select(self, thread_id):
         self.thread_id = thread_id
@@ -128,6 +133,9 @@ class SessionController:
         self.awaiting_history.clear()
         self.pending_turns.clear()
         self.unbound_activity = False
+        self.verification_required = False
+        self.awaiting_launch = False
+        self.lost_launch = False
         self.runtime_status = "unknown"
         self.fresh_unsent = False
         self.rejected_first = False
@@ -146,6 +154,7 @@ class SessionController:
         self.end_operation()
         self.phase = "idle"
         self.replacement_required = True
+        self.verification_required = False
         self.generation += 1
         return True
 
@@ -187,6 +196,52 @@ class SessionController:
         self.active_hint = False
         return self.generation
 
+    def begin_submission(self):
+        """Ordinary turn/start has an exact RPC reply. Native reviews use a separate alias."""
+        generation=self.begin_turn()
+        self.awaiting_launch=True
+        return generation
+
+    def acknowledge_submission(self,generation,turn,events=()):
+        """Only a scoped RPC result can own input. Inspect the entire batch first."""
+        if (generation!=self.generation or not self.awaiting_launch or self.verification_required
+                or self.unbound_activity or self.operation is not None):
+            return False
+        validate_turns([turn],self.thread_id)
+        if turn["id"] in self.finished:
+            raise ValueError("Submission refers to an already finished turn")
+        # A different start is harmless only once retired. Otherwise the
+        # launched turn could already have ended and a newer one be running.
+        outstanding=set()
+        ended=False
+        for event in events:
+            params=event.get("params") or {}
+            if params.get("threadId")!=self.thread_id:continue
+            method=event.get("method")
+            if method=="turn/completed":
+                old=params.get("turn")
+                validate_turns([old],self.thread_id)
+                if old["status"] not in TERMINAL:raise ValueError("Invalid launch completion")
+                if old["id"]==turn["id"]:ended=True
+                else:self.evidence.remember(old["id"],old["status"])
+            elif method=="turn/started" or (ended and "id" in event):
+                other=execution_identity(event)
+                if other and other!=turn["id"]:outstanding.add(other)
+        outstanding.difference_update(self.finished)
+        if outstanding:
+            self.require_recheck(turn["id"],*outstanding)
+            return False
+        self.awaiting_launch=False
+        return True
+
+    def suspend_execution(self):
+        """Keep the last identity for comparison, never as authority to act."""
+        if self.awaiting_launch:
+            self.lost_launch=True
+            self.awaiting_launch=False
+        self.verification_required=True
+        self.phase="uncertain"
+
     def require_recheck(self,*identities):
         """No single completion can settle overlapping execution evidence."""
         if not self.unbound_activity:
@@ -199,7 +254,7 @@ class SessionController:
                 self.pending_turns.add(ident)
                 self.excluded_turns.add(ident)
         self.turn_id = None
-        self.phase = "uncertain"
+        self.suspend_execution()
 
     def observe_identity(self,ident,*,request=False):
         """Return True if execution evidence requires an explicit Recheck."""
@@ -228,7 +283,8 @@ class SessionController:
 
     def can_checkpoint(self,turn,*,assigned=False):
         ident=turn["id"]
-        verified=(not self.unbound_activity and ident not in self.awaiting_history
+        verified=(not self.verification_required and not self.awaiting_launch
+                  and not self.unbound_activity and ident not in self.awaiting_history
                   and not self.evidence.requests and ident!=self.turn_id and self.operation not in ("resume","reconcile"))
         return self.evidence.record(ident,turn["status"],verified=verified,assigned=assigned).can_checkpoint
 
@@ -236,7 +292,9 @@ class SessionController:
         if status not in ("idle","systemError","active"):return
         if status=="active":
             self.observe_activity()
-            initial=self.phase=="starting" and not self.active_hint
+            # An early request or start may precede the first runtime notice.
+            initial=self.phase=="starting" and (not self.active_hint or
+                                               (self.awaiting_launch and self.runtime_status=="unknown"))
             if new_runtime_activity(self.runtime_status,status,bool(self.turn_id),initial):
                 self.runtime_epoch+=1
                 self.require_recheck()
@@ -251,6 +309,7 @@ class SessionController:
         self.unbound_activity=False
 
     def observe_started(self, turn):
+        if self.awaiting_launch:return False
         if self.phase=="archived":
             self.observe_activity();return False
         ident = turn.get("id")
@@ -259,6 +318,10 @@ class SessionController:
         if turn.get("status") in TERMINAL:
             return False
         if self.observe_identity(ident):return False
+        if self.verification_required:
+            if ident!=self.turn_id:self.pending_turns.add(ident)
+            self.observe_activity()
+            return False
         self.observe_activity()
         if not self.turn_id:self.runtime_status="active"
         self.turn_id = ident
@@ -268,10 +331,15 @@ class SessionController:
         return True
 
     def observe_completed(self, turn):
+        if self.awaiting_launch:return False
         if self.phase=="archived":
             self.observe_activity();return False
         ident = turn.get("id")
         if not ident or ident in self.finished or turn.get("status") not in TERMINAL:
+            return False
+        if self.verification_required and not self.unbound_activity:
+            if ident==self.turn_id or ident in self.pending_turns or ident in self.evidence.requests:
+                self.retain_terminal(ident,turn["status"])
             return False
         if self.phase=="uncertain" and not self.turn_id and self.active_hint:
             self.require_recheck()
@@ -293,11 +361,15 @@ class SessionController:
         return True
 
     def start_failed(self, generation, definitive):
-        if generation != self.generation or self.phase not in ("starting", "running", "interrupting"):
+        if generation != self.generation or self.phase not in ("starting", "running", "interrupting", "uncertain"):
             return
         if self.turn_id:
             return  # observed server activity takes precedence over request failure
-        self.phase = "failed" if definitive and not self.active_hint else "uncertain"
+        if definitive and not self.active_hint and not self.verification_required:
+            self.phase="failed"
+            self.awaiting_launch=False
+        else:
+            self.suspend_execution()
         self.rejected_first = self.phase=="failed" and self.first_attempt
         self.first_attempt=False
 
@@ -322,7 +394,8 @@ class SessionController:
         if self.target and self.target != self.thread_id:
             self.select(self.target)
         self.end_operation()
-        self.phase = "uncertain" if self.thread_id and not self.replacement_required else "idle"
+        if self.thread_id and not self.replacement_required:self.suspend_execution()
+        else:self.phase="idle"
         self.active_hint = False
         self.generation += 1
 
@@ -336,8 +409,8 @@ class SessionController:
         else:
             self.end_operation()
         self.recovery_was_idle=False
-        if self.unbound_activity or self.awaiting_history:
-            self.phase="uncertain"
+        if self.unbound_activity or self.awaiting_history or self.evidence.requests or self.awaiting_launch:
+            self.suspend_execution()
             return
         turns = thread.get("turns") or []
         self.evidence.history(ident,turns)
@@ -358,6 +431,11 @@ class SessionController:
         else:
             self.turn_id = None
             self.phase = "uncertain"
+        self.verification_required=self.phase=="uncertain"
+        if not self.verification_required:
+            if self.lost_launch and self.turn_id:
+                self.excluded_turns.add(self.turn_id)
+            self.lost_launch=False
 
 class DraftStore:
     """In-memory only: never write potentially sensitive unsent prompts to disk."""
