@@ -297,7 +297,7 @@ class AgentJob:
     def unresolved(self):return bool(self.data.get("pending_turns") or self.data.get("pending_overflow") or self.data.get("unbound_activity"))
 
     @property
-    def active(self):return self.data["status"] in ACTIVE or self.unresolved
+    def active(self):return bool(self.evidence.interrupt or self.data["status"] in ACTIVE or self.unresolved)
 
     @property
     def needs_recheck(self):return self.unresolved or self.data["status"]=="unverified"
@@ -370,6 +370,11 @@ class AgentJob:
         return True
 
     def completed(self,turn):
+        if self.evidence.defer_completion(turn):
+            pending=self.evidence.interrupt
+            self.data["observed_terminal"]={"id":pending.turn_id,"status":pending.completion["status"]}
+            if pending.conflict:self.data["outcome_conflict"]=True
+            return False
         ident=turn.get("id")
         if not self.active or not ident or self.data["turn"] not in ("",ident) or turn.get("status") not in TERMINAL:
             return False

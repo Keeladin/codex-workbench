@@ -55,14 +55,54 @@ class ExecutionRecord:
         return self.verified and self.assigned and self.status in TERMINAL
 
 
+@dataclass(eq=False)
+class PendingInterrupt:
+    """One local RPC attempt. Never serialize the buffered notification."""
+    generation: int
+    thread_id: str
+    turn_id: str
+    completion: dict | None = None
+    conflict: bool = False
+
+
 class ExecutionEvidence:
-    """One conversation per supervisor. No prompts, items or RPC payloads are stored."""
+    """One conversation per supervisor. Only identity and outcome survive a disconnect."""
 
     def __init__(self, thread_id):
         self.thread_id = thread_id
         self.outcomes = {}
         self.excluded = set()
         self.requests = set()
+        self.interrupt = None
+
+    def begin_interrupt(self, ident, generation):
+        if self.interrupt or not self.thread_id or not ident or ident in self.outcomes:
+            raise ValueError("Interrupt target is not available")
+        self.interrupt = PendingInterrupt(generation, self.thread_id, ident)
+        return self.interrupt
+
+    def defer_completion(self, turn):
+        pending = self.interrupt
+        if not pending or turn.get("id") != pending.turn_id:
+            return False
+        validate_turns([turn], self.thread_id)
+        if turn["status"] not in TERMINAL:
+            raise ValueError("Expected a terminal interrupt result")
+        if pending.completion is None:
+            pending.completion = turn
+        elif pending.completion["status"] != turn["status"]:
+            pending.conflict = True
+            self.excluded.add(pending.turn_id)
+        return True
+
+    def finish_interrupt(self, pending, generation):
+        # The callback belongs to one specific request, even across retries
+        # of Stop for the same turn. Display state is not a correlation key.
+        if (pending is not self.interrupt or pending.generation != generation
+                or pending.thread_id != self.thread_id):
+            return False
+        self.interrupt = None
+        return True
 
     def remember(self, ident, status):
         """A different terminal label never overwrites the first observation."""
@@ -86,7 +126,8 @@ class ExecutionEvidence:
         # Project the current binding/assignment onto retained evidence. Never
         # cache privileges across a disconnect, interruption or policy change.
         outcome = self.outcomes.get(ident)
-        valid = bool(verified and self.thread_id and ident and (not outcome or outcome == status))
+        valid = bool(verified and not self.interrupt and self.thread_id and ident
+                     and (not outcome or outcome == status))
         return ExecutionRecord(self.thread_id, ident, outcome or status, valid,
                                bool(assigned and ident not in self.excluded))
 

@@ -237,7 +237,16 @@ stream_max_retries = 0
                         assert not provisional.observe_started(turn)
                         assert not provisional.observe_completed(delayed_completion)
                         assert provisional.busy and provisional.turn_id is None
-                        assert provisional.acknowledge_submission(ticket,new_turn)
+                        from agent_pool_model import RecheckHistory
+                        scan=RecheckHistory(ident);scan.append(race_list)
+                        early={"id":801,"method":"item/commandExecution/requestApproval",
+                               "params":{"threadId":ident,"turnId":turn["id"]}}
+                        batch=[early,{"method":"turn/completed","params":{"threadId":ident,"turn":delayed_completion}}]
+                        assert provisional.classify_launch(new_turn,batch,scan)==("verified",new_turn)
+                        other={**early,"params":{"threadId":ident,"turnId":new_turn["id"]}}
+                        assert provisional.classify_launch(turn,[other,batch[1]],scan)==("mixed",None)
+                        provisional.evidence.history(ident,scan.turns[1:])
+                        assert provisional.acknowledge_submission(ticket,new_turn,batch)
                         assert provisional.observe_started(new_turn) and provisional.execution.can_interact
                         print("PASS real CLI launch reply after an unseen historical start and completion",flush=True)
                         # A remembered ID must stay inert across an unsuccessful
@@ -249,9 +258,13 @@ stream_max_retries = 0
                         assert not stale.execution.can_stop and not stale.observe_completed(delayed_completion)
                         assert stale.busy and not stale.can_checkpoint(delayed_completion,assigned=True)
                         assert reconcile_agent("active",race_list["data"],race_list.get("nextCursor"),[],0,None)==("active",live_turn)
+                        try:request("turn/interrupt",{"threadId":ident,"turnId":turn["id"]})
+                        except RuntimeError as exc:assert str(exc).startswith("turn/interrupt:")
+                        else:raise AssertionError("CLI accepted an interrupt for a previous turn")
                         still_live=request("thread/turns/list",{"threadId":ident,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"})
                         assert still_live["data"][0]["id"]==new_turn["id"] and still_live["data"][0]["status"]=="inProgress"
                         print("PASS stale Stop and late completion withheld while the CLI runs a new turn",flush=True)
+                        print("PASS CLI history separates older requests from a newer live turn after interrupt rejection",flush=True)
                         # Load the real interrupted ID from a separate CLI page,
                         # then replay its original delayed completion before B binds.
                         from execution_evidence import validated_page

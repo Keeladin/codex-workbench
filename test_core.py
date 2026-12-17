@@ -452,7 +452,60 @@ class GitHubAuthStatusTests(unittest.TestCase):
 
 
 class SessionControllerTests(unittest.TestCase):
+    def test_interrupt_bound_to_single_attempt_and_transport(self):
+        from execution_evidence import ExecutionEvidence
+        e=ExecutionEvidence("thread")
+        old=e.begin_interrupt("a",4)
+        self.assertFalse(e.finish_interrupt(old,5))
+        self.assertFalse(e.defer_completion({"id":"b","status":"failed"}))
+        with self.assertRaises(ValueError):
+            e.defer_completion({"id":"a","threadId":"other","status":"completed"})
+        self.assertIsNone(old.completion)
+        self.assertTrue(e.finish_interrupt(old,4))
+        new=e.begin_interrupt("a",4)
+        self.assertFalse(e.finish_interrupt(old,4))
+        self.assertFalse(e.record("a","inProgress",verified=True,assigned=True).can_stop)
+        for status in ("failed","failed","completed"):
+            self.assertTrue(e.defer_completion({"id":"a","status":status}))
+        self.assertTrue(new.conflict)
+        self.assertEqual(new.completion["status"],"failed")
+        self.assertTrue(e.finish_interrupt(new,4))
+        self.assertFalse(e.record("a","failed",verified=True,assigned=True).can_checkpoint)
+
+    def test_interrupted_completion_survives_disconnect_without_authority(self):
+        from session_controller import SessionController
+        c=SessionController();c.select("thread");c.begin_turn()
+        self.assertTrue(c.observe_started({"id":"a","status":"inProgress"}))
+        ticket=c.evidence.begin_interrupt("a",7)
+        end={"id":"a","status":"interrupted"}
+        self.assertFalse(c.observe_completed(end))
+        self.assertTrue(c.busy)
+        c.disconnected()
+        self.assertFalse(c.evidence.finish_interrupt(ticket,7))
+        self.assertTrue(c.busy and c.verification_required)
+        self.assertEqual(c.terminal_outcomes["a"],"interrupted")
+        self.assertFalse(c.can_checkpoint(end,assigned=True) or c.execution.can_stop)
+
+    def test_launch_candidates_across_pages_and_late_requests(self):
+        from session_controller import SessionController
+        from agent_pool_model import RecheckHistory
+        c=SessionController();c.select("thread");c.begin_submission()
+        history=RecheckHistory("thread")
+        live={"id":"current","status":"inProgress"}
+        history.append({"data":[live],"nextCursor":"older"})
+        def approval(ident,thread="thread"):
+            return {"id":9,"method":"item/commandExecution/requestApproval",
+                    "params":{"threadId":thread,"turnId":ident}}
+        events=[approval("stale"),approval("other","foreign")]
+        self.assertEqual(c.classify_launch(live,events,history),("scan",None))
+        history.append({"data":[{"id":"stale","status":"interrupted"}]})
+        self.assertEqual(c.classify_launch(live,events,history),("verified",live))
+        events.append(approval("newer"))
+        self.assertEqual(c.classify_launch(live,events,history),("incomplete",None))
+        self.assertTrue(c.busy and c.awaiting_launch and not c.execution.can_interact)
+
     def test_provisional_launch_permutations(self):
+        from agent_pool_model import RecheckHistory
         from itertools import permutations
         from session_controller import SessionController
         old={"id":"old","status":"inProgress"}
@@ -477,6 +530,10 @@ class SessionControllerTests(unittest.TestCase):
                     self.assertFalse(c.turn_id or c.execution.can_stop or c.execution.can_interact)
                     self.assertFalse(c.can_checkpoint(dict(old,status="interrupted"),assigned=True))
                 self.assertFalse(c.acknowledge_submission(generation-1,old))
+                history=RecheckHistory("thread")
+                history.append({"data":[live,dict(old,status="interrupted")]})
+                self.assertEqual(c.classify_launch(live,batch,history),("verified",live))
+                c.evidence.history("thread",history.turns[1:])
                 self.assertTrue(c.acknowledge_submission(generation,live,batch))
                 self.assertIn("old",c.finished)
                 self.assertFalse(c.acknowledge_submission(generation,old))

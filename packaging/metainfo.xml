@@ -13,6 +13,9 @@
   <launchable type="desktop-id">za.co.jacomvp.CodexWorkbench.desktop</launchable>
   <url type="homepage">https://github.com/Keeladin/codex-workbench</url>
   <releases>
+    <release version="1.0.9" date="2026-12-17" type="stable">
+      <description><p>Keep workspaces locked when Stop fails or a second turn appears during launch. Preserve pending agent decisions through failed recovery checks and verify permissions before restoring them.</p></description>
+    </release>
     <release version="1.0.8" date="2026-12-17" type="stable">
       <description><p>Keep active workspaces locked after a failed recovery check. Verify the running turn before restoring controls and protect drafts and task links from delayed notifications.</p></description>
     </release>

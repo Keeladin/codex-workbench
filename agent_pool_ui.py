@@ -107,7 +107,7 @@ class AgentPool(Gtk.Box):
 
     def can_launch(self):
         return bool(self.connected() and self.free_primary() and not self.working and not self.finalizing and not self.error
-                    and len(self.active)<MAX_AGENTS and len(self.jobs)<100 and not any(j.reconciling or j.needs_recheck for j in self.jobs.values()))
+                    and len(self.active)<MAX_AGENTS and len(self.jobs)<100 and not any(j.evidence.interrupt or j.reconciling or j.needs_recheck for j in self.jobs.values()))
 
     def say(self,text):
         self.status.set_text(text);self.owner.set_status(text)
@@ -158,7 +158,7 @@ class AgentPool(Gtk.Box):
         button=self.buttons["recheck"]
         button.set_icon_name("edit-undo-symbolic" if archived else "view-refresh-symbolic")
         button.set_tooltip_text(tip);accessible(button,tip)
-        self.buttons["recheck"].set_sensitive(bool(job and job.needs_recheck and job.data["thread"] and self.connected() and not job.reconciling and not job.launch_pending))
+        self.buttons["recheck"].set_sensitive(bool(job and job.needs_recheck and job.data["thread"] and self.connected() and not job.reconciling and not job.launch_pending and not job.evidence.interrupt))
         running=bool(job and job.assignment_verified and self.connected())
         self.buttons["steer"].set_sensitive(running and not job.steering and not job.requests if job else False)
         self.buttons["stop"].set_sensitive(bool(job and self.connected() and job.execution.can_stop))
@@ -420,6 +420,9 @@ class AgentPool(Gtk.Box):
                 self.changed(True);self.task_checkpoint(job,turn)
                 self.final_snapshot(job,turn)
                 self.owner.notify_turn("Codex agent "+turn["status"],"Open the Agents inspector to review the result.")
+            elif job.evidence.interrupt:
+                # Persist the scoped status only, never the buffered payload.
+                self.changed(True)
         elif job.started(turn):self.changed(True)
 
     def final_snapshot(self,job,turn):
@@ -489,6 +492,17 @@ class AgentPool(Gtk.Box):
         job=next((j for j in self.jobs.values() if j.data["thread"]==tid),None)
         if not job or (not job.active and tid==self.owner.thread_id):return False
         method=m.get("method")
+        # Request IDs belong to this job and connection. A resolution stays
+        # final even if the history lookup currently in flight later fails.
+        if method=="serverRequest/resolved":
+            rid=p.get("requestId");req=job.requests.get(rid)
+            target=req["turn"] if req else job.data["turn"]
+            if rid is not None and (not p.get("turnId") or p["turnId"]==target):
+                job.reviewed.add(rid)
+                if req:self.remove_request(job,rid);self.changed()
+                return True
+            if not (job.reconciling or job.launch_pending):return True
+        if "id" in m and m["id"] in job.reviewed:return True
         completed=(p.get("turn") or {}).get("id") if method=="turn/completed" else None
         active_notice=method=="thread/status/changed" and (p.get("status") or {}).get("type")=="active"
         active_evidence=execution_identity(m)
@@ -499,7 +513,7 @@ class AgentPool(Gtk.Box):
         was_active=job.active
         if method=="thread/status/changed":
             changed=job.observe_runtime((p.get("status") or {}).get("type"))
-            if job.data.get("unbound_activity"):self.clear_requests(job)
+            if job.data.get("unbound_activity") and not job.reconciling:self.clear_requests(job)
         if was_active and (active_evidence or active_notice):
             job.active_hint=True
             if job.data.get("submission")=="not-sent":
@@ -553,10 +567,6 @@ class AgentPool(Gtk.Box):
                 job.data["submission"]="attempted";self.save()
         if method in ("turn/started","turn/completed"):
             self.turn(job,p.get("turn") or {});return True
-        if method=="serverRequest/resolved":
-            rid=p.get("requestId");req=job.requests.get(rid)
-            if req and (not p.get("turnId") or p["turnId"]==req["turn"]):self.remove_request(job,rid);job.reviewed.add(rid);self.changed()
-            return True
         if not job.event_scope(p):return True
         if job.activity:job.activity.event(method,p)
         if method=="item/agentMessage/delta":job.message_text(p.get("itemId"),p.get("delta"))
@@ -599,12 +609,18 @@ class AgentPool(Gtk.Box):
         p=m.get("params") or {};ident=m["id"];method=m["method"]
         if ident in job.reviewed or ident in job.requests:return
         active=job.assignment_verified and job.event_scope(p)
+        # A decision first seen during an unsuccessful check stays in memory
+        # only for the original assignment. Never show it until verified.
+        d=job.data
+        hold=(not job.live and job.needs_recheck and job.event_scope(p)
+              and d["turn"]==d["assignment_turn"] and d["turn"] not in job.evidence.outcomes
+              and not d.get("untracked_turn") and not d.get("outcome_conflict"))
         try:
             if method==PERMISSION_APPROVAL:
                 self.owner.rpc.respond(ident,{"permissions":{},"scope":"turn"});job.reviewed.add(ident);return
-            if method in REVIEWABLE and (not active or job.data["approval"]=="never"):
+            if method in REVIEWABLE and (not (active or hold) or d["approval"]=="never"):
                 self.owner.rpc.respond(ident,{"decision":"decline"});job.reviewed.add(ident);return
-            if not active or len(job.requests)>=8 or method not in REVIEWABLE|{QUESTION_METHOD}:
+            if not (active or hold) or len(job.requests)>=8 or method not in REVIEWABLE|{QUESTION_METHOD}:
                 self.owner.rpc.reject(ident);job.reviewed.add(ident);return
             if method==QUESTION_METHOD:
                 questions=parse_questions(p)
@@ -612,13 +628,19 @@ class AgentPool(Gtk.Box):
             else:
                 job.requests[ident]={"method":method,"turn":job.data["turn"],"params":p,"item":p.get("itemId"),
                                      "preview":self.approval_info(method,p,job.items.get(p.get("itemId"))),"token":object()}
-            self.chosen=job.data["id"];self.view_request_key=None
-            self.changed();self.owner.open_agents()
-            self.owner.notify_turn("Codex agent needs attention","Open Agents to review the exact request.")
+            if hold:
+                job.requests[ident]["held"]=True
+                self.changed()
+            else:self.show_decisions(job)
         except ValueError:
             self.owner.rpc.reject(ident);job.reviewed.add(ident)
         except Exception:
             if job.active:job.data["status"]="unverified";self.changed(True)
+
+    def show_decisions(self,job):
+        self.chosen=job.data["id"];self.view_request_key=None
+        self.changed();self.owner.open_agents()
+        self.owner.notify_turn("Codex agent needs attention","Open Agents to review the exact request.")
 
     def request_job(self,ident):
         return next((j for j in self.jobs.values() if ident in j.requests),None)
@@ -626,7 +648,7 @@ class AgentPool(Gtk.Box):
     def can_answer_questions(self,ident):
         job=self.request_job(ident)
         return bool(job and self.connected() and job.assignment_verified
-                    and job.requests[ident]["turn"]==job.data["turn"])
+                    and not job.requests[ident].get("held") and job.requests[ident]["turn"]==job.data["turn"])
 
     def answer_questions(self,ident,values,skip=False):
         job=self.request_job(ident)
@@ -670,6 +692,7 @@ class AgentPool(Gtk.Box):
         clear_list(self.request_box);self.view_request_key=key
         if not job:return
         for ident,req in job.requests.items():
+            if req.get("held"):continue
             if req["method"]==QUESTION_METHOD:
                 card=self.request_widgets.get(ident)
                 if not isinstance(card,QuestionCard):
@@ -715,28 +738,43 @@ class AgentPool(Gtk.Box):
         turn=job.data["turn"]
         def stop():
             if not job.execution.can_stop or job.data["turn"]!=turn or not self.connected():return
+            ticket=job.evidence.begin_interrupt(turn,self.owner.transport_generation)
             job.data["status"]="interrupting";self.changed(True)
-            def done(_):
-                if job.data["status"]=="interrupting":job.data["status"]="running" if job.policy_verified else "unverified";self.changed(True)
-            def failed(kind):
-                if job.data["status"]=="interrupting" and job.data["turn"]==turn:
+            def settle(accepted):
+                if not job.evidence.finish_interrupt(ticket,self.owner.transport_generation):return
+                if (not accepted or ticket.conflict or job.data["turn"]!=turn
+                        or not job.live or job.unresolved):
+                    if ticket.completion:job.evidence.remember(turn,ticket.completion["status"])
                     job.live=job.policy_verified=False
                     job.data["status"]="unverified"
-                    # Keep outstanding requests inert until same-turn verification.
-                    self.changed(True)
                     self.say("Interrupt not confirmed · Recheck the agent")
-            self.rpc_request(job,"turn/interrupt",{"threadId":job.data["thread"],"turnId":turn},done,failed)
+                elif ticket.completion:
+                    self.turn(job,ticket.completion)
+                elif job.data["status"]=="interrupting":
+                    job.data["status"]="running" if job.policy_verified else "unverified"
+                self.changed(True)
+            self.rpc_request(job,"turn/interrupt",{"threadId":ticket.thread_id,"turnId":turn},
+                             lambda _:settle(True),lambda _:settle(False))
         self.confirm("Interrupt "+job.data["name"]+"?","Interrupt only this agent's confirmed turn. Other agents continue.",stop,"Interrupt")
 
     def drain_reconciliation(self,job,verified):
         # A resolution may have arrived in the same batch; never answer it again.
         buffer,job.buffer=job.buffer,[]
         job.reconciling=False
+        restored=False
+        if verified and job.assignment_verified:
+            for req in job.requests.values():
+                if req["turn"]!=job.data["turn"]:continue
+                if req.pop("held",False):restored=True
+                if req["method"] in REVIEWABLE:
+                    req["preview"]=self.approval_info(req["method"],req["params"],job.items.get(req["item"]))
+                    req["token"]=object()
         for event in unresolved_events(buffer,job.reviewed):
             if "id" in event and "method" in event:
                 self.server_request(job,event)
             elif verified and event.get("method") not in ("turn/started","turn/completed","thread/status/changed"):self.message(event)
-        self.changed()
+        if restored and job.requests:self.show_decisions(job)
+        else:self.changed()
 
     def recheck(self,*_):
         job=self.selected()
@@ -755,6 +793,7 @@ class AgentPool(Gtk.Box):
                      lambda:proceed(True),"Restore and Recheck",recheck_only=lambda:proceed(False))
 
     def check_job(self,job,restore=False):
+        if job.evidence.interrupt:return
         d=job.data;thread_id=d["thread"];workspace=d["cwd"]
         previously_disputed=d.get("outcome_conflict",False)
         job.reconciling=True;job.buffer=[];d["status"]="unverified"
@@ -770,7 +809,10 @@ class AgentPool(Gtk.Box):
             if kind=="archived":d["archived"]=True
             d["status"]=disconnected_status(d,job.active_hint or bool(job.buffer)) if kind=="rpc" else "unverified"
             if d["status"] in ("not-started","failed"):self.restore_launch_task(d)
-            self.clear_requests(job);self.drain_reconciliation(job,False);self.changed(True)
+            # A failed lookup does not settle an outstanding server request.
+            # Keep existing question cards and answers disabled on this connection.
+            if not job.active:self.clear_requests(job)
+            self.drain_reconciliation(job,False);self.changed(True)
             if d.get("archived"):
                 self.say("Archived agent · choose Restore and Recheck, or Recheck only if already restored.");return
             if d.get("outcome_conflict"):
@@ -903,10 +945,13 @@ class AgentPool(Gtk.Box):
         self.pending.clear()
         for job in self.jobs.values():
             if job.active:
+                ticket=job.evidence.interrupt
+                job.evidence.interrupt=None
+                if ticket and ticket.completion:job.evidence.remember(ticket.turn_id,ticket.completion["status"])
                 job.data["status"]=disconnected_status(job.data,job.active_hint or bool(job.buffer))
                 if job.data["status"] in ("not-started","failed"):self.restore_launch_task(job.data)
                 job.live=False;job.policy_verified=False;job.steering=False;job.reconciling=False;job.launch_pending=False;job.buffer=[]
-                self.clear_requests(job)
+            self.clear_requests(job)
             job.reviewed.clear();job.items.clear()
         self.changed(True)
 

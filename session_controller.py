@@ -118,7 +118,7 @@ class SessionController:
 
     @property
     def busy(self):
-        return bool(self.verification_required or self.awaiting_launch or self.awaiting_history
+        return bool(self.evidence.interrupt or self.verification_required or self.awaiting_launch or self.awaiting_history
                     or self.evidence.requests or self.unbound_activity or self.operation is not None
                     or self.phase in {"starting","running","interrupting","uncertain","archived"})
 
@@ -202,6 +202,36 @@ class SessionController:
         self.awaiting_launch=True
         return generation
 
+    def launch_candidates(self,ident,events):
+        """An RPC decision and the execution it refers to have separate lifetimes."""
+        candidates=set()
+        for event in events:
+            if (event.get("params") or {}).get("threadId")!=self.thread_id:continue
+            other=execution_identity(event)
+            if other and other!=ident and other not in self.finished:
+                candidates.add(other)
+        return candidates
+
+    def defer_launch(self,events):
+        """Carry IDs, never request payloads, across a lost launch or history reply."""
+        self.defer_requests(events)
+        self.pending_turns.update(self.launch_candidates(None,events))
+
+    def classify_launch(self,turn,events,history):
+        """Only older, terminal IDs on a validated newest-first scan are harmless."""
+        ident=turn["id"]
+        required=self.launch_candidates(ident,events) | self.pending_turns | {ident}
+        if not history.turns or history.turns[0]["id"]!=ident:
+            return "mixed",None
+        if any(t["status"] not in TERMINAL for t in history.turns[1:]):
+            return "mixed",None
+        if required-history.ids:return ("scan" if history.cursor else "incomplete"),None
+        retained=dict(self.terminal_outcomes)
+        if turn["status"] in TERMINAL:retained[ident]=turn["status"]
+        if disputed_outcomes(history.turns,events,retained):return "retry",None
+        head=history.turns[0]
+        return "verified",head if head["status"] in TERMINAL else turn
+
     def acknowledge_submission(self,generation,turn,events=()):
         """Only a scoped RPC result can own input. Inspect the entire batch first."""
         if (generation!=self.generation or not self.awaiting_launch or self.verification_required
@@ -210,24 +240,7 @@ class SessionController:
         validate_turns([turn],self.thread_id)
         if turn["id"] in self.finished:
             raise ValueError("Submission refers to an already finished turn")
-        # A different start is harmless only once retired. Otherwise the
-        # launched turn could already have ended and a newer one be running.
-        outstanding=set()
-        ended=False
-        for event in events:
-            params=event.get("params") or {}
-            if params.get("threadId")!=self.thread_id:continue
-            method=event.get("method")
-            if method=="turn/completed":
-                old=params.get("turn")
-                validate_turns([old],self.thread_id)
-                if old["status"] not in TERMINAL:raise ValueError("Invalid launch completion")
-                if old["id"]==turn["id"]:ended=True
-                else:self.evidence.remember(old["id"],old["status"])
-            elif method=="turn/started" or (ended and "id" in event):
-                other=execution_identity(event)
-                if other and other!=turn["id"]:outstanding.add(other)
-        outstanding.difference_update(self.finished)
+        outstanding=self.launch_candidates(turn["id"],events)
         if outstanding:
             self.require_recheck(turn["id"],*outstanding)
             return False
@@ -331,7 +344,7 @@ class SessionController:
         return True
 
     def observe_completed(self, turn):
-        if self.awaiting_launch:return False
+        if self.awaiting_launch or self.evidence.defer_completion(turn):return False
         if self.phase=="archived":
             self.observe_activity();return False
         ident = turn.get("id")
@@ -385,6 +398,10 @@ class SessionController:
         return self.phase=="archived" and self.recovery_was_idle and not self.turn_id and not self.active_hint
 
     def disconnected(self):
+        interrupt=self.evidence.interrupt
+        self.evidence.interrupt=None
+        if interrupt and interrupt.completion:
+            self.retain_terminal(interrupt.turn_id,interrupt.completion["status"])
         # Preserve whether local execution was known idle before the loss.
         if self.phase in ("idle","failed"):
             self.recovery_was_idle=not self.turn_id and not self.active_hint and self.operation is None

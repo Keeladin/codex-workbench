@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.9 — 2026-12-17
+
+- Match each Stop reply to its connection, conversation, turn and interrupt attempt. Hold early completions until the reply arrives. A failed interrupt requires Recheck even if an error arrived first.
+- Check unfamiliar starts, approvals and questions against conversation history before accepting a foreground launch. Preserve the draft and withhold automatic task checkpoints while ownership is uncertain.
+- Keep pending agent approvals and draft answers inactive across failed Rechecks on the same connection. Restore them only when the original assignment and permissions match. Retire requests resolved by the server.
+- Test all six delivery orders of errors, completions and rejected interrupts in both foreground and background work. Exercise four request types on both sides of the launch reply and verify recovery against the installed CLI.
+
 ## 1.0.8 — 2026-12-17
 
 - Keep the workspace locked when execution history verification fails. Retain the previous turn ID for recovery and require fresh verification before enabling controls or saving a checkpoint.
