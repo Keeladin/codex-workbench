@@ -20,7 +20,11 @@ from chat_markdown import configure_markdown, insert_markdown
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.1.9"
+VERSION = "0.1.10"
+DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
+MIN_SIDE_WIDTHS = {"workspaces":245,"inspector":300}
+MAX_SIDE_WIDTHS = {"workspaces":720,"inspector":850}
+MIN_CHAT_WIDTH = 360
 DEFAULT_TERMINAL_HEIGHT = 225
 MIN_TERMINAL_HEIGHT = 96
 MAX_TERMINAL_HEIGHT = 1200
@@ -50,6 +54,9 @@ textview.prompt-input, textview.prompt-input text { background-color: transparen
 .terminal-grip { min-height: 10px; border-radius: 4px; }
 .terminal-grip:hover, .terminal-grip:focus-visible { background: alpha(@window_fg_color, 0.09); }
 .terminal-grip-bar { background: alpha(@window_fg_color, 0.35); border-radius: 2px; }
+.side-grip { min-width: 9px; border-radius: 4px; }
+.side-grip:hover, .side-grip:focus-visible { background: alpha(@window_fg_color, 0.10); }
+.side-grip-bar { background: alpha(@window_fg_color, 0.26); border-radius: 2px; }
 .session-tools button { min-width: 0; padding: 4px; }
 .brand { color: @accent_color; font-weight: 700; }
 """
@@ -123,6 +130,8 @@ class Workbench(Adw.ApplicationWindow):
     def build(self):
         root = box(spacing=0)
         self.set_content(root)
+        self.side_widths=dict(DEFAULT_SIDE_WIDTHS);self.side_effective=dict(DEFAULT_SIDE_WIDTHS)
+        self.side_grips={};self.side_drag_origin=None
         head = Adw.HeaderBar()
         title = Adw.WindowTitle(title="Codex Workbench", subtitle="Local engineering workspace · "+VERSION)
         head.set_title_widget(title)
@@ -137,13 +146,16 @@ class Workbench(Adw.ApplicationWindow):
         root.append(head)
         self.left_drawer=Adw.OverlaySplitView()
         self.left_drawer.set_vexpand(True)
-        self.left_drawer.set_min_sidebar_width(235)
-        self.left_drawer.set_max_sidebar_width(310)
-        self.left_drawer.set_sidebar_width_fraction(0.21)
+        self.left_drawer.set_sidebar_width_unit(Adw.LengthUnit.PX)
+        self.left_drawer.set_min_sidebar_width(MIN_SIDE_WIDTHS["workspaces"])
+        self.left_drawer.set_max_sidebar_width(DEFAULT_SIDE_WIDTHS["workspaces"])
+        self.left_drawer.set_sidebar_width_fraction(1.0)
         self.left_drawer.set_collapsed(False)
         root.append(self.left_drawer)
-        side=box(margin=10);side.add_css_class("sidebar")
-        self.left_drawer.set_sidebar(side)
+        side=box(margin=10);side.add_css_class("sidebar");side.set_hexpand(True)
+        left_shell=box(Gtk.Orientation.HORIZONTAL,spacing=0);left_shell.add_css_class("sidebar")
+        left_shell.append(side);left_shell.append(self.make_side_grip("workspaces"))
+        self.left_drawer.set_sidebar(left_shell)
         row = box(Gtk.Orientation.HORIZONTAL)
         heading=label("WORKSPACES","section-label"); heading.set_hexpand(True); row.append(heading)
         row.append(button("",self.add_project,"Open an additional project","folder-open-symbolic"))
@@ -159,7 +171,7 @@ class Workbench(Adw.ApplicationWindow):
         self.new_btn.add_css_class("flat");row.append(self.new_btn)
         refresh=button("",self.refresh_sessions,"Refresh sessions","view-refresh-symbolic")
         refresh.add_css_class("flat");row.append(refresh)
-        self.archived_toggle=Gtk.ToggleButton(icon_name="folder-download-symbolic",tooltip_text="Show archived sessions")
+        self.archived_toggle=Gtk.ToggleButton(label="Archived",tooltip_text="Switch between active and archived sessions")
         self.archived_toggle.add_css_class("flat");self.archived_toggle.connect("toggled",lambda *_:self.refresh_sessions());row.append(self.archived_toggle)
         side.append(row)
         self.session_search=Gtk.SearchEntry(placeholder_text="Search sessions")
@@ -172,18 +184,20 @@ class Workbench(Adw.ApplicationWindow):
         side.append(scroll(self.session_list))
         session_tools=box(Gtk.Orientation.HORIZONTAL,spacing=3)
         session_tools.add_css_class("session-tools")
-        self.session_rename=button("",self.rename_session,"Rename selected session","document-edit-symbolic")
-        self.session_archive=button("",self.archive_session,"Archive or restore selected session","folder-download-symbolic")
-        self.session_more=button("",lambda *_:self.refresh_sessions(more=True),"Load more matching sessions","view-more-symbolic")
-        for b in (self.session_rename,self.session_archive,self.session_more):
-            b.add_css_class("flat");session_tools.append(b)
+        self.session_menu=Gtk.MenuButton(label="Actions",tooltip_text="Actions for the selected session")
+        self.session_menu.add_css_class("flat")
+        popover,self.session_menu_rename,self.session_menu_archive,self.session_menu_delete=self.make_session_menu()
+        self.session_menu.set_popover(popover);session_tools.append(self.session_menu)
+        self.session_more=button("",lambda *_:self.refresh_sessions(more=True),"Load more matching sessions","go-down-symbolic")
+        self.session_more.add_css_class("flat");session_tools.append(self.session_more)
         self.session_hint=label("","dim-label");self.session_hint.set_hexpand(True);self.session_hint.set_ellipsize(3)
         session_tools.append(self.session_hint);side.append(session_tools)
         self.right_drawer=Adw.OverlaySplitView()
         self.right_drawer.set_sidebar_position(Gtk.PackType.END)
-        self.right_drawer.set_min_sidebar_width(340)
-        self.right_drawer.set_max_sidebar_width(450)
-        self.right_drawer.set_sidebar_width_fraction(0.30)
+        self.right_drawer.set_sidebar_width_unit(Adw.LengthUnit.PX)
+        self.right_drawer.set_min_sidebar_width(MIN_SIDE_WIDTHS["inspector"])
+        self.right_drawer.set_max_sidebar_width(DEFAULT_SIDE_WIDTHS["inspector"])
+        self.right_drawer.set_sidebar_width_fraction(1.0)
         self.right_drawer.set_collapsed(False)
         self.left_drawer.set_content(self.right_drawer)
         center=box(margin=16);center.set_hexpand(True)
@@ -276,8 +290,10 @@ class Workbench(Adw.ApplicationWindow):
         keys=Gtk.EventControllerKey.new()
         keys.connect("key-pressed",self.prompt_key)
         self.prompt.add_controller(keys)
-        inspect=box(margin=12);inspect.add_css_class("inspector")
-        self.right_drawer.set_sidebar(inspect)
+        inspect=box(margin=12);inspect.add_css_class("inspector");inspect.set_hexpand(True)
+        right_shell=box(Gtk.Orientation.HORIZONTAL,spacing=0);right_shell.add_css_class("inspector")
+        right_shell.append(self.make_side_grip("inspector"));right_shell.append(inspect)
+        self.right_drawer.set_sidebar(right_shell)
         self.tabs=Gtk.Stack();self.tabs.set_vexpand(True)
         switch=Gtk.StackSwitcher(stack=self.tabs);switch.add_css_class("inspector-tabs");switch.set_halign(Gtk.Align.CENTER);inspect.append(switch)
         inspect.append(self.tabs)
@@ -318,12 +334,13 @@ class Workbench(Adw.ApplicationWindow):
         # Track drag coordinates on the stable root rather than the moving grip.
         drag=Gtk.GestureDrag();drag.set_button(1)
         drag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-        drag.connect("drag-begin",self.terminal_drag_begin,root)
-        drag.connect("drag-update",self.terminal_drag_update)
-        drag.connect("drag-end",self.terminal_drag_end)
+        drag.connect("drag-begin",self.drawer_drag_begin,root)
+        drag.connect("drag-update",self.drawer_drag_update)
+        drag.connect("drag-end",self.drawer_drag_end)
         root.add_controller(drag)
         self.tabs.connect("notify::visible-child-name",lambda *_:self.poll_git_once())
         self.configure_drawers()
+        self.connect("realize",self.watch_window_size)
         foot=box(Gtk.Orientation.HORIZONTAL,spacing=8);foot.add_css_class("statusbar")
         self.terminal_toggle=Gtk.ToggleButton(tooltip_text="Toggle terminal drawer (Ctrl+grave)")
         self.terminal_toggle.add_css_class("flat")
@@ -347,6 +364,9 @@ class Workbench(Adw.ApplicationWindow):
             if not isinstance(state,dict):state={}
         except (OSError,ValueError):
             state={}
+        for key,default in DEFAULT_SIDE_WIDTHS.items():
+            value=state.get(key+"_width",default)
+            if type(value) is int:self.side_widths[key]=max(MIN_SIDE_WIDTHS[key],min(MAX_SIDE_WIDTHS[key],value))
         height=state.get("terminal_height",DEFAULT_TERMINAL_HEIGHT)
         if type(height) is int:self.terminal_height=max(MIN_TERMINAL_HEIGHT,min(MAX_TERMINAL_HEIGHT,height))
         self.apply_terminal_height()
@@ -357,20 +377,94 @@ class Workbench(Adw.ApplicationWindow):
             toggle.set_active(visible)
             toggle.connect("toggled",lambda control,d=drawer:d.set_show_sidebar(control.get_active()))
             drawer.connect("notify::show-sidebar",lambda source,_pspec,t=toggle:self.drawer_changed(source,t))
+        self.apply_side_widths()
 
     def drawer_changed(self,drawer,toggle):
         if toggle.get_active()!=drawer.get_show_sidebar():
             toggle.set_active(drawer.get_show_sidebar())
+        self.apply_side_widths()
         self.save_layout()
 
     def save_layout(self):
         try:
             LAYOUT_STATE.parent.mkdir(parents=True,exist_ok=True)
             temp=LAYOUT_STATE.with_name(LAYOUT_STATE.name+".tmp")
-            temp.write_text(json.dumps({"workspaces":self.left_drawer.get_show_sidebar(),"inspector":self.right_drawer.get_show_sidebar(),"terminal_height":self.terminal_height},indent=2))
+            temp.write_text(json.dumps({"workspaces":self.left_drawer.get_show_sidebar(),"inspector":self.right_drawer.get_show_sidebar(),"terminal_height":self.terminal_height,
+                    "workspaces_width":self.side_widths["workspaces"],"inspector_width":self.side_widths["inspector"]},indent=2))
             temp.replace(LAYOUT_STATE)
         except OSError:
             pass
+
+    def make_side_grip(self,key):
+        grip=Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        grip.add_css_class("side-grip");grip.set_cursor_from_name("col-resize")
+        grip.set_tooltip_text("Drag to resize drawer width (Left/Right when focused)")
+        grip.set_focusable(True);grip.set_vexpand(True)
+        mark=Gtk.Box();mark.add_css_class("side-grip-bar");mark.set_size_request(3,42)
+        mark.set_halign(Gtk.Align.CENTER);mark.set_valign(Gtk.Align.CENTER);mark.set_vexpand(True)
+        grip.append(mark);self.side_grips[key]=grip
+        keys=Gtk.EventControllerKey.new()
+        def keypress(_keys,val,_code,_state):
+            if val not in (Gdk.KEY_Left,Gdk.KEY_Right):return False
+            sign=1 if val==Gdk.KEY_Right else -1
+            if key=="inspector":sign=-sign
+            self.resize_side(key,self.side_effective[key]+24*sign);return True
+        keys.connect("key-pressed",keypress);grip.add_controller(keys)
+        return grip
+
+    def watch_window_size(self,*_):
+        surface=self.get_surface()
+        if surface:surface.connect("layout",lambda _surface,width,_height:self.apply_side_widths(width))
+
+    def side_drawers(self):
+        return {"workspaces":self.left_drawer,"inspector":self.right_drawer}
+
+    def apply_side_widths(self,window_width=None):
+        # Keep both preferred widths, but proportionally fit the visible drawers.
+        total=window_width or self.get_width() or self.get_default_size()[0]
+        drawers=self.side_drawers()
+        active=[key for key,drawer in drawers.items() if drawer.get_show_sidebar()]
+        widths=dict(self.side_widths)
+        minima=sum(MIN_SIDE_WIDTHS[key] for key in active)
+        desired=sum(widths[key] for key in active)
+        budget=max(minima,total-MIN_CHAT_WIDTH)
+        if desired>budget and desired>minima:
+            ratio=(budget-minima)/(desired-minima)
+            for key in active:widths[key]=MIN_SIDE_WIDTHS[key]+int((widths[key]-MIN_SIDE_WIDTHS[key])*ratio)
+        self.side_effective=widths
+        for key,drawer in drawers.items():
+            drawer.set_max_sidebar_width(widths[key])
+
+    def resize_side(self,key,width,save=True):
+        total=self.get_width() or self.get_default_size()[0]
+        other="inspector" if key=="workspaces" else "workspaces"
+        other_width=self.side_effective[other] if self.side_drawers()[other].get_show_sidebar() else 0
+        max_width=max(MIN_SIDE_WIDTHS[key],min(MAX_SIDE_WIDTHS[key],total-MIN_CHAT_WIDTH-other_width))
+        self.side_widths[key]=max(MIN_SIDE_WIDTHS[key],min(int(width),max_width))
+        self.apply_side_widths()
+        if save:self.save_layout()
+
+    def drawer_drag_begin(self,gesture,x,y,root):
+        self.side_drag_origin=None;self.terminal_drag_origin=None
+        for key,grip in self.side_grips.items():
+            if not self.side_drawers()[key].get_show_sidebar():continue
+            ok,bounds=grip.compute_bounds(root)
+            if ok and bounds.get_x()<=x<=bounds.get_x()+bounds.get_width() and bounds.get_y()<=y<=bounds.get_y()+bounds.get_height():
+                sidebar=self.side_drawers()[key].get_sidebar()
+                self.side_drag_origin=(key,sidebar.get_width() or self.side_effective[key])
+                grip.grab_focus();gesture.set_state(Gtk.EventSequenceState.CLAIMED);return
+        self.terminal_drag_begin(gesture,x,y,root)
+
+    def drawer_drag_update(self,gesture,dx,dy):
+        if self.side_drag_origin is not None:
+            key,start=self.side_drag_origin
+            self.resize_side(key,start+(dx if key=="workspaces" else -dx),save=False)
+        else:self.terminal_drag_update(gesture,dx,dy)
+
+    def drawer_drag_end(self,gesture,dx,dy):
+        if self.side_drag_origin is not None:
+            self.side_drag_origin=None;self.save_layout()
+        else:self.terminal_drag_end(gesture,dx,dy)
 
     def terminal_height_limit(self):
         # Leave space for the composer and main workspace on smaller displays.
@@ -895,19 +989,53 @@ class Workbench(Adw.ApplicationWindow):
         self.set_status("App-server disconnected");self.update_controls()
         return False
 
-    def update_session_actions(self):
-        if not hasattr(self,"session_rename"):return
-        active=bool(self.ready and self.workspace_selected and not self.busy and not (getattr(self,"git_inspector",None) and self.git_inspector.operation))
-        selected=bool(self.session_list.get_selected_row())
+    def selected_session(self):
+        row=self.session_list.get_selected_row()
+        return row.thread if row else None
+
+    def session_actions_available(self):
+        return bool(self.ready and self.workspace_selected and not self.busy and not (getattr(self,"git_inspector",None) and self.git_inspector.operation))
+
+    def make_session_menu(self,thread=None):
+        """Labelled commands; a row menu targets that exact session."""
+        popover=Gtk.Popover()
+        actions=box(spacing=3,margin=5);popover.set_child(actions)
         archived=self.archived_toggle.get_active()
-        self.session_rename.set_sensitive(active and selected and not archived)
-        self.session_archive.set_sensitive(active and selected)
-        self.session_archive.set_tooltip_text("Restore selected session" if archived else "Archive selected session")
-        self.session_archive.set_icon_name("edit-undo-symbolic" if archived else "folder-download-symbolic")
+        def item(text,icon,callback,destructive=False):
+            control=Gtk.Button();control.add_css_class("flat")
+            line=box(Gtk.Orientation.HORIZONTAL,spacing=9,margin=5)
+            line.append(Gtk.Image.new_from_icon_name(icon));line.append(label(text))
+            control.set_child(line);control.set_hexpand(True)
+            if destructive:control.add_css_class("destructive-action")
+            def clicked(*_):
+                popover.popdown();callback(thread=thread)
+            control.connect("clicked",clicked);actions.append(control)
+            return control
+        rename=item("Rename","document-edit-symbolic",self.rename_session)
+        archive=item("Restore" if archived else "Archive","edit-undo-symbolic" if archived else "folder-download-symbolic",self.archive_session)
+        delete=item("Delete permanently…","user-trash-symbolic",self.delete_session,True)
+        rename.set_visible(not archived)
+        return popover,rename,archive,delete
+
+    def update_session_actions(self):
+        if not hasattr(self,"session_menu"):return
+        available=self.session_actions_available()
+        selected=bool(self.selected_session())
+        archived=self.archived_toggle.get_active()
+        self.session_menu.set_sensitive(available and selected)
+        self.session_menu_rename.set_visible(not archived)
+        archive_line=self.session_menu_archive.get_child()
+        archive_icon=archive_line.get_first_child();archive_text=archive_line.get_last_child()
+        archive_text.set_text("Restore" if archived else "Archive")
+        archive_icon.set_from_icon_name("edit-undo-symbolic" if archived else "folder-download-symbolic")
         self.session_more.set_visible(bool(self.session_cursor))
-        self.session_more.set_sensitive(active and bool(self.session_cursor))
-        self.session_search.set_sensitive(active);self.archived_toggle.set_sensitive(active)
+        self.session_more.set_sensitive(available and bool(self.session_cursor))
+        self.session_search.set_sensitive(available);self.archived_toggle.set_sensitive(available)
         self.session_hint.set_text(("Archived" if archived else "Active")+" · "+str(len(self.session_data)))
+        row=self.session_list.get_first_child()
+        while row:
+            if hasattr(row,"session_menu"):row.session_menu.set_sensitive(available)
+            row=row.get_next_sibling()
 
     def render_sessions(self):
         prior=self.session_list.get_selected_row()
@@ -917,9 +1045,15 @@ class Workbench(Adw.ApplicationWindow):
         for thread in self.session_data:
             row=Gtk.ListBoxRow();row.thread=thread
             title=thread.get("name") or thread.get("preview") or "Untitled session"
-            t=label(title[:120],wrap=True);t.set_tooltip_text(title)
-            t.set_margin_top(6);t.set_margin_bottom(6);t.set_margin_start(8);t.set_margin_end(8)
-            row.set_child(t);self.session_list.append(row)
+            line=box(Gtk.Orientation.HORIZONTAL,spacing=4,margin=4)
+            t=label(title[:120],wrap=True);t.set_tooltip_text(title);t.set_hexpand(True)
+            t.set_lines(2);t.set_ellipsize(3);t.set_margin_start(4)
+            line.append(t)
+            menu=Gtk.MenuButton(icon_name="view-more-symbolic",tooltip_text="Session actions")
+            menu.add_css_class("flat");menu.set_valign(Gtk.Align.CENTER)
+            popover,*_=self.make_session_menu(thread)
+            menu.set_popover(popover);line.append(menu);row.session_menu=menu
+            row.set_child(line);self.session_list.append(row)
             if thread.get("id")==selected:chosen=row
         if chosen:self.session_list.select_row(chosen)
         self.update_session_actions()
@@ -944,21 +1078,29 @@ class Workbench(Adw.ApplicationWindow):
         self.request("thread/list",params,done)
 
     def session_change(self,method,params):
-        if not self.ready or self.busy:return
+        if not self.session_actions_available():return
+        if method not in ("thread/name/set","thread/archive","thread/unarchive","thread/delete"):return
+        if not any(t.get("id")==params.get("threadId") for t in self.session_data):return
         self.busy=True;self.update_controls()
         def done(_result):
-            if method=="thread/archive" and self.thread_id==params["threadId"]:
+            if method in ("thread/archive","thread/delete") and self.thread_id==params["threadId"]:
                 self.thread_id=None;self.turn_id=None;self.reset_transcript()
-                self.say("Session archived","Start a new session or restore it from archived sessions.")
+                if method=="thread/delete":
+                    self.say("Session deleted","Start a new session or select another conversation.")
+                else:self.say("Session archived","Start a new session or restore it from archived sessions.")
+            if method=="thread/delete":self.set_status("Session deleted by Codex.")
+            elif method=="thread/archive":self.set_status("Session archived.")
+            elif method=="thread/unarchive":self.set_status("Session restored.")
+            elif method=="thread/name/set":self.set_status("Session renamed.")
             self.busy=False;self.update_controls();self.refresh_sessions()
         if self.request(method,params,done) is None:self.busy=False;self.update_controls()
 
-    def rename_session(self,*_):
-        row=self.session_list.get_selected_row()
-        if not row or self.archived_toggle.get_active() or self.busy:return
-        ident=row.thread["id"]
+    def rename_session(self,*_,thread=None):
+        thread=thread or self.selected_session()
+        if not thread or self.archived_toggle.get_active() or not self.session_actions_available():return
+        ident=thread["id"]
         dialog=Adw.MessageDialog(transient_for=self,heading="Rename session")
-        entry=Gtk.Entry(text=row.thread.get("name") or "",placeholder_text="Session name")
+        entry=Gtk.Entry(text=thread.get("name") or "",placeholder_text="Session name")
         dialog.set_extra_child(entry)
         dialog.add_response("cancel","Cancel");dialog.add_response("rename","Rename")
         dialog.set_response_appearance("rename",Adw.ResponseAppearance.SUGGESTED)
@@ -968,16 +1110,30 @@ class Workbench(Adw.ApplicationWindow):
         dialog.connect("response",lambda _d,r:self.session_change("thread/name/set",{"threadId":ident,"name":entry.get_text().strip()}) if r=="rename" else None)
         dialog.present()
 
-    def archive_session(self,*_):
-        row=self.session_list.get_selected_row()
-        if not row or self.busy:return
-        ident=row.thread["id"];restore=self.archived_toggle.get_active()
+    def archive_session(self,*_,thread=None):
+        thread=thread or self.selected_session()
+        if not thread or not self.session_actions_available():return
+        ident=thread["id"];restore=self.archived_toggle.get_active()
         verb="Restore" if restore else "Archive"
-        title=row.thread.get("name") or row.thread.get("preview") or "Untitled session"
+        title=thread.get("name") or thread.get("preview") or "Untitled session"
         dialog=Adw.MessageDialog(transient_for=self,heading=verb+" session?",body=title+"\n\n"+("Return this conversation to active sessions." if restore else "Hide this conversation from active sessions. It can be restored later."))
         dialog.add_response("cancel","Cancel");dialog.add_response("confirm",verb)
         dialog.set_default_response("cancel");dialog.set_close_response("cancel")
         dialog.connect("response",lambda _d,r:self.session_change("thread/unarchive" if restore else "thread/archive",{"threadId":ident}) if r=="confirm" else None)
+        dialog.present()
+
+    def delete_session(self,*_,thread=None):
+        thread=thread or self.selected_session()
+        if not thread or not self.session_actions_available():return
+        ident=thread["id"]
+        title=thread.get("name") or thread.get("preview") or "Untitled session"
+        # Use the official single-session delete operation; never edit Codex history files.
+        dialog=Adw.MessageDialog(transient_for=self,heading="Permanently delete session?",
+            body=title[:250]+"\n\nThis requests deletion of this Codex conversation and its history. It cannot be restored from Archived. Project files are not deleted.")
+        dialog.add_response("cancel","Cancel");dialog.add_response("delete","Delete permanently")
+        dialog.set_default_response("cancel");dialog.set_close_response("cancel")
+        dialog.set_response_appearance("delete",Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.connect("response",lambda _d,r:self.session_change("thread/delete",{"threadId":ident}) if r=="delete" else None)
         dialog.present()
 
     def new_session(self,*_,after=None):

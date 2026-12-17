@@ -31,6 +31,38 @@ def main():
         win=w.Workbench(app)
         assert not win.workspace_selected and not win.new_btn.get_sensitive()
         assert not win.terminal_drawer.get_visible()
+        # Allocate the real GTK layout without mapping a window or stealing focus.
+        layout=win.get_content()
+        win.resize_side("workspaces",360);win.resize_side("inspector",460)
+        layout.allocate(1440,900,-1,None)
+        assert abs(win.left_drawer.get_sidebar().get_width()-360)<=2
+        assert abs(win.right_drawer.get_sidebar().get_width()-460)<=2
+        class Gesture:
+            def set_state(self,state):self.state=state
+        for key,dx in (("workspaces",40),("inspector",-40)):
+            ok,bounds=win.side_grips[key].compute_bounds(layout);assert ok
+            gesture=Gesture()
+            before=win.side_effective[key]
+            win.drawer_drag_begin(gesture,bounds.get_x()+bounds.get_width()/2,bounds.get_y()+bounds.get_height()/2,layout)
+            assert gesture.state==Gtk.EventSequenceState.CLAIMED and win.side_drag_origin[0]==key
+            win.drawer_drag_update(gesture,dx,0);win.drawer_drag_end(gesture,dx,0)
+            assert win.side_effective[key]>=before+38
+            layout.allocate(1440,900,-1,None)
+            assert abs(win.side_drawers()[key].get_sidebar().get_width()-win.side_effective[key])<=2
+        win.resize_side("workspaces",360);win.resize_side("inspector",460)
+        win.left_drawer.set_show_sidebar(False);layout.allocate(1440,900,-1,None)
+        assert win.left_drawer.get_content().get_width()==1440
+        win.left_drawer.set_show_sidebar(True);layout.allocate(1440,900,-1,None)
+        assert abs(win.left_drawer.get_sidebar().get_width()-360)<=2
+        old_center=win.right_drawer.get_content().get_width()
+        win.right_drawer.set_show_sidebar(False);layout.allocate(1440,900,-1,None)
+        assert win.right_drawer.get_content().get_width()-old_center>=450
+        win.right_drawer.set_show_sidebar(True);layout.allocate(1440,900,-1,None)
+        assert abs(win.right_drawer.get_sidebar().get_width()-460)<=2
+        win.apply_side_widths(1000);assert sum(win.side_effective.values())<=640
+        assert win.side_widths=={"workspaces":360,"inspector":460}
+        win.apply_side_widths()
+        print("PASS actual allocated side drawer widths, grip handlers, collapse and responsive clamp",flush=True)
         # Validate the wizard structure without stealing desktop focus.
         original_present=Adw.Window.present
         Adw.Window.present=lambda self:None
@@ -86,7 +118,33 @@ def main():
         win.archived_toggle.set_active(True);assert calls[-1][1]["archived"]
         win.session_change("thread/unarchive",{"threadId":"fixture-thread"})
         assert any(m=="thread/unarchive" for m,_ in calls)
-        print("PASS session search, rename, archive and restore RPC wiring",flush=True)
+        # The visible row menu must target the row, not the selected conversation.
+        win.archived_toggle.set_active(False)
+        second={"id":"second-fixture","cwd":str(project),"name":"Second fixture"}
+        win.session_data=[thread,second];win.render_sessions()
+        win.session_list.select_row(win.session_list.get_row_at_index(0))
+        assert win.session_menu.get_sensitive()
+        menu=win.session_list.get_row_at_index(1).session_menu
+        assert menu.get_sensitive()
+        dialogs=[]
+        original_dialog_present=Adw.MessageDialog.present
+        Adw.MessageDialog.present=lambda dialog:dialogs.append(dialog)
+        try:
+            # Directly activate the row menu's destructive action.
+            delete=menu.get_popover().get_child().get_last_child()
+            before=len(calls);delete.emit("clicked")
+            dialog=dialogs[-1]
+            assert dialog.get_default_response()=="cancel" and "Second fixture" in dialog.get_body()
+            dialog.emit("response","cancel");assert len(calls)==before
+            delete.emit("clicked");dialog=dialogs[-1];win.thread_id="second-fixture"
+            dialog.emit("response","delete")
+            assert ("thread/delete",{"threadId":"second-fixture"}) in calls
+            assert win.thread_id is None and "Session deleted" in names(win.buffer)
+            assert not any(m=="thread/delete" and p["threadId"]=="fixture-thread" for m,p in calls)
+        finally:
+            Adw.MessageDialog.present=original_dialog_present
+            for dialog in dialogs:dialog.destroy()
+        print("PASS session search, rename, archive/restore, delete menu and cancel/confirm RPC wiring",flush=True)
         win.reset_transcript()
         win.append_stream("a","Code:\n\n")
         markdown="Code:\n\n"+chr(96)*3+"python\ndef answer():\n    return 42\n"+chr(96)*3
@@ -128,6 +186,7 @@ def main():
         win.quit_client();win.destroy()
         restored=w.Workbench(app)
         assert restored.terminal_height==340 and restored.terminal_panel.body_height==340
+        assert restored.side_widths=={"workspaces":360,"inspector":460}
         assert not restored.terminal_drawer.get_visible()
         restored.quit_client();restored.destroy()
         print('PASS terminal height resize, measured layout and saved preference',flush=True)
