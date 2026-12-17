@@ -13,7 +13,8 @@ import sys
 import threading
 from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
 from session_controller import SessionController, DraftStore, PendingRequest, is_reference_slash_command, TERMINAL
-from catalog import STARTER, discover
+from session_history import HistoryPager, PAGE_SIZE, page_messages, message_text
+from catalog import STARTER, discover, merge_reference
 from model_catalog import normalize_models, preferred_model, selected_options
 from inspector_views import FileExplorer, GitInspector
 from terminal_panel import TerminalPanel
@@ -21,7 +22,7 @@ from chat_markdown import configure_markdown, insert_markdown
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.1.14"
+VERSION = "0.1.15"
 APP_ID = "za.co.jacomvp.CodexWorkbench"
 ICON_NAME = "codex-workbench"
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
@@ -118,6 +119,13 @@ class Workbench(Adw.ApplicationWindow):
         self.transport_generation = 0
         self.closing = False
         self.stream_segments = {}
+        self.stream_entries = {}
+        self.history = HistoryPager()
+        self.history_items = {}
+        self.local_user_messages = {}
+        self.history_boundary = None
+        self.history_view_context = None
+        self.reference_scanning = False
         self.executable = locate_codex()
         self.auth_state = "unknown"
         self.auth_generation = 0
@@ -175,6 +183,7 @@ class Workbench(Adw.ApplicationWindow):
         old=self.draft_key()
         self.save_draft()
         self.session.select(ident)
+        self.reset_transcript()
         self.clear_turn_reviews()
         if migrate:self.drafts.move(old,self.draft_key())
         self.restore_draft(permissions)
@@ -264,7 +273,14 @@ class Workbench(Adw.ApplicationWindow):
         self.buffer.create_tag("speaker",weight=700)
         self.buffer.create_tag("dim",foreground="#8b98a8")
         configure_markdown(self.buffer)
-        center.append(scroll(self.transcript))
+        self.history_bar=box(Gtk.Orientation.HORIZONTAL,spacing=6)
+        self.history_button=button("Load older messages",self.load_history,"Load the preceding page of saved conversation turns")
+        self.history_button.add_css_class("flat")
+        self.history_bar.append(self.history_button)
+        self.history_hint=label("","dim-label");self.history_hint.set_hexpand(True);self.history_hint.set_ellipsize(3)
+        self.history_bar.append(self.history_hint);center.append(self.history_bar)
+        self.history_bar.set_visible(False)
+        self.transcript_scroll=scroll(self.transcript);center.append(self.transcript_scroll)
         self.composer=box(margin=6,spacing=4);self.composer.add_css_class("message-composer")
         composer=self.composer
         # Compact, growing input: the message takes priority over controls.
@@ -355,7 +371,8 @@ class Workbench(Adw.ApplicationWindow):
         ref.append(self.ref_search)
         bar=box(Gtk.Orientation.HORIZONTAL)
         self.ref_status=label("Starter reference","dim-label",True);self.ref_status.set_hexpand(True);bar.append(self.ref_status)
-        bar.append(button("",self.scan_reference,"Discover commands from installed CLI help","view-refresh-symbolic"));ref.append(bar)
+        self.ref_scan_btn=button("",self.scan_reference,"Discover commands from installed CLI help","view-refresh-symbolic")
+        bar.append(self.ref_scan_btn);ref.append(bar)
         self.ref_list=Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.ref_list.add_css_class("boxed-list")
         ref.append(scroll(self.ref_list))
@@ -623,6 +640,7 @@ class Workbench(Adw.ApplicationWindow):
         self.approval_dropdown.set_sensitive(not self.busy)
         self.terminal_toggle.set_sensitive(self.workspace_selected)
         self.permissions_changed()
+        self.update_history_controls()
         if self.setup_update:self.setup_update()
 
     def prompt_changed(self,buffer):
@@ -837,57 +855,204 @@ class Workbench(Adw.ApplicationWindow):
     def selection_options(self):
         return selected_options(self.current_model(),self.current_effort())
 
-    def say(self, who, message):
-        end=self.buffer.get_end_iter()
-        self.buffer.insert_with_tags_by_name(end,who+"\n","speaker")
-        if who in ("Codex","You"):
-            insert_markdown(self.buffer,self.buffer.get_end_iter(),message,self.transcript)
-        else:
-            self.buffer.insert(self.buffer.get_end_iter(),message)
-        self.append_text("\n\n")
+    def following_transcript(self):
+        adj=self.transcript_scroll.get_vadjustment()
+        return adj.get_upper()-adj.get_page_size()-adj.get_value()<48
 
     def scroll_transcript(self):
         self.buffer.place_cursor(self.buffer.get_end_iter())
         self.transcript.scroll_mark_onscreen(self.buffer.get_insert())
 
-    def append_text(self, message):
-        self.buffer.insert(self.buffer.get_end_iter(),message)
-        self.scroll_transcript()
+    def insert_message(self,position,who,message,record=False):
+        offset=position.get_offset()
+        self.buffer.insert_with_tags_by_name(position,who+"\n","speaker")
+        if who in ("Codex","You"):
+            insert_markdown(self.buffer,position,message,self.transcript)
+        else:self.buffer.insert(position,message)
+        self.buffer.insert(position,"\n\n")
+        if record:
+            start=self.buffer.create_mark(None,self.buffer.get_iter_at_offset(offset),False)
+            end=self.buffer.create_mark(None,position,True)
+            return (start,end,False,message)
 
-    def append_stream(self,ident,delta):
+    def say(self,who,message,record=False,force_follow=False):
+        follow=force_follow or self.following_transcript()
+        result=self.insert_message(self.buffer.get_end_iter(),who,message,record)
+        if follow:self.scroll_transcript()
+        return result
+
+    def replace_history_item(self,key,who,text):
+        old=self.history_items[key]
+        offset=self.buffer.get_iter_at_mark(old[0]).get_offset()
+        self.buffer.delete(self.buffer.get_iter_at_mark(old[0]),self.buffer.get_iter_at_mark(old[1]))
+        self.buffer.delete_mark(old[0]);self.buffer.delete_mark(old[1])
+        record=self.insert_message(self.buffer.get_iter_at_offset(offset),who,text,True)
+        if self.history_boundary==old[0]:self.history_boundary=record[0]
+        self.history_items[key]=record
+        return record
+
+    def user_history_record(self,key,text):
+        if key in self.history_items:return self.history_items[key]
+        local=self.local_user_messages.get(key[0])
+        if local and local[3]==text:
+            self.history_items[key]=self.local_user_messages.pop(key[0])
+            return self.history_items[key]
+        return None
+
+    def append_stream(self,ident,delta,key=None):
+        if key and key in self.history_items:return
+        follow=self.following_transcript()
         if ident not in self.stream_segments:
+            offset=self.buffer.get_char_count()
             self.buffer.insert_with_tags_by_name(self.buffer.get_end_iter(),"Codex\n","speaker")
             start=self.buffer.create_mark(None,self.buffer.get_end_iter(),True)
             stop=self.buffer.create_mark(None,self.buffer.get_end_iter(),True)
             self.buffer.insert(self.buffer.get_end_iter(),"\n\n")
             self.stream_segments[ident]=(start,stop,[])
+            self.stream_entries[ident]=(self.buffer.create_mark(None,self.buffer.get_iter_at_offset(offset),False),key)
         start,stop,parts=self.stream_segments[ident]
         pos=self.buffer.get_iter_at_mark(stop)
         self.buffer.insert(pos,delta)
         self.buffer.move_mark(stop,pos)
         parts.append(delta)
-        self.scroll_transcript()
+        if follow:self.scroll_transcript()
 
-    def finish_stream(self,ident,message=None):
+    def finish_stream(self,ident,message=None,key=None):
         segment=self.stream_segments.pop(ident,None)
+        entry=self.stream_entries.pop(ident,None)
+        key=key or (entry[1] if entry else None)
+        follow=self.following_transcript()
         if segment is None:
-            if isinstance(message,str):self.say("Codex",message)
+            if isinstance(message,str):
+                if key and key in self.history_items:
+                    if self.history_items[key][2]:self.replace_history_item(key,"Codex",message)
+                elif key:self.history_items[key]=self.say("Codex",message,record=True)
+                else:self.say("Codex",message)
+            if follow:self.scroll_transcript()
             return
         start,stop,parts=segment
         text=message if isinstance(message,str) else "".join(parts)
+        end_iter=self.buffer.get_iter_at_mark(stop);end_iter.forward_chars(2)
+        end=self.buffer.create_mark(None,end_iter,True)
         self.buffer.delete(self.buffer.get_iter_at_mark(start),self.buffer.get_iter_at_mark(stop))
         insert_markdown(self.buffer,self.buffer.get_iter_at_mark(start),text,self.transcript)
         self.buffer.delete_mark(start);self.buffer.delete_mark(stop)
-        self.scroll_transcript()
+        if key and entry:
+            self.history_items[key]=(entry[0],end,message is None,text)
+        else:
+            if entry:self.buffer.delete_mark(entry[0])
+            self.buffer.delete_mark(end)
+        if follow:self.scroll_transcript()
 
     def finish_streams(self):
         for ident in list(self.stream_segments):self.finish_stream(ident)
 
+    def remember_user_item(self,turn_id,item):
+        pair=message_text(item)
+        if not pair or not pair[1] or not item.get("id") or not turn_id:return
+        key=(turn_id,item["id"])
+        if self.pending_submission and self.pending_submission[3]==pair[1] and self.session.turn_id==turn_id:
+            self.accept_submission(turn_id)
+        if not self.user_history_record(key,pair[1]):
+            self.history_items[key]=self.say("You",pair[1],record=True)
+
     def reset_transcript(self):
-        for start,stop,_ in self.stream_segments.values():
-            self.buffer.delete_mark(start);self.buffer.delete_mark(stop)
-        self.stream_segments.clear()
+        marks=set()
+        for start,stop,_ in self.stream_segments.values():marks.update((start,stop))
+        for start,_ in self.stream_entries.values():marks.add(start)
+        for record in [*self.history_items.values(),*self.local_user_messages.values()]:marks.update(record[:2])
+        if self.history_boundary:marks.add(self.history_boundary)
+        for mark in marks:
+            if not mark.get_deleted():self.buffer.delete_mark(mark)
+        self.stream_segments.clear();self.stream_entries.clear()
+        self.history_items.clear();self.local_user_messages.clear()
+        self.history.reset();self.history_boundary=None;self.history_view_context=None
         self.buffer.set_text("")
+        self.update_history_controls()
+
+    def update_history_controls(self):
+        if not hasattr(self,"history_bar"):return
+        relevant=self.thread_id and self.history.context==self.draft_key()
+        self.history_bar.set_visible(bool(relevant and (self.history.available or self.history.pending or self.history.error)))
+        if not relevant:return
+        loading=self.history.pending is not None
+        self.history_button.set_visible(self.history.available)
+        self.history_button.set_label("Loading…" if loading else "Retry history" if self.history.error else "Load older messages" if not self.history.first else "Load messages")
+        self.history_button.set_sensitive(self.ready and self.history.available and not loading and self.session.operation is None)
+        status=("Loading recent history…" if self.history.first else "Loading older history…") if loading else (
+            self.history.error or (f"{len(self.history.loaded)} saved turns loaded" if self.history.loaded else "Conversation history"))
+        self.history_hint.set_text(status)
+        self.history_hint.set_tooltip_text(status)
+
+    def prepare_history(self,cursor=None,catchup=False):
+        # Preserve existing transcript on recovery; request a fresh, deduplicated page.
+        context=self.draft_key()
+        self.history.prepare(context,cursor,catchup)
+        self.history_view_context=context
+        if self.history_boundary and not self.history_boundary.get_deleted():
+            if not any(self.history_boundary is r[0] for r in self.history_items.values()):
+                self.buffer.delete_mark(self.history_boundary)
+        self.history_boundary=self.buffer.create_mark(None,self.buffer.get_end_iter(),True)
+        self.update_history_controls()
+
+    def restore_history_viewport(self,context,epoch,mark):
+        if not mark.get_deleted():
+            if self.draft_key()==context and self.history.epoch==epoch and not self.closing:
+                self.transcript.scroll_to_mark(mark,0.0,True,0.0,0.0)
+            self.buffer.delete_mark(mark)
+        return False
+
+    def render_history(self,turns,mode):
+        if not self.history_boundary:
+            self.history_boundary=self.buffer.create_mark(None,self.buffer.get_end_iter(),True)
+        follow=self.following_transcript()
+        viewport=None
+        if mode=="older" or (mode=="catchup" and not follow):
+            rect=self.transcript.get_visible_rect()
+            _,visible=self.transcript.get_iter_at_location(rect.x+1,rect.y+1)
+            viewport=self.buffer.create_mark(None,visible,False)
+        boundary=self.history_boundary
+        # Prepend in chronological order, using surviving message marks as anchors
+        # for overlapping pages and messages already received from the live stream.
+        for key,who,text in reversed(list(page_messages(turns))):
+            existing=self.user_history_record(key,text) if key and who=="You" else self.history_items.get(key) if key else None
+            if existing:
+                if existing[2]:existing=self.replace_history_item(key,who,text)
+                boundary=existing[0]
+                continue
+            if key and key[1] in self.stream_segments:
+                # A saved completed message can finish the exact live segment.
+                self.finish_stream(key[1],text,key)
+                boundary=self.history_items[key][0]
+                continue
+            record=self.insert_message(self.buffer.get_iter_at_mark(boundary),who,text,True)
+            self.history_items[key]=record
+            boundary=record[0]
+        old=self.history_boundary;self.history_boundary=boundary
+        if old!=boundary and not any(old is r[0] for r in self.history_items.values()):
+            self.buffer.delete_mark(old)
+        if viewport:GLib.idle_add(self.restore_history_viewport,self.draft_key(),self.history.epoch,viewport)
+        elif follow or mode=="initial":self.scroll_transcript()
+
+    def load_history(self,*_):
+        if not self.ready or not self.thread_id or self.session.operation:return
+        context=self.draft_key()
+        token=self.history.begin(context)
+        if token is None:return
+        self.update_history_controls()
+        params={"threadId":self.thread_id,"limit":PAGE_SIZE,"sortDirection":"desc","itemsView":"full"}
+        if token.cursor:params["cursor"]=token.cursor
+        def failed(kind):
+            if self.history.fail(token,self.draft_key(),"History unavailable · retry"):
+                self.update_history_controls()
+        def done(result):
+            if not self.history.current(token,self.draft_key()):return
+            turns=result.get("data")
+            if not isinstance(turns,list):raise ValueError("Invalid history response")
+            self.render_history(turns,token.mode)
+            self.history.accept(token,self.draft_key(),result)
+            self.update_history_controls()
+        self.request("thread/turns/list",params,done,failed)
 
     def log(self,message):
         buf=self.activity.get_buffer();buf.insert(buf.get_end_iter(),str(message)+"\n")
@@ -1042,13 +1207,26 @@ class Workbench(Adw.ApplicationWindow):
     def scan_reference(self,*_):
         if not self.executable:
             self.open_wizard();return
+        if self.reference_scanning:return
+        self.reference_scanning=True
+        executable=self.executable
+        self.ref_scan_btn.set_sensitive(False)
         self.ref_status.set_text("Reading installed CLI help…")
         def work():
-            entries=discover(self.executable)
+            try:entries=discover(executable)
+            except Exception:entries=[]
             def done():
-                merged={x[0]:x for x in STARTER}
-                merged.update({x[0]:x for x in entries})
-                self.catalog=list(merged.values());self.ref_status.set_text(f"{len(entries)} discovered CLI entries · slash reference");self.refresh_reference()
+                self.reference_scanning=False
+                if self.closing:return False
+                self.ref_scan_btn.set_sensitive(True)
+                if entries:
+                    self.catalog=merge_reference(entries)
+                    commands=sum(cat=="CLI" for _,cat,_ in entries)
+                    flags=sum(cat=="Flags" for _,cat,_ in entries)
+                    self.ref_status.set_text(f"{commands} commands · {flags} flags")
+                    self.ref_status.set_tooltip_text("Bounded discovery from installed CLI --help; slash actions remain reference-only.")
+                    self.refresh_reference()
+                else:self.ref_status.set_text("Help scan unavailable · using existing reference")
                 return False
             GLib.idle_add(done)
         threading.Thread(target=work,daemon=True).start()
@@ -1058,7 +1236,7 @@ class Workbench(Adw.ApplicationWindow):
         text=method+" · "+detail
         self.log("Request "+kind+": "+text)
         self.set_status("Request "+kind+": "+method+" · see Activity")
-        if method not in ("thread/list","model/list") and context==self.draft_key():
+        if method not in ("thread/list","model/list","thread/turns/list") and context==self.draft_key():
             self.say("Codex error",text)
 
     def request_failed(self,record,message,kind):
@@ -1129,10 +1307,12 @@ class Workbench(Adw.ApplicationWindow):
         if self.closing or (generation is not None and generation!=self.transport_generation):return False
         self.transport_generation+=1
         self.finish_streams();self.save_draft()
-        self.ready=False;self.rpc=None;self.cancel_pending()
+        self.ready=False;self.rpc=None;self.cancel_pending();self.history.cancel()
         previous=self.thread_id
         self.session.disconnected()
-        if previous!=self.thread_id:self.restore_draft()
+        if previous!=self.thread_id:
+            self.restore_draft();self.reset_transcript()
+            self.say("Workbench","Connection lost while opening this conversation. Reconnect to restore its history.")
         self.deferred_events.clear();self.clear_turn_reviews()
         self.set_status("Disconnected · conversation retained; reconnect before sending" if self.thread_id else "App-server disconnected")
         self.log("App-server disconnected. No pending request will be replayed.")
@@ -1313,6 +1493,7 @@ class Workbench(Adw.ApplicationWindow):
             self.session.end_operation()
             self.reset_transcript()
             self.say("New session","Sandbox: "+sandbox+" · approvals: "+approval+". Send a message to begin.")
+            self.history_view_context=self.draft_key()
             self.update_controls();self.refresh_sessions()
             if after:after()
         params={"cwd":str(self.project),"sandbox":sandbox,"approvalPolicy":approval}
@@ -1355,20 +1536,18 @@ class Workbench(Adw.ApplicationWindow):
             self.active_approval_policy=result.get("approvalPolicy") if result.get("approvalPolicy") in APPROVAL_POLICIES else "never"
             policy=result.get("sandbox") or {}
             self.active_sandbox_mode={"workspaceWrite":"workspace-write","readOnly":"read-only"}.get(policy.get("type") if isinstance(policy,dict) else None,"unknown")
-            # Retain the visible transcript if recovery returns metadata only.
-            preserve=recover and not any(t.get("items") for t in thread.get("turns",[]))
+            preserve=recover and self.history_view_context==self.draft_key()
             if not preserve:
                 self.reset_transcript()
                 self.say("Recovered session" if recover else "Resumed session",thread.get("name") or thread.get("preview") or ident)
             else:self.log("Reconnected to "+ident+"; visible history preserved")
+            self.prepare_history(result.get("turnsBackwardsCursor"),catchup=preserve)
             model_id=result.get("model") or thread.get("model")
             effort=result.get("reasoningEffort") or thread.get("reasoningEffort")
             self.apply_model(model_id,effort,inherit_effort=not bool(effort))
-            for turn in thread.get("turns",[]):
-                for item in turn.get("items",[]):
-                    if item.get("type")=="userMessage":
-                        self.say("You","\n".join(x.get("text","") for x in item.get("content",[]) if x.get("type")=="text"))
-                    elif item.get("type")=="agentMessage":self.say("Codex",item.get("text",""))
+            # Older servers may still return inline turns despite excludeTurns.
+            if thread.get("turns"):
+                self.render_history(list(reversed(thread["turns"])),"catchup" if preserve else "initial")
             if recover and self.pending_submission:
                 self.say("Workbench","A previous prompt had uncertain delivery. Its draft was preserved; check this conversation before sending it again. Workbench did not retry.")
                 self.pending_submission=None
@@ -1385,18 +1564,20 @@ class Workbench(Adw.ApplicationWindow):
             for event in queued:self.handle_message(event)
             if self.session.phase=="uncertain" and self.session.active_hint:
                 # Newer paginated threads may omit the live turn from resume.
+                generation=self.session.generation
                 def latest(result):
-                    if self.thread_id!=ident or self.session.phase!="uncertain":return
+                    if self.thread_id!=ident or self.session.generation!=generation or self.session.phase!="uncertain":return
                     active=[t for t in result.get("data",[]) if t.get("status")=="inProgress"]
                     if len(active)==1 and self.session.observe_started(active[0]):
                         self.set_status("Active turn recovered · Stop is available")
                     self.update_controls()
-                self.request("thread/turns/list",{"threadId":ident,"limit":10,"sortDirection":"desc"},latest)
+                self.request("thread/turns/list",{"threadId":ident,"limit":10,"sortDirection":"desc","itemsView":"notLoaded"},latest)
             self.render_approvals()
             self.update_controls()
+            self.load_history()
         # Rejoin without overwriting the existing thread's permissions; future turns explicitly set them.
         # A normal resume keeps the user's selected policy for subsequent turns only.
-        self.request("thread/resume",{"threadId":ident},done,failed)
+        self.request("thread/resume",{"threadId":ident,"excludeTurns":True},done,failed)
 
     def send_prompt(self,*_):
         if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
@@ -1433,13 +1614,14 @@ class Workbench(Adw.ApplicationWindow):
         if self.thread_id:send()
         else:self.new_session(after=send)
 
-    def accept_submission(self):
+    def accept_submission(self,turn_id=None):
         submission=self.pending_submission
         if not submission:return
         generation,key,raw,text=submission
         if generation!=self.session.generation or key!=self.draft_key():return
         self.pending_submission=None
-        self.say("You",text)
+        record=self.say("You",text,record=bool(turn_id),force_follow=True)
+        if turn_id:self.local_user_messages[turn_id]=record
         self.drafts.forget(key)
         if self.prompt_text()==raw:self.prompt.get_buffer().set_text("")
 
@@ -1448,7 +1630,7 @@ class Workbench(Adw.ApplicationWindow):
             self.active_approval_policy="never"
             self.active_sandbox_mode="unknown"
         if self.session.observe_started(turn):
-            self.accept_submission()
+            self.accept_submission(turn.get("id"))
             self.set_status("Agent running")
         self.update_controls()
 
@@ -1469,7 +1651,7 @@ class Workbench(Adw.ApplicationWindow):
 
     def complete_turn(self,turn):
         if not self.session.observe_completed(turn):return
-        self.accept_submission();self.finish_streams()
+        self.accept_submission(turn.get("id"));self.finish_streams()
         self.clear_turn_reviews()
         status=turn.get("status","unknown")
         error=turn.get("error")
@@ -1538,14 +1720,18 @@ class Workbench(Adw.ApplicationWindow):
             self.reviewed_request_ids.add(p.get("requestId"))
             self.render_approvals()
         elif method=="item/agentMessage/delta":
-            self.append_stream(p.get("itemId"),p.get("delta",""))
+            key=(p.get("turnId"),p.get("itemId")) if p.get("turnId") and p.get("itemId") else None
+            self.append_stream(p.get("itemId"),p.get("delta",""),key)
         elif method=="item/completed":
             item=p.get("item",{})
             if item.get("type")=="agentMessage":
-                self.finish_stream(item.get("id"),item.get("text"))
+                key=(p.get("turnId"),item.get("id")) if p.get("turnId") and item.get("id") else None
+                self.finish_stream(item.get("id"),item.get("text"),key)
+            elif item.get("type")=="userMessage":self.remember_user_item(p.get("turnId"),item)
             self.log("Completed: "+str(item.get("type","item")))
         elif method=="item/started":
             item=p.get("item",{})
+            if item.get("type")=="userMessage":self.remember_user_item(p.get("turnId"),item)
             if item.get("type") in ("commandExecution","fileChange"):
                 self.review_items[(p.get("threadId"),p.get("turnId"),item.get("id"))]=item
             self.log("Started: "+str(item.get("type","item")))
@@ -1681,7 +1867,7 @@ class Workbench(Adw.ApplicationWindow):
         if not self.ready and self.auth_state!="checking":self.check_cli(connect_after=True)
 
     def quit_client(self,*_):
-        self.closing=True;self.cancel_pending();self.transport_generation+=1
+        self.closing=True;self.cancel_pending();self.history.cancel();self.transport_generation+=1
         if getattr(self,"git_poll",0):GLib.source_remove(self.git_poll);self.git_poll=0
         self.file_explorer.stop_monitors();self.terminal_panel.close();self.git_inspector.repo_controls.close()
         if self.rpc:self.rpc.close()

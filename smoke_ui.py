@@ -379,6 +379,92 @@ def main():
         assert not win.busy and win.thread_id is None and win.prompt_text()=="new conversation draft"
         win.cancel_pending()
         print("PASS critical agent lifecycle, approvals, errors, drafts, disconnect/recovery, absolute paths and stale replies",flush=True)
+        # New history uses metadata-only resume and bounded newest-first pages.
+        def history_turn(ident,number,status="completed"):
+            return {"id":ident,"status":status,"items":[
+                {"type":"userMessage","id":"u-"+ident,"content":[{"type":"text","text":"Question "+number}]},
+                {"type":"agentMessage","id":"a-"+ident,"text":"Answer "+number,"completedAtMs":1}]}
+        def reply_page(view,payload):
+            ident=next(i for i,m,p in reversed(rpc.calls) if m=="thread/turns/list" and p.get("itemsView")==view and i in win.pending)
+            win.handle_message({"id":ident,"result":payload})
+        win.open_thread("history-fixture")
+        assert rpc.calls[-1][2]=={"threadId":"history-fixture","excludeTurns":True}
+        metadata={"id":"history-fixture","cwd":str(project),"status":{"type":"idle"},"turns":[]}
+        result("thread/resume",{"thread":metadata,"turnsBackwardsCursor":"latest-anchor"})
+        params=rpc.calls[-1][2]
+        assert params["cursor"]=="latest-anchor" and params["sortDirection"]=="desc" and params["limit"]==12 and params["itemsView"]=="full"
+        assert win.history_button.get_visible() and not win.history_button.get_sensitive()
+        reply_page("full",{"data":[history_turn("t3","three"),history_turn("t2","two")],"nextCursor":"older-anchor"})
+        plain=names(win.buffer)
+        assert plain.index("Question two")<plain.index("Answer two")<plain.index("Question three")<plain.index("Answer three")
+        assert win.history_button.get_sensitive() and win.history_button.get_label()=="Load older messages"
+        win.load_history();assert rpc.calls[-1][2]["cursor"]=="older-anchor"
+        error("thread/turns/list")
+        assert "Answer three" in names(win.buffer) and win.history_button.get_label()=="Retry history" and not win.busy
+        win.load_history();assert rpc.calls[-1][2]["cursor"]=="older-anchor"
+        oldest=history_turn("t1","one")
+        oldest["items"][1]["text"]="Answer one\n\n"+chr(96)*3+"python\ndef past():\n    return 1\n"+chr(96)*3
+        reply_page("full",{"data":[history_turn("t2","two"),oldest],"nextCursor":None})
+        plain=names(win.buffer)
+        assert plain.index("Question one")<plain.index("Question two")<plain.index("Question three")
+        assert plain.count("Question two")==1 and plain.count("Answer two")==1 and "def past" in plain
+        assert not win.history_bar.get_visible()
+        # Stale responses from a different thread must not touch the current transcript.
+        win.open_thread("history-fixture")
+        result("thread/resume",{"thread":metadata,"turnsBackwardsCursor":"latest-anchor"})
+        stale=rpc.calls[-1][0]
+        win.switch_thread("different-history");win.say("Workbench","Different conversation")
+        win.handle_message({"id":stale,"result":{"data":[history_turn("stale","stale")],"nextCursor":None}})
+        assert "Question stale" not in names(win.buffer)
+        # Active metadata has no turns; obtain its exact identity independently of history pages.
+        win.open_thread("history-fixture")
+        active_meta=dict(metadata,status={"type":"active"})
+        result("thread/resume",{"thread":active_meta,"turnsBackwardsCursor":"active-anchor","approvalPolicy":"on-request"})
+        assert win.busy and not win.stop_btn.get_sensitive()
+        reply_page("notLoaded",{"data":[{"id":"live","status":"inProgress","items":[]}],"nextCursor":None})
+        assert win.busy and win.stop_btn.get_sensitive() and win.turn_id=="live"
+        notification("item/completed",{"turnId":"live","item":{"id":"u-live","type":"userMessage","content":[{"type":"text","text":"Question live"}]}})
+        notification("item/agentMessage/delta",{"turnId":"live","itemId":"a-live","delta":"Answer "})
+        live=history_turn("live","live","inProgress")
+        reply_page("full",{"data":[live,history_turn("t3","three")],"nextCursor":"older-live"})
+        notification("item/completed",{"turnId":"live","item":live["items"][1]})
+        plain=names(win.buffer)
+        assert plain.count("Question live")==1 and plain.count("Answer live")==1
+        assert plain.index("Answer three")<plain.index("Question live")<plain.index("Answer live")
+        # History loading cannot unlock or disable the active agent.
+        win.load_history();error("thread/turns/list")
+        assert win.busy and win.stop_btn.get_sensitive() and win.history_button.get_sensitive()
+        win.load_history();reply_page("full",{"data":[history_turn("t2","two")],"nextCursor":None})
+        assert win.busy and win.stop_btn.get_sensitive()
+        notification("turn/completed",{"turn":{"id":"live","status":"completed"}})
+        assert not win.busy
+        # Catch-up after reconnect preserves existing text and deduplicates overlapping history.
+        win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session()
+        result("thread/resume",{"thread":metadata,"turnsBackwardsCursor":"latest-anchor"})
+        assert "Question two" in names(win.buffer)
+        reply_page("full",{"data":[live,history_turn("t3","three")],"nextCursor":"older-again"})
+        plain=names(win.buffer)
+        assert plain.count("Question live")==1 and plain.count("Answer three")==1 and "Question two" in plain
+        # A disconnected partial stream is replaced by the saved completed message,
+        # not repeated alongside it. Local prompt acknowledgements are also deduped.
+        prompt.set_text("Partial fixture prompt");win.send_prompt()
+        result("turn/start",{"turn":{"id":"partial-turn","status":"inProgress"}})
+        user_item={"type":"userMessage","id":"u-partial","content":[{"type":"text","text":"Partial fixture prompt"}]}
+        notification("item/started",{"turnId":"partial-turn","item":user_item})
+        notification("item/completed",{"turnId":"partial-turn","item":user_item})
+        assert names(win.buffer).count("Partial fixture prompt")==1
+        notification("item/agentMessage/delta",{"turnId":"partial-turn","itemId":"a-partial","delta":"Partial fixture response"})
+        win.disconnected()
+        assert "Partial fixture response" in names(win.buffer)
+        rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session()
+        result("thread/resume",{"thread":metadata,"turnsBackwardsCursor":"partial-anchor"})
+        reply_page("full",{"data":[{"id":"partial-turn","status":"completed","items":[user_item,
+            {"type":"agentMessage","id":"a-partial","text":"Partial fixture response finished","completedAtMs":1}]}],"nextCursor":None})
+        plain=names(win.buffer)
+        assert plain.count("Partial fixture prompt")==1 and plain.count("Partial fixture response")==1
+        assert "Partial fixture response finished" in plain and "Answer three" in plain
+        win.cancel_pending()
+        print("PASS paginated history chronology, retry, overlap, Markdown, stale-page guard, active supervision and reconnect",flush=True)
         win.reset_transcript()
         win.append_stream("a","Code:\n\n")
         markdown="Code:\n\n"+chr(96)*3+"python\ndef answer():\n    return 42\n"+chr(96)*3

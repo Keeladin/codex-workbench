@@ -41,6 +41,102 @@ for line in sys.stdin:
                 rpc.proc.stdin.close()
                 rpc.proc.stdout.close()
 
+class ReferenceAndHistoryTests(unittest.TestCase):
+    def test_multiline_clap_help(self):
+        from catalog import parse_help,merge_reference
+        help_text="""Commands:
+  list
+  resume  Resume a session
+          with a wrapped description
+  help    Print help
+
+Options:
+  -m, --model <MODEL>
+          Model to use
+      --image <FILE>...
+          Optional attachments
+      --sandbox <MODE>
+          Sandbox policy
+
+          [possible values: read-only, workspace-write]
+      --flag[=<VALUE>]  Optional value
+  -q  Quiet
+  -h, --help
+          Print help
+"""
+        entries,children=parse_help(help_text,"codex")
+        data={x[0]:x[2] for x in entries}
+        self.assertEqual(children,["list","resume"])
+        self.assertIn("wrapped description",data["codex resume"])
+        self.assertIn("Short alias: -m.",data["codex --model <MODEL>"])
+        self.assertIn("workspace-write",data["codex --sandbox <MODE>"])
+        self.assertIn("codex --image <FILE>...",data)
+        self.assertIn("codex --flag[=<VALUE>]",data)
+        self.assertIn("codex -q",data)
+        self.assertTrue(data["codex list"])
+        merged={entry[0] for entry in merge_reference(entries)}
+        self.assertNotIn("--model",merged)
+        self.assertIn("/status",merged)
+
+    def test_help_discovery_uses_only_help_and_descends_nested_commands(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from catalog import discover
+        outputs={
+            ("codex","--help"):"Commands:\n  mcp  MCP commands\nOptions:\n  --version  Version\n",
+            ("codex","mcp","--help"):"Commands:\n  list\n  auth  Authentication\n",
+            ("codex","mcp","list","--help"):"Options:\n  --json\n          JSON output\n",
+            ("codex","mcp","auth","--help"):"Commands:\n  status  Auth status\n",
+            ("codex","mcp","auth","status","--help"):"Options:\n  --verbose\n          Detailed status\n",
+        }
+        calls=[]
+        def execute(args,**kwargs):
+            calls.append(tuple(args));return SimpleNamespace(returncode=0,stdout=outputs[tuple(args)],stderr="")
+        with patch("catalog.subprocess.run",side_effect=execute):
+            entries=discover("codex")
+        self.assertTrue(all(c[-1]=="--help" for c in calls))
+        self.assertIn("codex mcp list --json",{x[0] for x in entries})
+        self.assertIn("codex mcp auth status --verbose",{x[0] for x in entries})
+
+    def test_history_cursors_retry_and_context_isolation(self):
+        from session_history import HistoryPager
+        pager=HistoryPager();a=("/tmp/a","a");b=("/tmp/b","b")
+        pager.prepare(a,"anchor")
+        first=pager.begin(a)
+        self.assertEqual(first.mode,"initial");self.assertEqual(first.cursor,"anchor")
+        self.assertIsNone(pager.begin(a))
+        self.assertTrue(pager.accept(first,a,{"data":[{"id":"t3"},{"id":"t2"}],"nextCursor":"older"}))
+        self.assertEqual(len(pager.loaded),2)
+        old=pager.begin(a);self.assertEqual(old.mode,"older")
+        self.assertTrue(pager.fail(old,a,"offline"));self.assertEqual(pager.cursor,"older")
+        retry=pager.begin(a);self.assertEqual(retry.cursor,"older")
+        self.assertFalse(pager.accept(old,a,{"data":[],"nextCursor":None}))
+        self.assertTrue(pager.accept(retry,a,{"data":[{"id":"t2"},{"id":"t1"}],"nextCursor":None}))
+        self.assertEqual(len(pager.loaded),3);self.assertFalse(pager.available)
+        pager.prepare(a,None,catchup=True);caught=pager.begin(a)
+        self.assertEqual(caught.mode,"catchup");self.assertEqual(len(pager.loaded),3)
+        pager.prepare(b)
+        self.assertFalse(pager.accept(caught,b,{"data":[{"id":"t4"}],"nextCursor":None}))
+        page=pager.begin(b)
+        pager.accept(page,b,{"data":[],"nextCursor":"next"})
+        cycle=pager.begin(b);pager.accept(cycle,b,{"data":[],"nextCursor":"next"})
+        self.assertFalse(pager.available);self.assertIn("Repeated",pager.error)
+
+    def test_saved_history_message_order_and_incomplete_stream(self):
+        from session_history import page_messages
+        turns=[
+            {"id":"new","status":"inProgress","items":[
+                {"id":"u","type":"userMessage","content":[{"type":"text","text":"new prompt"}]},
+                {"id":"a","type":"agentMessage","text":"partial"},
+                {"id":"done","type":"agentMessage","text":"completed commentary","completedAtMs":1}]},
+            {"id":"old","status":"completed","items":[
+                {"id":"u","type":"userMessage","content":[{"type":"text","text":"old prompt"}]},
+                {"id":"a","type":"agentMessage","text":"old reply"},
+                {"id":"tool","type":"commandExecution","aggregatedOutput":"not chat"}]}
+        ]
+        self.assertEqual([message for _,_,message in page_messages(turns)],
+                         ["old prompt","old reply","new prompt","completed commentary"])
+
 class ModelCatalogTests(unittest.TestCase):
     def test_catalog_and_effort_validation(self):
         from model_catalog import normalize_models,preferred_model,selected_options

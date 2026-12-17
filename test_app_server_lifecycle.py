@@ -84,17 +84,19 @@ stream_max_retries = 0
                     notifications.append(message)
                 raise TimeoutError(method)
             try:
-                request("initialize",{"clientInfo":{"name":"workbench_offline_test","version":"0.1.14"}})
+                request("initialize",{"clientInfo":{"name":"workbench_offline_test","version":"0.1.15"}})
                 send({"method":"initialized","params":{}})
                 start=request("thread/start",{"cwd":str(project),"sandbox":"read-only","approvalPolicy":"never","model":"fixture-model"})
                 ident=start["thread"]["id"]
                 turn=request("turn/start",{"threadId":ident,"input":[{"type":"text","text":"Offline fixture; no tools."}],
                       "approvalPolicy":"never","sandboxPolicy":{"type":"readOnly","networkAccess":False},"cwd":str(project)})["turn"]
                 if not entered.wait(6):raise RuntimeError("Local fixture provider did not receive the request")
-                resumed=request("thread/resume",{"threadId":ident})["thread"]
+                resume=request("thread/resume",{"threadId":ident,"excludeTurns":True})
+                resumed=resume["thread"]
+                assert resumed["turns"]==[],"Metadata-only resume unexpectedly loaded all history"
                 controller=SessionController();controller.hydrate(resumed)
                 if controller.turn_id is None and controller.active_hint:
-                    listed=request("thread/turns/list",{"threadId":ident,"limit":10,"sortDirection":"desc"})
+                    listed=request("thread/turns/list",{"threadId":ident,"limit":10,"sortDirection":"desc","itemsView":"notLoaded"})
                     active=[t for t in listed["data"] if t["status"]=="inProgress"]
                     if len(active)==1:controller.observe_started(active[0])
                 assert controller.busy and controller.turn_id==turn["id"], "Active resume failed"
@@ -108,10 +110,46 @@ stream_max_retries = 0
                         if controller.observe_completed(message["params"]["turn"]):break
                 assert not controller.busy,"Interrupt did not reach terminal state"
                 print("PASS installed app-server terminal interruption",flush=True)
-                resumed=request("thread/resume",{"threadId":ident})["thread"]
+                resumed=request("thread/resume",{"threadId":ident,"excludeTurns":True})["thread"]
                 controller.hydrate(resumed)
                 assert not controller.busy,"Completed thread resumed as active"
                 print("PASS installed app-server idle resume",flush=True)
+                # Create two more fixture turns, without involving any real provider,
+                # then exercise exact opaque continuation cursors with a page size of one.
+                turn_ids=[turn["id"]]
+                for number in (2,3):
+                    entered.clear()
+                    new_turn=request("turn/start",{"threadId":ident,"input":[{"type":"text","text":f"Offline fixture {number}; no tools."}],
+                        "approvalPolicy":"never","sandboxPolicy":{"type":"readOnly","networkAccess":False},"cwd":str(project)})["turn"]
+                    turn_ids.append(new_turn["id"])
+                    assert entered.wait(6),"Local fixture request missing"
+                    request("turn/interrupt",{"threadId":ident,"turnId":new_turn["id"]})
+                    deadline=time.monotonic()+10
+                    while time.monotonic()<deadline:
+                        message=notifications.pop(0) if notifications else messages.get(timeout=max(.1,deadline-time.monotonic()))
+                        params=message.get("params") or {}
+                        if message.get("method")=="turn/completed" and params.get("turn",{}).get("id")==new_turn["id"]:break
+                    else:raise AssertionError("Fixture turn did not complete")
+                resume=request("thread/resume",{"threadId":ident,"excludeTurns":True})
+                assert resume["thread"]["turns"]==[]
+                cursor=resume.get("turnsBackwardsCursor")
+                from session_history import page_messages
+                ids=[];prompts=[];cursors=set()
+                while True:
+                    params={"threadId":ident,"limit":1,"sortDirection":"desc","itemsView":"full"}
+                    if cursor:params["cursor"]=cursor
+                    response=request("thread/turns/list",params)
+                    assert len(response["data"])<=1
+                    ids.extend(t["id"] for t in response["data"])
+                    prompts.extend(text for _,who,text in page_messages(response["data"]) if who=="You")
+                    cursor=response.get("nextCursor")
+                    if not cursor:break
+                    assert cursor not in cursors,"Repeated cursor"
+                    cursors.add(cursor)
+                    assert len(cursors)<=6
+                assert ids==list(reversed(turn_ids)), (ids,turn_ids)
+                assert len(prompts)==3 and "fixture 3" in prompts[0] and "fixture 2" in prompts[1]
+                print("PASS installed app-server metadata-only resume and three distinct paged turns",flush=True)
             finally:
                 release.set()
                 if proc.poll() is None:
