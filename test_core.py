@@ -636,5 +636,65 @@ class TurnInteractionTests(unittest.TestCase):
         with self.assertRaises(ValueError):parse_questions(raw)
 
 
+
+class IntegrationsTests(unittest.TestCase):
+    def configuration(self):
+        user={"type":"user","file":"/tmp/config.toml","profile":None}
+        project={"type":"project","dotCodexFolder":"/tmp/project/.codex"}
+        base={"local":{"command":"/bin/true","args":["dummy-secret-arg"],"env":{"EXAMPLE":"dummy-secret-env"}},
+              "remote":{"url":"https://user:dummy-secret-url@example.invalid/mcp?q=secret","enabled":False,"bearer_token_env_var":"TOKEN"},
+              "layered":{"command":"/bin/true"}}
+        override={"layered":{"enabled":False},"inherited":{"url":"https://other.invalid/mcp"}}
+        return {"config":{"mcp_servers":{**base,**override,"layered":{**base["layered"],**override["layered"]}}},
+            "origins":{"mcp_servers.local.command":{"name":user,"version":"v1"}},
+            "layers":[{"name":user,"version":"v1","config":{"mcp_servers":base},"disabledReason":None},
+                      {"name":project,"version":"v2","config":{"mcp_servers":override},"disabledReason":None}]}
+
+    def test_config_projection_and_version_checked_edits(self):
+        from integrations_model import config_view,write_params
+        view=config_view(self.configuration());servers={s.name:s for s in view.servers}
+        self.assertNotIn("dummy-secret",repr(view))
+        self.assertEqual(servers["remote"].origin,"https://example.invalid")
+        self.assertTrue(servers["local"].editable);self.assertFalse(servers["inherited"].editable)
+        self.assertFalse(servers["layered"].editable)
+        method,params=write_params(view,"local",{"enabled":False})
+        self.assertEqual(method,"config/batchWrite");self.assertEqual(params["expectedVersion"],"v1")
+        self.assertEqual(params["edits"],[{"keyPath":"mcp_servers.local.enabled","value":False,"mergeStrategy":"replace"}])
+        self.assertNotIn("dummy-secret",repr(params))
+        with self.assertRaises(ValueError):write_params(view,"inherited",remove=True)
+        with self.assertRaises(ValueError):write_params(view,"layered",{"enabled":True})
+        with self.assertRaises(ValueError):write_params(view,"local",{"url":"https://example.invalid"})
+        with self.assertRaises(ValueError):write_params(view,"local",{"command":"/usr/bin/python3"})
+        with self.assertRaises(ValueError):write_params(view,"local",{"args":["other-script"]})
+        with self.assertRaises(ValueError):write_params(view,"remote",{"url":"https://other.invalid/mcp"})
+        self.assertEqual(write_params(view,"remote",{"url":"https://example.invalid/mcp"})[0],"config/batchWrite")
+        with self.assertRaises(ValueError):write_params(view,"remote",{"url":"https://example.invalid","enabled":False},add=True)
+        with self.assertRaises(ValueError):write_params(view,"bad.name",{"enabled":False},add=True)
+        with self.assertRaises(ValueError):write_params(view,"fresh",{"enabled":True},add=True)
+        _,params=write_params(view,"fresh",{"url":"https://example.invalid","enabled":False},add=True)
+        self.assertEqual(params["value"]["enabled"],False)
+        _,params=write_params(view,"local",remove=True);self.assertIsNone(params["value"])
+
+    def test_endpoint_and_command_validation(self):
+        from integrations_model import validate_url,command_value,command_args,environment_names
+        self.assertEqual(validate_url("http://127.0.0.1:8080/mcp"),"http://127.0.0.1:8080/mcp")
+        self.assertEqual(validate_url("https://example.invalid/oauth?state=opaque",authorization=True),"https://example.invalid/oauth?state=opaque")
+        for unsafe in ("http://example.invalid/mcp","file:///etc/passwd","https://user:secret@example.invalid","https://example.invalid/mcp?token=secret"):
+            with self.assertRaises(ValueError):validate_url(unsafe)
+        self.assertEqual(command_args('one "two words"'),["one","two words"])
+        self.assertEqual(command_value("/usr/bin/python3"),"/usr/bin/python3")
+        with self.assertRaises(ValueError):command_value("python3 script.py")
+        with self.assertRaises(ValueError):environment_names("TOKEN=secret")
+
+    def test_skill_projection_and_native_input(self):
+        from integrations_model import skills_view
+        from interaction import build_input,display_input
+        fixture={"data":[{"cwd":"/tmp/workspace","skills":[{"name":"fixture","path":"/tmp/s/SKILL.md","description":"Fixture skill","scope":"repo","enabled":True,"pluginId":None}],"errors":[]}]}
+        skills,errors,limited=skills_view(fixture,"/tmp/workspace")
+        self.assertEqual(len(skills),1);self.assertTrue(skills[0].enabled)
+        self.assertEqual(build_input("Use",(),(skills[0].ref,skills[0].ref))[1:],[{"type":"skill","name":"fixture","path":"/tmp/s/SKILL.md"}])
+        self.assertIn("[Skill: fixture]",display_input(build_input("Use",(),(skills[0].ref,))))
+        with self.assertRaises(ValueError):skills_view(fixture,"/tmp/another")
+
 if __name__ == "__main__":
     unittest.main()

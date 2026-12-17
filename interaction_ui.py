@@ -26,7 +26,14 @@ class AttachmentBar(Gtk.ScrolledWindow):
             remove=action("window-close-symbolic","Remove attachment",lambda *_,p=value.path:self.owner.remove_attachment(p))
             chip.append(remove)
             self.chips.append(chip)
-        self.set_visible(bool(self.owner.attachments))
+        for ref in self.owner.selected_skills:
+            chip=row(3);chip.add_css_class("attachment-chip")
+            chip.append(Gtk.Image.new_from_icon_name("application-x-addon-symbolic"))
+            title=label(ref.name);title.set_ellipsize(3);title.set_max_width_chars(22);chip.append(title)
+            chip.set_tooltip_text("Codex skill · "+ref.name+"\n"+ref.path)
+            chip.append(action("window-close-symbolic","Remove skill",lambda *_,r=ref:self.owner.remove_skill(r)))
+            self.chips.append(chip)
+        self.set_visible(bool(self.owner.attachments or self.owner.selected_skills))
 
 class QuestionCard(Gtk.Box):
     def __init__(self,owner,ident,questions,blocking):

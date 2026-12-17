@@ -1,5 +1,6 @@
 """Turn interaction payloads; bounded, local-only attachment references and validated questions."""
 from dataclasses import dataclass
+from integrations_model import skill_inputs,plain
 import json
 import os
 from pathlib import Path
@@ -45,18 +46,20 @@ def validate_attachments(attachments):
         raise ValueError("Combined images must be at most 30 MiB.")
     return tuple(fresh)
 
-def build_input(text,attachments):
+def build_input(text,attachments,skills=()):
     """Images are native Codex attachments; other files are path references only."""
     attachments=validate_attachments(attachments)
     text=text.strip()
-    if not text and not attachments:raise ValueError("Enter a message or attach a file.")
-    if not text:text="Review the attached material."
+    selected=skill_inputs(skills)
+    if not text and not attachments and not selected:raise ValueError("Enter a message, attach a file or select a skill.")
+    if not text:text="Use the selected skill(s)." if selected and not attachments else "Review the attached material."
     refs=[a.path for a in attachments if a.kind=="file"]
     if refs:
         text+="\n\nLocal file references (read only as needed, subject to the active permissions):"
         for path in refs:text+="\n- "+json.dumps(path,ensure_ascii=True)
     inputs=[{"type":"text","text":text,"text_elements":[]}]
     inputs.extend({"type":"localImage","path":a.path} for a in attachments if a.kind=="image")
+    inputs.extend(selected)
     return inputs
 
 def display_input(content):
@@ -67,6 +70,7 @@ def display_input(content):
         if value.get("type")=="text" and isinstance(value.get("text"),str):parts.append(value["text"])
         elif value.get("type") in ("image","localImage"):parts.append("[Image attachment]")
         elif value.get("type") in ("audio","localAudio"):parts.append("[Audio attachment]")
+        elif value.get("type")=="skill":parts.append("[Skill: "+plain(value.get("name"),256)+"]")
     return "\n".join(parts)
 
 @dataclass(frozen=True)

@@ -631,6 +631,137 @@ def main():
         assert not win.busy and win.pending_steer is None and not win.prompt_text()
         win.cancel_pending()
         print("PASS attachment drafts and native payload, steering exact turn and deduplication, question choices/secret/skip/resolution, mute and generic notifications",flush=True)
+
+        # Effective MCP config, reviewed mutations, explicit live discovery,
+        # exact-attempt OAuth and workspace-scoped native skill inputs.
+        win.switch_thread("integrations-fixture")
+        panel=win.integrations
+        win.right_drawer.set_show_sidebar(True);win.tabs.set_visible_child_name("integrations")
+        assert rpc.calls[-1][1]=="config/read"
+        config_file=str(root/"config.toml")
+        user={"type":"user","file":config_file,"profile":None}
+        repo={"type":"project","dotCodexFolder":str(project/".codex")}
+        base={"fixture_local":{"command":"/bin/true","args":["fixture-private-arg"],"env":{"TOKEN":"fixture-private-token"},"enabled":False},
+              "fixture_http":{"url":"https://fixture.invalid/mcp?key=fixture-private-url","enabled":True},
+              "fixture_plain":{"command":"/bin/true","enabled":False}}
+        inherited={"inherited":{"url":"https://inherited.invalid/mcp","enabled":True}}
+        def config_payload(version="v1"):
+            return {"config":{"mcp_servers":{**base,**inherited}},"origins":{},
+                   "layers":[{"name":user,"version":version,"config":{"mcp_servers":base},"disabledReason":None},
+                             {"name":repo,"version":"repo","config":{"mcp_servers":inherited},"disabledReason":None}]}
+        result("config/read",config_payload())
+        assert len(panel.config.servers)==4 and "fixture-private" not in repr(panel.config)
+        def select_mcp(name):
+            r=panel.mcp_list.get_first_child()
+            while r:
+                if r.entry[1] and r.entry[1].name==name:panel.mcp_list.select_row(r);return
+                r=r.get_next_sibling()
+            raise AssertionError("Missing server")
+        select_mcp("inherited");assert not panel.mcp_edit.get_sensitive() and not panel.mcp_remove.get_sensitive()
+        select_mcp("fixture_local");assert panel.mcp_edit.get_sensitive() and panel.mcp_toggle.get_label()=="Enable server"
+        assert "fixture-private" not in panel.mcp_details.get_text()
+        original_present=Adw.MessageDialog.present;Adw.MessageDialog.present=lambda *_:None
+        try:
+            before=len(rpc.calls);panel.toggle_server();d=panel.dialog;d.response("cancel");assert len(rpc.calls)==before
+            panel.toggle_server();panel.dialog.response("apply")
+            assert rpc.calls[-1][1]=="config/batchWrite" and win.busy
+            params=rpc.calls[-1][2]
+            assert params["expectedVersion"]=="v1" and params["edits"]==[{"keyPath":"mcp_servers.fixture_local.enabled","value":True,"mergeStrategy":"replace"}]
+            base["fixture_local"]["enabled"]=True
+            result("config/batchWrite",{"status":"ok","version":"v2","filePath":config_file})
+            result("config/read",config_payload("v2"));assert not win.busy
+            # Newly added servers are disabled; even an HTTP query token is rejected.
+            panel.open_editor();d=panel.dialog
+            fields={e.get_placeholder_text():e for e in widgets(d.get_extra_child(),Gtk.Entry)}
+            fields["Server name"].set_text("fixture_new")
+            fields["HTTPS endpoint"].set_text("https://fixture.invalid/mcp")
+            assert d.get_response_enabled("save")
+            d.response("save")
+            assert rpc.calls[-1][1]=="config/value/write"
+            assert rpc.calls[-1][2]["value"]=={"enabled":False,"url":"https://fixture.invalid/mcp"}
+            base["fixture_new"]=rpc.calls[-1][2]["value"]
+            result("config/value/write",{"status":"ok","version":"v3","filePath":config_file})
+            result("config/read",config_payload("v3"))
+            select_mcp("fixture_local");panel.open_editor(panel.selected_config());d=panel.dialog
+            fields={e.get_placeholder_text():e for e in widgets(d.get_extra_child(),Gtk.Entry)}
+            assert fields["Arguments, shell-style quoting (no shell)"].get_text()==""
+            fields["Executable name or absolute path"].set_text("/usr/bin/true")
+            assert not d.get_response_enabled("save") # hidden credentials must not be rebound to another command
+            d.response("cancel")
+            select_mcp("fixture_plain");panel.open_editor(panel.selected_config());d=panel.dialog
+            fields={e.get_placeholder_text():e for e in widgets(d.get_extra_child(),Gtk.Entry)}
+            fields["Executable name or absolute path"].set_text("/usr/bin/true");d.response("save")
+            assert rpc.calls[-1][2]["edits"]==[{"keyPath":"mcp_servers.fixture_plain.command","value":"/usr/bin/true","mergeStrategy":"replace"}]
+            # A failed write may include secrets in the server error. Never render them.
+            req_id=rpc.calls[-1][0];win.handle_message({"id":req_id,"error":{"message":"fixture-private-error"}})
+            assert not win.busy and panel.config is None
+            assert "fixture-private-error" not in names(win.activity.get_buffer()) and "fixture-private-error" not in names(win.buffer)
+            panel.refresh_config();result("config/read",config_payload("v3"))
+            select_mcp("fixture_new");panel.remove_server();panel.dialog.response("apply")
+            assert rpc.calls[-1][2]["keyPath"]=="mcp_servers.fixture_new" and rpc.calls[-1][2]["value"] is None
+            base.pop("fixture_new");result("config/value/write",{"status":"ok","version":"v4","filePath":config_file})
+            result("config/read",config_payload("v4"))
+            before=len(rpc.calls);panel.confirm_discovery();panel.dialog.response("cancel");assert len(rpc.calls)==before
+            panel.confirm_discovery();panel.dialog.response("apply")
+            assert rpc.calls[-1][1]=="mcpServerStatus/list" and rpc.calls[-1][2]["threadId"]==win.thread_id
+            result("mcpServerStatus/list",{"data":[{"name":"fixture_http","environmentId":"local","runtimeStatus":"connected","authStatus":"oAuth","httpUrl":"https://fixture.invalid/mcp?secret=fixture-private-url",
+                "tools":{"fixture_tool":{"description":"Fixture tool","inputSchema":{"secret":"fixture-private-schema"}}},"resources":[],"resourceTemplates":[]}],"nextCursor":"next"})
+            assert rpc.calls[-1][2]["cursor"]=="next"
+            result("mcpServerStatus/list",{"data":[],"nextCursor":None})
+            assert not win.busy and len(panel.runtime)==1 and "fixture-private" not in repr(panel.runtime)
+            select_mcp("fixture_http");assert "fixture_tool" in panel.tool_box.get_first_child().get_text()
+            panel.confirm_oauth();panel.dialog.response("apply")
+            assert rpc.calls[-1][1]=="mcpServer/oauth/login" and rpc.calls[-1][2]["name"]=="fixture_http"
+            result("mcpServer/oauth/login",{"authorizationUrl":"https://fixture.invalid/oauth?state=fixture-private-auth","loginId":"login-1"})
+            assert panel.oauth_bar.get_visible() and panel.oauth["loginId"]=="login-1"
+            notification("mcpServer/oauthLogin/completed",{"name":"fixture_http","loginId":"stale","success":True})
+            assert panel.oauth
+            notification("mcpServer/oauthLogin/completed",{"name":"fixture_http","loginId":"login-1","success":True})
+            assert panel.oauth is None and "OAuth completed" in panel.mcp_status.get_text()
+            panel.confirm_reload();panel.dialog.response("apply")
+            assert rpc.calls[-1][1]=="config/mcpServer/reload"
+            result("config/mcpServer/reload",{})
+        finally:Adw.MessageDialog.present=original_present
+        panel.stack.set_visible_child_name("skills");assert rpc.calls[-1][1]=="skills/list"
+        skill_file=str(project/"fixture-skill"/"SKILL.md")
+        def skills_payload(enabled=True):
+            return {"data":[{"cwd":str(project),"skills":[{"name":"fixture-skill","description":"Offline skill","path":skill_file,"scope":"repo","enabled":enabled,"pluginId":None},
+                    {"name":"system-skill","description":"Managed skill","path":str(root/"system"/"SKILL.md"),"scope":"system","enabled":True,"pluginId":None}],"errors":[]}]}
+        result("skills/list",skills_payload())
+        def select_skill(name):
+            r=panel.skill_list.get_first_child()
+            while r:
+                if r.skill.ref.name==name:panel.skill_list.select_row(r);return
+                r=r.get_next_sibling()
+            raise AssertionError("Missing skill")
+        select_skill("system-skill");assert not panel.skill_toggle.get_sensitive()
+        select_skill("fixture-skill");assert panel.skill_attach.get_sensitive();panel.skill_attach.emit("clicked")
+        assert len(win.selected_skills)==1 and win.attachment_bar.get_visible()
+        win.switch_thread("other-skill-draft");assert not win.selected_skills
+        win.switch_thread("integrations-fixture");assert len(win.selected_skills)==1
+        prompt.set_text("Use fixture skill");send_prompt()
+        params=rpc.calls[-1][2]
+        assert rpc.calls[-1][1]=="turn/start" and params["input"][-1]=={"type":"skill","name":"fixture-skill","path":skill_file}
+        result("turn/start",{"turn":{"id":"skill-turn","status":"inProgress"}})
+        assert not win.selected_skills and not panel.skill_toggle.get_sensitive()
+        notification("turn/completed",{"turn":{"id":"skill-turn","status":"completed"}})
+        select_skill("fixture-skill")
+        Adw.MessageDialog.present=lambda *_:None
+        try:
+            panel.toggle_skill();panel.dialog.response("apply")
+            assert rpc.calls[-1][1]=="skills/config/write" and rpc.calls[-1][2]=={"path":skill_file,"enabled":False}
+            result("skills/config/write",{"effectiveEnabled":False});result("skills/list",skills_payload(False))
+            select_skill("fixture-skill");assert not panel.skill_attach.get_sensitive() and panel.skill_toggle.get_label()=="Enable"
+        finally:Adw.MessageDialog.present=original_present
+        # A stale catalog must not be accepted after changing workspace.
+        panel.refresh_skills(force=True);stale_id=rpc.calls[-1][0]
+        win.open_workspace_path(sub)
+        assert win.project==sub
+        win.handle_message({"id":stale_id,"result":skills_payload()})
+        assert not panel.skills_loaded and not panel.skills
+        win.tabs.set_visible_child_name("reference")
+        win.open_workspace_path(project);win.cancel_pending()
+        print("PASS MCP redaction, version-checked add/edit/toggle/remove, discovery pagination, OAuth identity, reload and skill discovery/attachment/toggle/stale guard",flush=True)
         win.reset_transcript()
         win.append_stream("a","Code:\n\n")
         markdown="Code:\n\n"+chr(96)*3+"python\ndef answer():\n    return 42\n"+chr(96)*3

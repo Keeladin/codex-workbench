@@ -27,6 +27,25 @@ def main():
         release=threading.Event()
         entered=threading.Event()
         images_seen=threading.Event()
+        skill_seen=threading.Event()
+        skill_file=home/".agents/skills/workbench-fixture/SKILL.md"
+        skill_file.parent.mkdir(parents=True)
+        skill_file.write_text("---\nname: workbench-fixture\ndescription: Isolated protocol fixture.\n---\nWB_FIXTURE_INSTRUCTION_MARKER_040\n")
+        mcp_fixture=root/"fixture_mcp.py"
+        mcp_fixture.write_text('''import json,sys
+for line in sys.stdin:
+    message=json.loads(line)
+    if "id" not in message:continue
+    method=message.get("method")
+    if method=="initialize":
+        result={"protocolVersion":message["params"]["protocolVersion"],"capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"fixture","version":"1"}}
+    elif method=="tools/list":result={"tools":[{"name":"fixture_tool","description":"Offline fixture","inputSchema":{"type":"object","properties":{}}}]}
+    elif method=="resources/list":result={"resources":[{"uri":"fixture://local/resource","name":"Fixture resource"}]}
+    elif method=="resources/templates/list":result={"resourceTemplates":[]}
+    elif method=="prompts/list":result={"prompts":[]}
+    else:result={}
+    print(json.dumps({"jsonrpc":"2.0","id":message["id"],"result":result}),flush=True)
+''')
         # Valid synthetic PNG; never read any personal images or files.
         def chunk(kind,data):return struct.pack(">I",len(data))+kind+data+struct.pack(">I",zlib.crc32(kind+data)&0xffffffff)
         image=project/"fixture.png"
@@ -36,6 +55,7 @@ def main():
             def do_POST(self):
                 body=self.rfile.read(int(self.headers.get("Content-Length","0")))
                 if b"input_image" in body:images_seen.set()
+                if b"WB_FIXTURE_INSTRUCTION_MARKER_040" in body:skill_seen.set()
                 entered.set()
                 # Hold the local request long enough to resume the active thread.
                 release.wait(25)
@@ -93,8 +113,46 @@ stream_max_retries = 0
                     notifications.append(message)
                 raise TimeoutError(method)
             try:
-                request("initialize",{"clientInfo":{"name":"workbench_offline_test","version":"0.3.0"},"capabilities":{"experimentalApi":True,"requestAttestation":False}})
+                request("initialize",{"clientInfo":{"name":"workbench_offline_test","version":"0.4.0"},"capabilities":{"experimentalApi":True,"requestAttestation":False}})
                 send({"method":"initialized","params":{}})
+                from integrations_model import config_view,write_params,skills_view,runtime_servers
+                def view():
+                    return config_view(request("config/read",{"cwd":str(project),"includeLayers":True}))
+                def mutate(method,params):
+                    response=request(method,params)
+                    assert response["status"]=="ok" and response["filePath"]==str(codex_home/"config.toml")
+                    return response
+                initial=view()
+                method,params=write_params(initial,"workbench-fixture",{"enabled":False,"command":"/usr/bin/python3","args":[str(mcp_fixture)],"env_vars":[]},add=True)
+                mutate(method,params)
+                updated=view();cfg=next(s for s in updated.servers if s.name=="workbench-fixture")
+                assert cfg.editable and not cfg.enabled and updated.version!=initial.version
+                # Old configuration version must not overwrite the new entry.
+                stale_method,stale_params=write_params(initial,"other-fixture",{"enabled":False,"command":"/bin/true"},add=True)
+                try:request(stale_method,stale_params)
+                except RuntimeError:pass
+                else:raise AssertionError("Stale configuration version was accepted")
+                mutate(*write_params(updated,cfg.name,{"enabled":True}))
+                assert next(s for s in view().servers if s.name==cfg.name).enabled
+                request("config/mcpServer/reload",{})
+                inventory=request("mcpServerStatus/list",{"serverName":cfg.name,"detail":"full","limit":10})
+                registration=next(r for r in runtime_servers(inventory["data"]) if r.name==cfg.name)
+                assert any(name=="fixture_tool" for name,_ in registration.tools),"Installed app-server did not discover local fixture tool"
+                print("PASS installed app-server version-checked MCP add/enable/reload and local tool inventory",flush=True)
+                mutate(*write_params(view(),cfg.name,{"enabled":False}))
+                mutate(*write_params(view(),cfg.name,remove=True))
+                assert cfg.name not in {s.name for s in view().servers}
+                request("config/mcpServer/reload",{})
+                print("PASS installed app-server disable/remove isolated MCP configuration",flush=True)
+                def catalog():
+                    return skills_view(request("skills/list",{"cwds":[str(project)],"forceReload":True}),project)[0]
+                skill=next(s for s in catalog() if s.ref.path==str(skill_file))
+                assert skill.enabled
+                assert request("skills/config/write",{"path":str(skill_file),"enabled":False})["effectiveEnabled"] is False
+                assert not next(s for s in catalog() if s.ref.path==str(skill_file)).enabled
+                assert request("skills/config/write",{"path":str(skill_file),"enabled":True})["effectiveEnabled"] is True
+                assert next(s for s in catalog() if s.ref.path==str(skill_file)).enabled
+                print("PASS installed app-server workspace skill discovery and exact-path enable/disable",flush=True)
                 start=request("thread/start",{"cwd":str(project),"sandbox":"read-only","approvalPolicy":"never","model":"fixture-model"})
                 ident=start["thread"]["id"]
                 turn=request("turn/start",{"threadId":ident,"input":[{"type":"text","text":"Offline fixture; no tools."}],
@@ -139,6 +197,7 @@ stream_max_retries = 0
                     entered.clear()
                     inputs=[{"type":"text","text":f"Offline fixture {number}; no tools."}]
                     if number==2:inputs.append({"type":"localImage","path":str(image)})
+                    if number==3:inputs.append({"type":"skill","name":"workbench-fixture","path":str(skill_file)})
                     new_turn=request("turn/start",{"threadId":ident,"input":inputs,
                         "approvalPolicy":"never","sandboxPolicy":{"type":"readOnly","networkAccess":False},"cwd":str(project)})["turn"]
                     turn_ids.append(new_turn["id"])
@@ -146,6 +205,9 @@ stream_max_retries = 0
                     if number==2:
                         assert images_seen.is_set(),"Native image not observed by offline provider"
                         print("PASS installed app-server native image input to isolated provider",flush=True)
+                    if number==3:
+                        assert skill_seen.is_set(),"Native skill instructions not observed by offline provider"
+                        print("PASS installed app-server native skill input to isolated provider",flush=True)
                     request("turn/interrupt",{"threadId":ident,"turnId":new_turn["id"]})
                     deadline=time.monotonic()+10
                     while time.monotonic()<deadline:

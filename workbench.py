@@ -18,6 +18,8 @@ from session_controller import SessionController, DraftStore, PendingRequest, is
 from session_history import HistoryPager, PAGE_SIZE, page_messages, message_text
 from interaction import (QUESTION_METHOD,attachment,validate_attachments,build_input,display_input,parse_questions,question_response)
 from interaction_ui import AttachmentBar,QuestionCard
+from integrations_ui import IntegrationsPanel
+from integrations_model import INTEGRATION_METHODS,MAX_SELECTED_SKILLS
 from agent_activity import TurnActivity
 from agent_inspector import AgentInspector
 from agent_snapshot import snapshot_workspace, WorkspaceSnapshot
@@ -29,7 +31,7 @@ from chat_markdown import configure_markdown, insert_markdown
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 APP_ID = "za.co.jacomvp.CodexWorkbench"
 ICON_NAME = "codex-workbench"
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
@@ -132,6 +134,7 @@ class Workbench(Adw.ApplicationWindow):
         self.pending_submission = None
         self.pending_steer=None
         self.attachments=();self.attachment_drafts={};self.attachment_chooser=None
+        self.selected_skills=();self.skill_drafts={}
         self.questions={};self.notifications_enabled=True;self.attention_signature=None
         self.deferred_events = []
         self.transport_generation = 0
@@ -177,7 +180,7 @@ class Workbench(Adw.ApplicationWindow):
     def turn_id(self):return self.session.turn_id
 
     @property
-    def busy(self):return self.session.busy or self.pending_steer is not None
+    def busy(self):return self.session.busy or self.pending_steer is not None or bool(getattr(self,"integrations",None) and self.integrations.blocking)
 
     def draft_key(self):
         return self.drafts.key(self.project,self.thread_id)
@@ -191,10 +194,13 @@ class Workbench(Adw.ApplicationWindow):
             self.drafts.save(self.draft_key(),self.prompt_text())
             if self.attachments:self.attachment_drafts[self.draft_key()]=self.attachments
             else:self.attachment_drafts.pop(self.draft_key(),None)
+            if self.selected_skills:self.skill_drafts[self.draft_key()]=self.selected_skills
+            else:self.skill_drafts.pop(self.draft_key(),None)
             self.draft_permissions[self.draft_key()]=self.permission_selection()
 
     def restore_draft(self,permissions=None):
         self.attachments=self.attachment_drafts.get(self.draft_key(),()) if self.workspace_selected else ()
+        self.selected_skills=self.skill_drafts.get(self.draft_key(),()) if self.workspace_selected else ()
         self.prompt.get_buffer().set_text(self.drafts.load(self.draft_key()) if self.workspace_selected else "")
         self.attachment_bar.render()
         sandbox,approval=permissions or self.draft_permissions.get(self.draft_key(),("read-only","never"))
@@ -214,7 +220,9 @@ class Workbench(Adw.ApplicationWindow):
         if migrate:
             self.drafts.move(old,self.draft_key())
             if old in self.attachment_drafts:self.attachment_drafts[self.draft_key()]=self.attachment_drafts.pop(old)
+            if old in self.skill_drafts:self.skill_drafts[self.draft_key()]=self.skill_drafts.pop(old)
         self.restore_draft(permissions)
+        if hasattr(self,"integrations"):self.integrations.context_changed()
 
     def build(self):
         root = box(spacing=0)
@@ -435,6 +443,8 @@ class Workbench(Adw.ApplicationWindow):
         requests.append(self.approval_rows);approval_panel.append(scroll(requests))
         self.approval_page=self.tabs.add_titled(approval_panel,"approvals","Requests")
         self.approval_page.set_icon_name("security-high-symbolic")
+        self.integrations=IntegrationsPanel(self)
+        self.tabs.add_titled(self.integrations,"integrations","Integrations").set_icon_name("application-x-addon-symbolic")
         self.tabs.set_visible_child_name("reference")
         self.terminal_height=DEFAULT_TERMINAL_HEIGHT;self.terminal_drag_origin=None
         self.terminal_panel=TerminalPanel(self)
@@ -450,7 +460,7 @@ class Workbench(Adw.ApplicationWindow):
         drag.connect("drag-update",self.drawer_drag_update)
         drag.connect("drag-end",self.drawer_drag_end)
         root.add_controller(drag)
-        self.tabs.connect("notify::visible-child-name",lambda *_:self.poll_git_once())
+        self.tabs.connect("notify::visible-child-name",lambda *_:(self.poll_git_once(),self.integrations.on_visible()))
         self.configure_drawers()
         self.connect("realize",self.watch_window_size)
         foot=box(Gtk.Orientation.HORIZONTAL,spacing=8);foot.add_css_class("statusbar")
@@ -505,7 +515,8 @@ class Workbench(Adw.ApplicationWindow):
             toggle.set_active(drawer.get_show_sidebar())
         self.apply_side_widths()
         self.save_layout()
-        if drawer is self.right_drawer and drawer.get_show_sidebar():self.poll_git_once()
+        if drawer is self.right_drawer and drawer.get_show_sidebar():
+            self.poll_git_once();self.integrations.on_visible()
 
     def save_layout(self):
         try:
@@ -675,7 +686,7 @@ class Workbench(Adw.ApplicationWindow):
             else:
                 self.send_btn.set_icon_name("go-up-symbolic");self.send_btn.add_css_class("circular")
         self.send_btn.set_tooltip_text("Send guidance into the exact active turn (Ctrl+Enter)" if steering else "Send message (Ctrl+Enter)")
-        has_input=has_text or bool(self.attachments)
+        has_input=has_text or bool(self.attachments) or bool(self.selected_skills)
         self.send_btn.set_sensitive(has_input and (self.can_steer() if steering else available))
         self.send_btn.set_visible(not self.busy or steering)
         self.prompt_placeholder.set_text("Steer the running agent…" if steering else "Ask Codex…")
@@ -704,6 +715,7 @@ class Workbench(Adw.ApplicationWindow):
         self.terminal_toggle.set_sensitive(self.workspace_selected)
         self.permissions_changed()
         self.update_history_controls()
+        if hasattr(self,"integrations"):self.integrations.update_actions()
         if self.setup_update:self.setup_update()
 
     def can_steer(self):
@@ -733,6 +745,18 @@ class Workbench(Adw.ApplicationWindow):
     def remove_attachment(self,path):
         if not self.can_edit_attachments():return
         self.attachments=tuple(a for a in self.attachments if a.path!=path)
+        self.attachment_bar.render();self.update_controls()
+
+    def add_skill(self,ref):
+        if not self.can_edit_attachments() or ref in self.selected_skills or len(self.selected_skills)>=MAX_SELECTED_SKILLS:return
+        try:self.integrations.validated_skills((ref,))
+        except ValueError as e:self.set_status(str(e));return
+        self.selected_skills=(*self.selected_skills,ref)
+        self.attachment_bar.render();self.update_controls()
+
+    def remove_skill(self,ref):
+        if not self.can_edit_attachments():return
+        self.selected_skills=tuple(s for s in self.selected_skills if s!=ref)
         self.attachment_bar.render();self.update_controls()
 
     def choose_attachments(self,*_):
@@ -1537,6 +1561,7 @@ class Workbench(Adw.ApplicationWindow):
         self.reset_agent_activity()
         self.pending_submission=None;self.pending_steer=None
         self.restore_draft()
+        self.integrations.context_changed()
         self.clear_turn_reviews()
         self.project_title.set_text(self.project.name)
         self.project_path.set_text(str(self.project))
@@ -1591,6 +1616,12 @@ class Workbench(Adw.ApplicationWindow):
         threading.Thread(target=work,daemon=True).start()
 
     def report_failure(self,method,message,kind,context):
+        if method in INTEGRATION_METHODS:
+            # Config/OAuth/MCP server errors may echo credentials or arguments.
+            # The panel shows a bounded, generic failure state instead.
+            self.log("Integration request "+kind+": "+method)
+            self.set_status("Integration request "+kind+" · see Integrations")
+            return
         detail=str(message)[:3000]
         text=method+" · "+detail
         self.log("Request "+kind+": "+text)
@@ -1657,6 +1688,7 @@ class Workbench(Adw.ApplicationWindow):
 
     def initialized(self,result):
         self.rpc.notify("initialized");self.ready=True
+        self.integrations.context_changed()
         self.set_status("Connected · authenticated with Codex")
         self.log("Connected to Codex app-server")
         if self.thread_id:self.recover_session()
@@ -1671,6 +1703,7 @@ class Workbench(Adw.ApplicationWindow):
             self.pending_steer=None
             self.say("Workbench","Steering delivery was uncertain. The draft and attachments were preserved; check the conversation before resending.")
         self.ready=False;self.rpc=None;self.cancel_pending();self.history.cancel()
+        self.integrations.disconnected()
         previous=self.thread_id
         self.session.disconnected()
         if previous!=self.thread_id:
@@ -1957,28 +1990,28 @@ class Workbench(Adw.ApplicationWindow):
     def send_prompt(self,*_):
         if self.can_steer():return self.steer_prompt()
         if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
-        raw=self.prompt_text();text=raw.strip();attachments=self.attachments
-        if not text and not attachments:return
+        raw=self.prompt_text();text=raw.strip();attachments=self.attachments;skills=self.selected_skills
+        if not text and not attachments and not skills:return
         if is_reference_slash_command(text,self.catalog):
             self.say("Workbench","This reference-only slash command is not supported in the GUI. Use the integrated terminal.")
             return
-        try:inputs=build_input(text,attachments)
+        try:inputs=build_input(text,attachments,self.integrations.validated_skills(skills))
         except (OSError,ValueError,RuntimeError) as e:self.set_status("Attachment: "+str(e)[:180]);return
         display=display_input(inputs)
         workspace=self.project
         def send():
-            if self.project!=workspace or not self.thread_id or self.prompt_text()!=raw or self.attachments!=attachments:return
+            if self.project!=workspace or not self.thread_id or self.prompt_text()!=raw or self.attachments!=attachments or self.selected_skills!=skills:return
             self.prepare_agent_submission(display,raw,submit)
         def submit():
-            if self.project!=workspace or not self.thread_id or self.prompt_text()!=raw or self.attachments!=attachments:return
-            try:inputs=build_input(text,attachments)
+            if self.project!=workspace or not self.thread_id or self.prompt_text()!=raw or self.attachments!=attachments or self.selected_skills!=skills:return
+            try:inputs=build_input(text,attachments,self.integrations.validated_skills(skills))
             except (OSError,ValueError,RuntimeError) as e:
                 if self.agent_activity:self.agent_activity.phase="unknown";self.agent_activity.changed()
                 self.set_status("Attachment: "+str(e)[:180]);self.update_controls();return
             client_id=str(uuid.uuid4())
             generation=self.session.begin_turn()
             self.clear_notice("workbench-turn")
-            self.pending_submission=(generation,self.draft_key(),raw,display_input(inputs),attachments,client_id)
+            self.pending_submission=(generation,self.draft_key(),raw,display_input(inputs),attachments,client_id,skills)
             self.finish_streams();self.clear_turn_reviews()
             options=self.selection_options()
             self.active_sandbox_mode,self.active_approval_policy=self.permission_selection()
@@ -2007,31 +2040,33 @@ class Workbench(Adw.ApplicationWindow):
     def accept_submission(self,turn_id=None):
         submission=self.pending_submission
         if not submission:return
-        generation,key,raw,text,attachments,client_id=submission
+        generation,key,raw,text,attachments,client_id,skills=submission
         if generation!=self.session.generation or key!=self.draft_key():return
         self.pending_submission=None
         record=self.say("You",text,record=bool(turn_id),force_follow=True)
         if turn_id:self.local_user_messages[(turn_id,client_id)]=record
-        self.clear_sent_draft(key,raw,attachments)
+        self.clear_sent_draft(key,raw,attachments,skills)
 
-    def clear_sent_draft(self,key,raw,attachments):
+    def clear_sent_draft(self,key,raw,attachments,skills=()):
         if self.draft_key()!=key:return
-        self.drafts.forget(key);self.attachment_drafts.pop(key,None)
-        if self.attachments==attachments:self.attachments=();self.attachment_bar.render()
+        self.drafts.forget(key);self.attachment_drafts.pop(key,None);self.skill_drafts.pop(key,None)
+        if self.attachments==attachments:self.attachments=()
+        if self.selected_skills==skills:self.selected_skills=()
+        self.attachment_bar.render()
         if self.prompt_text()==raw:self.prompt.get_buffer().set_text("")
         self.update_controls()
 
     def steer_prompt(self):
         if not self.can_steer():return
-        raw=self.prompt_text();attachments=self.attachments
-        if not raw.strip() and not attachments:return
+        raw=self.prompt_text();attachments=self.attachments;skills=self.selected_skills
+        if not raw.strip() and not attachments and not skills:return
         if is_reference_slash_command(raw,self.catalog):
             self.set_status("Reference-only slash command; not sent as steering.");return
-        try:inputs=build_input(raw,attachments)
+        try:inputs=build_input(raw,attachments,self.integrations.validated_skills(skills))
         except (OSError,ValueError,RuntimeError) as e:self.set_status("Attachment: "+str(e)[:180]);return
         context=self.draft_key();ident=self.turn_id;client_id=str(uuid.uuid4())
         record={"context":context,"turn":ident,"client_id":client_id,"raw":raw,
-                "attachments":attachments,"text":display_input(inputs),"generation":self.transport_generation}
+                "attachments":attachments,"skills":skills,"text":display_input(inputs),"generation":self.transport_generation}
         self.pending_steer=record;self.update_controls();self.set_status("Sending steering guidance…")
         def done(result):
             if self.pending_steer is not record:return
@@ -2058,7 +2093,7 @@ class Workbench(Adw.ApplicationWindow):
         if pending and pending.timeout:GLib.source_remove(pending.timeout)
         self.local_user_messages[(record["turn"],record["client_id"])]=self.say("You",record["text"],record=True,force_follow=True)
         self.log("Steering guidance accepted for the active turn.")
-        self.clear_sent_draft(record["context"],record["raw"],record["attachments"])
+        self.clear_sent_draft(record["context"],record["raw"],record["attachments"],record["skills"])
         if self.turn_id==record["turn"]:self.set_status("Steering accepted · agent running")
 
     def turn_started(self,turn):
@@ -2143,6 +2178,8 @@ class Workbench(Adw.ApplicationWindow):
                 except Exception as e:self.request_failed(record,str(e),"response")
             return False
         method=m.get("method","")
+        if method in ("skills/changed","mcpServer/oauthLogin/completed","mcpServer/startupStatus/updated"):
+            self.integrations.event(method,p);return False
         if p.get("threadId") and p["threadId"]!=self.thread_id:return False
         if p.get("turnId") and (p["turnId"] in self.session.finished or
                                (self.turn_id and p["turnId"]!=self.turn_id)):return False
@@ -2321,6 +2358,7 @@ class Workbench(Adw.ApplicationWindow):
 
     def quit_client(self,*_):
         self.closing=True;self.cancel_pending();self.history.cancel();self.transport_generation+=1
+        self.integrations.close()
         if self.attachment_chooser:self.attachment_chooser.destroy();self.attachment_chooser=None
         for ident in list(self.questions):self.remove_questions(ident)
         if self.attention_signature is not None:self.clear_notice("workbench-attention")
