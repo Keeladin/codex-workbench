@@ -1213,9 +1213,40 @@ def main():
             result("thread/resume",{"thread":{"id":win.thread_id,"cwd":str(project),"status":{"type":"idle"}}})
             result("thread/turns/list",headers)
             assert rpc.calls[-1][1]=="thread/items/list" and rpc.calls[-1][2]["turnId"]==active["id"]
-        resume_capture();error("thread/items/list")
-        result("thread/turns/list",headers)
-        assert not win.busy and win.reconnect_btn.get_visible() and win.reconnect_btn.get_label()=="Retry checkpoint"
+        from unittest.mock import Mock
+        clock=Mock()
+        with patch("agent_pool_model.time",clock),patch("session_history.time",clock):
+            for delay in (2,34,36,45):
+                clock.monotonic.return_value=0
+                resume_capture()
+                clock.monotonic.return_value=delay
+                if delay==45:
+                    request_id=rpc.calls[-1][0]
+                    GLib.source_remove(win.pending[request_id].timeout)
+                    win.request_timeout(request_id,win.transport_generation)
+                elif delay==36:
+                    # Even a successful late result misses the verification deadline.
+                    result("thread/items/list",{"data":[]})
+                else:error("thread/items/list")
+                assert win.busy and rpc.calls[-1][2]["itemsView"]=="notLoaded"
+                clock.monotonic.return_value=delay+2
+                result("thread/turns/list",headers)
+                assert not win.busy and win.reconnect_btn.get_visible() and win.reconnect_btn.get_label()=="Retry checkpoint"
+                assert wf.pending_task(active["id"]) and not any(c["turn"]==active["id"] for c in wf.board["checkpoints"])
+                win.cancel_pending()
+            # The fresh round is bounded too. Invalid or stale metadata must
+            # not unlock a workspace or turn an incomplete capture into a handover.
+            for mode in ("expired","foreign"):
+                clock.monotonic.return_value=0
+                resume_capture()
+                clock.monotonic.return_value=45
+                error("thread/items/list")
+                clock.monotonic.return_value=81 if mode=="expired" else 46
+                result("thread/turns/list",headers if mode=="expired" else dict(headers,threadId="foreign"))
+                assert win.busy and not win.stop_btn.get_sensitive() and not win.can_steer()
+                assert wf.pending_task(active["id"]) and not any(c["turn"]==active["id"] for c in wf.board["checkpoints"])
+                win.cancel_pending()
+        print("PASS isolated lifecycle deadline after 2, 34, 36 and 45 second item delays",flush=True)
         wf.observe_history([dict(completed,itemsView="summary",items=[])])
         assert wf.pending_task(active["id"]) and not any(c["turn"]==active["id"] for c in wf.board["checkpoints"])
         win.cancel_pending();wf.board=wf.store.load()
@@ -1229,6 +1260,52 @@ def main():
         assert not wf.pending_task(active["id"]) and not win.busy
         win.cancel_pending()
         print("PASS missed completion waits for verified commands and changed files across item failure and retry",flush=True)
+
+        # Metadata-only completion may reach the UI before the transcript or
+        # even during verification. Never race the final Git snapshot.
+        for timing in ("early","during","unavailable"):
+            active=approval_turn("resume-"+timing)
+            win.disconnected();win.session.select(win.thread_id);win.reset_agent_activity()
+            wf.board=wf.store.load()
+            rpc=Transport();win.rpc=rpc;win.ready=True
+            running=dict(active,itemsView="notLoaded",items=[])
+            completed=dict(running,status="completed")
+            headers={"data":[completed],"itemsRevision":"ended"}
+            active_headers={"data":[running],"itemsRevision":"running"}
+            details={"data":[{"turnId":active["id"],"item":item} for item in records]}
+            win.recover_session();resume_active()
+            result("thread/turns/list",active_headers)
+            assert rpc.calls[-1][1]=="thread/items/list" and win.busy
+            if timing=="during":
+                notification("turn/completed",{"turn":completed})
+                result("thread/items/list",details)
+                result("thread/turns/list",headers)
+                assert rpc.calls[-1][1]=="thread/resume" and win.busy
+                result("thread/resume",{"thread":{"id":win.thread_id,"cwd":str(project),"status":{"type":"idle"}}})
+                result("thread/turns/list",headers)
+                result("thread/items/list",details)
+                result("thread/turns/list",headers)
+            else:
+                if timing=="unavailable":error("thread/items/list")
+                else:result("thread/items/list",details)
+                result("thread/turns/list",active_headers)
+                assert win.turn_id==active["id"] and win.stop_btn.get_sensitive()
+                notification("turn/completed",{"turn":completed})
+                wait_for(lambda:win.agent_activity.final_snapshot_done)
+                if timing=="unavailable":
+                    assert not any(c["turn"]==active["id"] for c in wf.board["checkpoints"])
+                    assert win.reconnect_btn.get_label()=="Retry checkpoint" and not win.busy
+                    win.cancel_pending()
+                    resume_capture();result("thread/items/list",details);result("thread/turns/list",headers)
+                else:
+                    assert any(c["turn"]==active["id"] and "captured.py" in c["text"] for c in wf.board["checkpoints"])
+                    # An ordinary transcript fetch must not duplicate the summary.
+                    result("thread/turns/list",headers);result("thread/items/list",details)
+            saved=[c for c in wf.store.load()["checkpoints"] if c["turn"]==active["id"]]
+            assert len(saved)==1 and "Commands observed: 1" in saved[0]["text"] and "captured.py" in saved[0]["text"]
+            assert not win.busy and not wf.pending_task(active["id"])
+            win.cancel_pending()
+        print("PASS active capture before transcript, completion during verification and unavailable details",flush=True)
 
         def remove_recovery_fixture(board):
             board["tasks"]=[t for t in board["tasks"] if t["id"]!=task["id"]]
@@ -1448,16 +1525,44 @@ def main():
         assert rpc.calls[-1][2]["turnId"]=="tiny"
         result("thread/items/list",{"data":[{"turnId":"tiny","item":item} for item in small["items"]]})
         win.history_retry.emit("clicked")
-        reply_page("notLoaded",{"data":[header(huge),header(small)]})
+        assert rpc.calls[-1][1]=="thread/items/list" and rpc.calls[-1][2]["turnId"]=="giant"
         assert rpc.calls[-1][2]["limit"]==1
         result("thread/items/list",{"data":[{"turnId":"giant","item":huge["items"][0]}],"nextCursor":"second"})
         result("thread/items/list",{"data":[{"turnId":"giant","item":huge["items"][1]}]})
-        result("thread/items/list",{"data":[{"turnId":"tiny","item":item} for item in small["items"]]})
         assert not win.history_retry.get_visible() and names(win.buffer).count("Answer tiny")==1
         assert names(win.buffer).count("Answer giant")==1 and win.ready
         assert "Oversized turn omitted" not in names(win.buffer)
         assert names(win.buffer).index("Answer tiny")<names(win.buffer).index("Question giant")
         print("PASS lightweight history, deferred attachments, remembered size limits and explicit retry",flush=True)
+        # The omitted turn was on page two. A newer turn shifts the page
+        # boundary while offline, so replaying its old cursor would miss it.
+        win.open_thread("history-fixture")
+        result("thread/resume",{"thread":metadata})
+        recent=[history_turn("recent-"+str(i),str(i)) for i in range(12,0,-1)]
+        reply_page("notLoaded",{"data":recent,"nextCursor":"page-two"})
+        win.load_history()
+        win.history_limits.remember(win.thread_id,huge["id"],0)
+        reply_page("notLoaded",{"data":[header(huge)]})
+        assert win.history_retry.get_visible() and not win.history.available
+        win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True
+        win.recover_session();result("thread/resume",{"thread":metadata})
+        reply_page("notLoaded",{"data":[history_turn("recent-13","13")]+recent[:-1],"nextCursor":"shifted"})
+        assert win.history_retry.get_visible() and win.history_retry.get_sensitive()
+        assert names(win.buffer).count("Oversized turn omitted")==1
+        win.history_retry.emit("clicked")
+        assert rpc.calls[-1][1]=="thread/items/list" and rpc.calls[-1][2]["turnId"]=="giant"
+        result("thread/items/list",{"data":[{"turnId":"wrong","item":huge["items"][0]}]})
+        assert win.history_retry.get_visible() and win.history.cursor=="shifted" and "Question giant" not in names(win.buffer)
+        win.history_retry.emit("clicked")
+        result("thread/items/list",{"data":[{"turnId":"giant","item":huge["items"][0]}],"nextCursor":"next"})
+        result("thread/items/list",{"data":[{"turnId":"giant","item":huge["items"][1]}]})
+        assert not win.history_retry.get_visible() and win.history.cursor=="shifted"
+        assert names(win.buffer).index("Question giant")<names(win.buffer).index("Answer 1")<names(win.buffer).index("Answer 13")
+        win.load_history()
+        assert rpc.calls[-1][2]["cursor"]=="shifted"
+        reply_page("notLoaded",{"data":[recent[-1],huge]})
+        assert names(win.buffer).count("Answer giant")==1 and "Oversized turn omitted" not in names(win.buffer)
+        print("PASS exact omitted turn on page two after reconnect, shifted cursor and wrong reply",flush=True)
         # Stale responses from a different thread must not touch the current transcript.
         win.open_thread("history-fixture")
         result("thread/resume",{"thread":metadata,"turnsBackwardsCursor":"latest-anchor"})

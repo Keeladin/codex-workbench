@@ -214,6 +214,8 @@ def checkpoint(task, workspace, thread, turn="", phase="manual", model=None):
              task["notes"] or "(No notes supplied.)"]
     if model is not None and model.context == (workspace, thread) and model.turn_id == turn:
         lines += ["", "## Observed activity"]
+        if model.summary_partial:
+            lines.append("Partial activity summary. Some commands or file changes may be missing.")
         for step, status in model.plan[:24]:
             lines.append(f"- [{status}] {str(step)[:300]}")
         counts = model.command_counts()
@@ -225,7 +227,11 @@ def checkpoint(task, workspace, thread, turn="", phase="manual", model=None):
             except (ValueError, TypeError):
                 continue
         if paths:
-            lines += ["Reported file changes (not independently verified):"] + ["- " + p[:300] for p in sorted(set(paths))[:40]]
+            paths=sorted(set(paths))
+            lines.append("Reported file changes (not independently verified):")
+            if len(paths)>40 or any(len(p)>300 for p in paths):
+                lines.append(f"Partial file list. Showing up to 40 of {len(paths)} paths, each limited to 300 characters.")
+            lines.extend("- " + (p if len(p)<=300 else p[:299]+"…") for p in paths[:40])
         observation = model.current
         if observation and observation.available:
             timing="Post-turn Git observation" if model.final_snapshot_done else "Latest Git observation (may precede completion)"
@@ -240,7 +246,11 @@ def checkpoint(task, workspace, thread, turn="", phase="manual", model=None):
               "- Verify relevant tests and incomplete plan items; do not treat this checkpoint as proof of success.",
               "- Ask before changing task scope or permissions.", "",
               "This is a checkpoint for review, not authorization to execute or modify files."]
-    return record(title=task["title"], task=task["id"], thread=thread or "", turn=turn or "", text="\n".join(lines)[:20000])
+    text="\n".join(lines)
+    if len(text)>20000:
+        notice="\n\n[Partial handover. Text truncated at the checkpoint size limit.]"
+        text=text[:20000-len(notice)]+notice
+    return record(title=task["title"], task=task["id"], thread=thread or "", turn=turn or "", text=text)
 
 
 def add_checkpoint(board, entry):

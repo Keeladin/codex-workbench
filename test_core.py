@@ -146,6 +146,74 @@ class ItemHistoryTests(unittest.TestCase):
             request_turn_page(lambda method,p,done,fail:done(next(replies)),self.params,lambda:True,self.fail,errors.append)
             self.assertEqual(errors,["history"])
 
+    def walk_transcript(self,counts,padding=""):
+        """Model asynchronous replies and server-owned opaque cursor boundaries."""
+        from session_history import request_turn_page,page_messages,MAX_ITEM_PAGES
+        headers=[dict(self.header,id=str(i)) for i in range(len(counts))]
+        positions={None:0,**{f"after-{i}":i for i in range(1,len(counts))}}
+        seen=set();sizes=[];omitted=[];messages=[]
+        params=self.params.copy()
+        while True:
+            cursor=params.get("cursor")
+            self.assertNotIn(cursor,seen)
+            seen.add(cursor)
+            pending=[];pages=[];reads=set()
+            def request(method,p,done,failed):
+                self.assertEqual(p["threadId"],"thread")
+                pending.append((method,p,done))
+            request_turn_page(request,params,lambda:True,pages.append,self.fail,transcript=True)
+            while pending:
+                method,p,done=pending.pop()
+                if method=="thread/turns/list":
+                    self.assertEqual(p.get("cursor"),cursor)
+                    start=positions[cursor];end=start+p["limit"]
+                    after=f"after-{end}" if end<len(headers) else None
+                    done({"data":headers[start:end],"nextCursor":after})
+                else:
+                    turn=p["turnId"];start=int(p.get("cursor",0))
+                    self.assertNotIn((turn,start),reads)
+                    reads.add((turn,start))
+                    self.assertLessEqual(len(reads),MAX_ITEM_PAGES)
+                    total=counts[int(turn)];end=min(total,start+p["limit"])
+                    rows=[{"turnId":turn,"item":{"id":str(i),"type":"agentMessage",
+                           "text":f"{turn}.{i} "+padding}} for i in range(start,end)]
+                    done({"data":rows,"nextCursor":str(end) if end<total else None})
+            self.assertEqual(len(pages),1)
+            page=pages[0];sizes.append(len(page["data"]))
+            omitted.extend(page["omitted"])
+            messages[:0]=[text.partition(" ")[0] for _,_,text in page_messages(page["data"])]
+            if not page.get("nextCursor"):break
+            params["cursor"]=page["nextCursor"]
+        self.assertEqual(messages,[f"{t}.{i}" for t in reversed(range(len(counts)))
+                                   if str(t) not in omitted for i in range(counts[t])])
+        return sizes,omitted
+
+    def test_2288_messages_cross_the_request_budget_in_order(self):
+        self.assertEqual(self.walk_transcript([176]*13),([6,7],[]))
+
+    def test_transcript_byte_budget_preserves_whole_turns_and_older_cursor(self):
+        self.assertEqual(self.walk_transcript([1]*12,"x"*2250000),([6,6],[]))
+
+    def test_individual_turn_budget_omits_partial_items_and_keeps_neighbors(self):
+        for huge,padding in ((2049,""),(56,"x"*450000)):
+            with self.subTest(count=huge):
+                self.assertEqual(self.walk_transcript([1,huge,1],padding),([1,1,1],["1"]))
+
+    def test_smaller_page_requires_a_matching_scope_revision_and_cursor(self):
+        from session_history import request_turn_page
+        from unittest.mock import patch
+        first={"data":[self.header,dict(self.header,id="other")],"nextCursor":"past","itemsRevision":"r"}
+        prefix=dict(first,data=[self.header],nextCursor="boundary")
+        for bad in (dict(prefix,threadId="foreign"),dict(prefix,data=[dict(self.header,id="different")]),
+                    dict(prefix,itemsRevision="s"),dict(prefix,data=[dict(self.header,status="failed")]),
+                    dict(prefix,nextCursor=None),dict(prefix,nextCursor="past"),dict(prefix,nextCursor="start")):
+            replies=iter((first,{"data":[self.row]},bad))
+            errors=[]
+            with patch("session_history.MAX_ITEM_PAGES",1):
+                request_turn_page(lambda method,p,done,fail:done(next(replies)),dict(self.params,cursor="start"),
+                                  lambda:True,self.fail,errors.append,transcript=True)
+            self.assertEqual(errors,["history"])
+
     def test_history_item_limits_preserve_atomic_delivery(self):
         from session_history import request_turn_page
         from unittest.mock import patch
@@ -237,6 +305,34 @@ Options:
         pager.accept(page,b,{"data":[],"nextCursor":"next"})
         cycle=pager.begin(b);pager.accept(cycle,b,{"data":[],"nextCursor":"next"})
         self.assertFalse(pager.available);self.assertIn("Repeated",pager.error)
+
+    def test_omission_retries_follow_identity_across_reconnect_and_switch(self):
+        from session_history import HistoryPager
+        pager=HistoryPager()
+        a=("/fixture","a");b=("/fixture","b")
+        first,second=({"id":name,"status":"completed"} for name in ("one","two"))
+        pager.prepare(a)
+        pager.accept(pager.begin(a),a,{"data":[first,second],"omitted":["one","two"]})
+        self.assertFalse(pager.available)
+        old=pager.retry_details(a)
+        self.assertEqual(old.detail,("one","completed"))
+        pager.cancel()
+        pager.prepare(a,catchup=True)
+        pager.accept(pager.begin(a),a,{"data":[{"id":"new"}],"nextCursor":"newer-boundary"})
+        self.assertFalse(pager.accept(old,a,{"data":[first]}))
+        token=pager.retry_details(a)
+        with self.assertRaises(ValueError):pager.accept(token,a,{"data":[second]})
+        pager.fail(token,a,"offline")
+        retry=pager.retry_details(a)
+        self.assertEqual(retry.detail,("two","completed"))
+        pager.accept(retry,a,{"data":[second]})
+        self.assertEqual(pager.cursor,"newer-boundary")
+        self.assertEqual(set(pager.omitted),{"one"})
+        last=pager.retry_details(a)
+        pager.prepare(b,catchup=True)
+        self.assertFalse(pager.accept(last,b,{"data":[first]}))
+        self.assertFalse(pager.omitted)
+        self.assertIsNone(pager.retry_details(b))
 
     def test_saved_history_message_order_and_incomplete_stream(self):
         from session_history import page_messages

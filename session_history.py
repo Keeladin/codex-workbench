@@ -46,7 +46,7 @@ class HistoryLimits:
             except (OSError,ValueError):self.path=None
 
 
-def request_turn_page(request,params,current,done,failed,*,transcript=False,limits=None,retry=False):
+def request_turn_page(request,params,current,done,failed,*,transcript=False,limits=None,detail=None):
     """Load a logical turn page without one unbounded reply of saved tool output.
 
     For supervision, only the head and any running turn need item details.
@@ -68,13 +68,17 @@ def request_turn_page(request,params,current,done,failed,*,transcript=False,limi
             failed("limit");return False
         return True
 
-    def read_headers(result):
-        if not valid():return
-        try:turns,cursor,_=validated_page(result,thread,params["limit"])
-        except ValueError:failed("history");return
+    def checked_headers(result,limit):
+        turns,cursor,_=validated_page(result,thread,limit)
         if any(t.get("itemsView") not in (None,"full","notLoaded") or
                (t.get("itemsView")=="notLoaded" and t.get("items")) for t in turns):
-            failed("history");return
+            raise ValueError("Invalid history headers")
+        return turns,cursor
+
+    def read_headers(result):
+        if not valid():return
+        try:turns,cursor=checked_headers(result,params["limit"])
+        except ValueError:failed("history");return
         # Inline items from servers that already supplied them need no fetch.
         page=[dict(t) for t in turns]
         targets=[t for i,t in enumerate(page) if t.get("itemsView")=="notLoaded"
@@ -91,6 +95,41 @@ def request_turn_page(request,params,current,done,failed,*,transcript=False,limi
                     or cursor!=next_cursor or latest.get("itemsRevision")!=result.get("itemsRevision")):
                 failed("history");return
             done({**result,"data":page})
+
+        def shrink_before(turn):
+            # Only a transcript may shorten a page. Supervision requires
+            # complete evidence and must never use a partially loaded turn.
+            if not transcript:
+                failed("limit");return
+            complete=page.index(turn)
+            size=params["limit"]
+            while size>max(1,complete):
+                size//=2
+            prefix=page[:size]
+            if not complete:
+                # Even this turn alone exceeded the budget. Its header is
+                # enough for a placeholder and an explicit exact-turn retry.
+                prefix=[dict(turn,items=[],itemsView="notLoaded")]
+                omitted.append(turn["id"])
+            ids={t["id"] for t in prefix}
+            def publish(source):
+                done({**source,"data":prefix,"omitted":[i for i in omitted if i in ids]})
+            if len(page)==size:
+                publish(result);return
+
+            # Cursors are opaque. Ask for the smaller prefix at the original
+            # position and verify it before reusing already loaded items.
+            # Neither the deadline nor the item-read budget is restarted.
+            def narrowed(latest):
+                if not valid():return
+                try:check,after=checked_headers(latest,size)
+                except ValueError:failed("history");return
+                if (not after or after in (headers.get("cursor"),cursor)
+                        or [(t["id"],t["status"]) for t in check]!=[(t["id"],t["status"]) for t in prefix]
+                        or latest.get("itemsRevision")!=result.get("itemsRevision")):
+                    failed("history");return
+                publish(latest)
+            request("thread/turns/list",dict(headers,limit=size),narrowed,failed)
 
         def read_turn(index):
             if not valid():return
@@ -115,13 +154,13 @@ def request_turn_page(request,params,current,done,failed,*,transcript=False,limi
                 retained=start_bytes
                 omitted.append(turn["id"])
                 read_turn(index+1)
-            if not ceiling and transcript and not retry:
+            if not ceiling and transcript and detail is None:
                 omit();return
 
             def next_items(after=None):
                 nonlocal pages
                 if pages>=MAX_ITEM_PAGES:
-                    failed("limit");return
+                    shrink_before(turn);return
                 pages+=1
                 batch_params=dict(query,limit=count)
                 if after:batch_params["cursor"]=after
@@ -164,9 +203,9 @@ def request_turn_page(request,params,current,done,failed,*,transcript=False,limi
                     size=len(json.dumps(item,ensure_ascii=False).encode("utf-8"))
                     largest=max(largest,size)
                     if messages_only and item["type"] not in MESSAGE_TYPES:continue
+                    if retained+size>MAX_RETAINED_BYTES:
+                        shrink_before(turn);return
                     retained+=size
-                    if retained>MAX_RETAINED_BYTES:
-                        failed("limit");return
                     items.append(item)
                 if after:
                     # Target about 2 MiB even for a run of large messages.
@@ -178,7 +217,16 @@ def request_turn_page(request,params,current,done,failed,*,transcript=False,limi
                 read_turn(index+1)
             next_items()
         read_turn(0)
-    request("thread/turns/list",headers,read_headers,failed)
+    if detail is None:
+        request("thread/turns/list",headers,read_headers,failed)
+    else:
+        # This validated header belongs to a visible omission. Read the
+        # exact turn by ID even if fresh work has shifted every page.
+        # This path is display-only and cannot verify execution state.
+        if not transcript or "cursor" in params:
+            raise ValueError("A detail retry is scoped to a displayed turn")
+        ident,status=detail
+        read_headers({"threadId":thread,"data":[{"id":ident,"status":status,"itemsView":"notLoaded"}]})
 
 
 @dataclass(frozen=True)
@@ -188,6 +236,7 @@ class PageRequest:
     cursor: str | None
     mode: str
     serial: int
+    detail: tuple | None = None
 
 class HistoryPager:
     def __init__(self):
@@ -202,8 +251,11 @@ class HistoryPager:
 
     def prepare(self,context,cursor=None,catchup=False):
         # New snapshot after resume; a different context must not reuse old cursors.
-        known=self.loaded.copy() if catchup and self.context==context else set()
+        preserve=catchup and self.context==context
+        known=self.loaded if preserve else set()
+        omitted=self.omitted if preserve else {}
         self.reset()
+        self.omitted=omitted
         self.context=context
         self.cursor=cursor if isinstance(cursor,str) and cursor else None
         self.mode="catchup" if catchup else "initial"
@@ -216,7 +268,7 @@ class HistoryPager:
     def retry_details(self,context):
         if self.context!=context or self.pending or not self.omitted:return None
         self.serial+=1
-        token=PageRequest(self.epoch,context,next(iter(self.omitted.values())),"details",self.serial)
+        token=PageRequest(self.epoch,context,None,"details",self.serial,next(iter(self.omitted.items())))
         self.pending=token;self.error=None
         return token
 
@@ -232,6 +284,10 @@ class HistoryPager:
 
     def fail(self,token,context,message):
         if not self.current(token,context):return False
+        if token.detail:
+            ident,status=token.detail
+            self.omitted.pop(ident,None)
+            self.omitted[ident]=status  # Allow another omitted turn to be tried next.
         self.pending=None;self.error=message
         return True
 
@@ -243,8 +299,13 @@ class HistoryPager:
             raise ValueError("Invalid history page")
         if cursor is not None and (not isinstance(cursor,str) or not cursor):
             raise ValueError("Invalid history cursor")
-        for turn in turns:self.omitted.pop(turn["id"],None)
-        for ident in result.get("omitted",[]):self.omitted[ident]=token.cursor
+        if token.detail and (len(turns)!=1 or turns[0]["id"]!=token.detail[0] or cursor is not None):
+            raise ValueError("Unexpected history detail")
+        skipped=set(result.get("omitted",()))
+        for turn in turns:
+            ident=turn["id"]
+            self.omitted.pop(ident,None)
+            if ident in skipped:self.omitted[ident]=turn["status"]
         self.loaded.update(t["id"] for t in turns)
         if token.mode=="details":
             self.pending=None;self.error=None

@@ -538,6 +538,14 @@ class WorkflowPanel(Gtk.Box):
             self.retire_disputed(self.owner.thread_id,ident)
             return
         if not self.owner.session.can_checkpoint(turn,assigned=bool(task)):return
+        if (model and model.checkpoint_details_pending
+                and not (turn.get("itemsView")=="full" and isinstance(turn.get("items"),list))):
+            # Reconnected with lifecycle evidence only. Keep the original task
+            # pending until a verified read can recover the entire execution.
+            if self.retain_outcome(key[0],ident,turn["status"]):
+                self.message("Checkpoint incomplete · retry to verify saved activity.")
+            else:self.message("Could not save checkpoint status · recheck before closing.")
+            return
         self.capture.pop(key,None)
         entry=checkpoint(task,self.store.workspace,self.owner.thread_id,ident,turn["status"],model)
         def change(board):

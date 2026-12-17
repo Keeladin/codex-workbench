@@ -403,7 +403,7 @@ class Workbench(Adw.ApplicationWindow):
         self.history_button.add_css_class("flat")
         self.history_bar.append(self.history_button)
         self.history_retry=button("Retry details",lambda *_:self.load_history(retry=True),
-                                  "Retry the first omitted page one item at a time")
+                                  "Retry the next omitted turn by its exact ID")
         self.history_retry.add_css_class("flat")
         self.history_bar.append(self.history_retry)
         self.history_hint=label("","dim-label");self.history_hint.set_hexpand(True);self.history_hint.set_ellipsize(3)
@@ -1718,6 +1718,7 @@ class Workbench(Adw.ApplicationWindow):
             self.history.error or (f"{len(self.history.loaded)} saved turns loaded" if self.history.loaded else "Conversation history"))
         if self.history.omitted and not loading:
             status=f"Lightweight history · {len(self.history.omitted)} oversized turn(s) omitted"
+            if self.history.error:status+=" · last read failed"
         self.history_hint.set_text(status)
         self.history_hint.set_tooltip_text(status)
 
@@ -1740,12 +1741,12 @@ class Workbench(Adw.ApplicationWindow):
         return False
 
     def render_history(self,turns,mode):
-        self.workflow.observe_history(turns)
+        if mode!="details":self.workflow.observe_history(turns)
         if not self.history_boundary:
             self.history_boundary=self.buffer.create_mark(None,self.buffer.get_end_iter(),True)
         follow=self.following_transcript()
         viewport=None
-        if mode=="older" or (mode=="catchup" and not follow):
+        if mode in ("older","details") or (mode=="catchup" and not follow):
             rect=self.transcript.get_visible_rect()
             _,visible=self.transcript.get_iter_at_location(rect.x+1,rect.y+1)
             viewport=self.buffer.create_mark(None,visible,False)
@@ -1801,7 +1802,7 @@ class Workbench(Adw.ApplicationWindow):
         token=self.history.retry_details(context) if retry else self.history.begin(context)
         if token is None:return
         self.update_history_controls()
-        params={"threadId":self.thread_id,"limit":PAGE_SIZE,"sortDirection":"desc","itemsView":"full"}
+        params={"threadId":self.thread_id,"limit":1 if retry else PAGE_SIZE,"sortDirection":"desc","itemsView":"full"}
         if token.cursor:params["cursor"]=token.cursor
         def failed(kind):
             if self.history.fail(token,self.draft_key(),"History unavailable · retry"):
@@ -1812,15 +1813,15 @@ class Workbench(Adw.ApplicationWindow):
             if not self.history.accept(token,self.draft_key(),result):return
             if self.history.error:
                 self.update_history_controls();return
-            # Only a validated page from this exact workspace, thread and
-            # history generation can retire IDs or produce recovery checkpoints.
-            if not self.session.remember_page(token.context[1],turns):return
+            # A detail retry only replaces a visible placeholder. It cannot
+            # retire an execution, authorize controls or trigger a handover.
+            if not retry and not self.session.remember_page(token.context[1],turns):return
             self.render_history(turns,token.mode)
             if turns and turns[0]["id"] not in self.history.omitted and not retry:
                 self.observe_saved_activity(turns,token.mode)
             self.update_history_controls()
         request_turn_page(self.request,params,lambda:self.history.current(token,self.draft_key()),
-                          done,failed,transcript=True,limits=self.history_limits,retry=retry)
+                          done,failed,transcript=True,limits=self.history_limits,detail=token.detail)
 
     def log(self,message):
         buf=self.activity.get_buffer();buf.insert(buf.get_end_iter(),str(message)[:5000]+"\n")
@@ -2811,22 +2812,40 @@ class Workbench(Adw.ApplicationWindow):
                     if verified and state!="active":
                         self.workflow.observe_history(verified,verified=True)
                         self.update_controls()
+                def metadata_page(params,listed,error):
+                    # A fresh lifecycle read can confirm an idle workspace or
+                    # an exact Stop target. Never treat it as command history.
+                    def metadata(result):
+                        rows,_,_=validated_page(result,ident,params["limit"])
+                        listed({**result,"data":[dict(t,itemsView="notLoaded",items=[]) for t in rows]})
+                    self.request("thread/turns/list",dict(params,itemsView="notLoaded"),metadata,error)
+
                 def request_page(params,listed,error):
-                    capture=bool(guards and status=="idle" and not params.get("cursor"))
+                    # A resumed task can finish before the transcript loads.
+                    # Hydrate its activity as part of verifying the active turn.
+                    capture=bool(guards and status in ("active","idle") and not params.get("cursor"))
                     if not capture and not mixed and not self.session.awaiting_history and not need_file_history():
                         params["itemsView"]="notLoaded"
+                    reading_items=False
+                    def fetch(method,query,received,rejected):
+                        nonlocal reading_items
+                        reading_items=method=="thread/items/list"
+                        self.request(method,query,received,rejected)
                     def detail_failed(kind):
-                        # A failed item fetch cannot establish that the thread
-                        # is idle. Recheck lifecycle separately, without allowing
-                        # those headers to finalize any task.
                         if not current():return
-                        if capture and kind in ("rpc","timeout","oversized","limit","delivery"):
-                            def metadata(result):
-                                rows,_,_=validated_page(result,ident,params["limit"])
-                                listed({**result,"data":[dict(t,itemsView="notLoaded",items=[]) for t in rows]})
-                            self.request("thread/turns/list",dict(params,itemsView="notLoaded"),metadata,error)
-                        else:error(kind)
-                    request_turn_page(self.request,params,current,listed,detail_failed,
+                        if (capture and kind=="history" and any(e.get("method")=="turn/completed"
+                                and ((e.get("params") or {}).get("turn") or {}).get("id") in guards
+                                for e in events[round_start:])):
+                            # The active turn may have finished between the two headers.
+                            retry();return
+                        if (not capture or (status=="active" and not reading_items)
+                                or kind not in ("rpc","timeout","oversized","limit","delivery")):
+                            error(kind);return
+                        # The detail call can time out after this round's deadline.
+                        # Start a separate bounded round at the head. Reuse all
+                        # lifecycle guards, never the expired callback or its pages.
+                        inspect_turn_history(ident,metadata_page,current,classify,commit,retry,incomplete,self.set_status)
+                    request_turn_page(fetch,params,current,listed,detail_failed,
                                       limits=getattr(self,"history_limits",None))
                 inspect_turn_history(ident,request_page,current,classify,commit,retry,incomplete,self.set_status)
             self.request("thread/resume",{"threadId":ident,"excludeTurns":True},resumed,failed)
@@ -2839,6 +2858,7 @@ class Workbench(Adw.ApplicationWindow):
             self.active_sandbox_mode,self.active_approval_policy=actual
             if self.turn_id in self.session.excluded_turns:
                 self.active_sandbox_mode="unknown";self.active_approval_policy="never"
+            current=None
             if not self.session.busy:self.clear_turn_reviews()
             elif self.turn_id:
                 self.prune_turn_requests()
@@ -2866,6 +2886,10 @@ class Workbench(Adw.ApplicationWindow):
                 turns=list(reversed(thread["turns"]))
                 self.render_history(turns,"catchup" if preserve else "initial")
                 self.observe_saved_activity(turns,"catchup" if preserve else "initial")
+                if self.turn_id and self.workflow.pending_task(self.turn_id):
+                    model=self.agent_activity
+                    if model and model.turn_id==self.turn_id:
+                        model.checkpoint_details_pending=(current or {}).get("itemsView") in ("notLoaded","summary")
             if recover and self.pending_submission:
                 self.say("Workbench","A previous prompt had uncertain delivery. Its draft was preserved; check this conversation before sending it again. Workbench did not retry.")
                 self.pending_submission=None

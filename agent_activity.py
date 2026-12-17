@@ -7,6 +7,11 @@ import shlex
 import time
 
 MAX_ITEMS = 200
+# Evicted command and file operations keep only deduplication IDs, totals
+# and bounded path spellings. Never retain their arguments, output or diffs.
+MAX_SUMMARY_IDS = 8192
+MAX_SUMMARY_PATHS = 2048
+MAX_SUMMARY_CHARS = 256 * 1024
 MAX_OUTPUT = 24_000
 MAX_PATCH = 80_000
 MAX_DIFF = 300_000
@@ -122,6 +127,11 @@ class TurnActivity:
         self.completed_at=None
         self.operations={}
         self.omitted=0
+        self._retired=set()
+        self._retired_counts=(0,0,0)
+        self._retired_paths={}
+        self._path_chars=0
+        self.summary_partial=False
         self.plan=[]
         self.plan_explanation=""
         self.plan_text=""
@@ -135,6 +145,7 @@ class TurnActivity:
         self.final_snapshot_pending=False
         self.final_snapshot_done=False
         self.final_checkpoint=None
+        self.checkpoint_details_pending=False
         self.last_snapshot_request=0
         self.observed=observed
         self.revision=0
@@ -168,8 +179,39 @@ class TurnActivity:
             return max(0,time.time()-self.started_at)
         return max(0,time.monotonic()-self.received)
 
+    @staticmethod
+    def _counts(op):
+        passed=op.status=="completed" and op.exit_code==0
+        failed=op.status in ("failed","declined") or (op.exit_code is not None and op.exit_code!=0)
+        return 1,int(passed),int(failed)
+
+    def _paths(self,op):
+        for patch in op.patches:
+            for path in (patch.path,patch.move_path):
+                normalized=relative_path(self.context[0],path)
+                if normalized:yield normalized
+
+    def _retire(self,op):
+        """Fold a terminal row into the turn summary exactly once."""
+        if op.kind not in ("commandExecution","fileChange") or op.ident in self._retired:return
+        if len(self._retired)>=MAX_SUMMARY_IDS or len(op.ident)>512:
+            self.summary_partial=True
+            return
+        self._retired.add(op.ident)
+        if op.kind=="commandExecution":
+            self._retired_counts=tuple(a+b for a,b in zip(self._retired_counts,self._counts(op)))
+            return
+        for path in self._paths(op):
+            if path not in self._retired_paths:
+                if (len(self._retired_paths)>=MAX_SUMMARY_PATHS or
+                        self._path_chars+len(path)>MAX_SUMMARY_CHARS):
+                    self.summary_partial=True
+                    continue
+                self._path_chars+=len(path)
+            self._retired_paths[path]=self._retired_paths.get(path,False) or op.status=="completed"
+
     def _operation(self,ident,kind):
-        if not isinstance(ident,str) or not ident or kind not in KINDS:return None
+        if not isinstance(ident,str) or not ident or kind not in KINDS or ident in self._retired:return None
         op=self.operations.get(ident)
         if op:return op if op.kind==kind else None
         if len(self.operations)>=MAX_ITEMS:
@@ -177,7 +219,7 @@ class TurnActivity:
             old=next((k for k,v in self.operations.items() if v.status in TERMINAL),None)
             if old is None:
                 self.omitted+=1;self.changed();return None
-            self.operations.pop(old);self.omitted+=1
+            self._retire(self.operations.pop(old));self.omitted+=1
         op=Operation(ident,kind)
         self.operations[ident]=op
         return op
@@ -188,6 +230,7 @@ class TurnActivity:
         for entry in changes:
             if not isinstance(entry,dict) or not isinstance(entry.get("path"),str):continue
             if len(result)>=80:
+                self.summary_partial=True
                 cut=True;break
             kind=entry.get("kind")
             kind=kind if isinstance(kind,dict) else {"type":str(kind or "update")}
@@ -213,7 +256,15 @@ class TurnActivity:
         ident=item.get("id")
         old=self.operations.get(ident)
         op=self._operation(ident,kind)
-        if op is None:return
+        if op is None:
+            if (kind not in ("commandExecution","fileChange") or not isinstance(ident,str)
+                    or not ident or ident in self._retired or old):return
+            # All visible rows may still be running. A completed item can
+            # contribute to the handover without ever appearing in the UI.
+            if not completed and item.get("status") not in TERMINAL:
+                self.summary_partial=True
+                return
+            op=Operation(ident,kind)
         if not live and old and old.live and not (completed and old.status not in TERMINAL):return # only terminal evidence may supplement an unfinished live item
         if old and old.status in TERMINAL and not completed:return
         op.live=op.live or live
@@ -241,6 +292,7 @@ class TurnActivity:
         elif kind=="imageView":op.name=clean(item.get("path"),400) or "Image inspection"
         elif kind=="plan" and isinstance(item.get("text"),str):
             self.plan_text,self.plan_truncated=bounded(item["text"],MAX_PATCH)
+        if ident not in self.operations:self._retire(op)
         self.changed()
 
     def event(self,method,params):
@@ -292,17 +344,15 @@ class TurnActivity:
                 if finished and op and op.status=="inProgress":op.status="uncertain";self.changed()
 
     def reported_paths(self,completed_only=False):
-        paths=set()
+        paths={path for path,completed in self._retired_paths.items() if completed or not completed_only}
         for op in self.operations.values():
             if op.kind!="fileChange" or (completed_only and op.status!="completed"):continue
-            for patch in op.patches:
-                for path in (patch.path,patch.move_path):
-                    normalized=relative_path(self.context[0],path)
-                    if normalized:paths.add(normalized)
+            paths.update(self._paths(op))
         return paths
 
     def command_counts(self):
-        commands=[op for op in self.operations.values() if op.kind=="commandExecution"]
-        passed=sum(op.status=="completed" and op.exit_code==0 for op in commands)
-        failed=sum(op.status in ("failed","declined") or (op.exit_code is not None and op.exit_code!=0) for op in commands)
-        return len(commands),passed,failed
+        counts=list(self._retired_counts)
+        for op in self.operations.values():
+            if op.kind=="commandExecution":
+                for i,n in enumerate(self._counts(op)):counts[i]+=n
+        return tuple(counts)

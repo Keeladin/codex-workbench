@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.14 — 2026-12-17
+
+- Reduce the number of turns per page when history reaches the request or memory limit. Use a verified cursor for older messages and mark single turns that exceed the budget.
+- Keep Retry details available across same-session reconnects and retrieve the exact omitted turn when new messages shift the page boundaries.
+- Load activity for a resumed assignment before saving a handover. Give the fallback lifecycle check its own deadline after an item timeout and leave incomplete checkpoints available for retry.
+- Preserve command totals and reported paths beyond the 200 visible operations. Flag incomplete summaries and truncated handovers.
+
 ## 1.0.13 — 2026-12-17
 
 - Adapt saved history requests to observed item sizes. Defer images and eligible tool output. Retry a rejected item page at the same cursor with smaller batches while keeping the 8 MiB reply limit.

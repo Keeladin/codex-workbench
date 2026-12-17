@@ -7,11 +7,13 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 import zlib
 import struct
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from backend import locate_codex
+from release_info import VERSION
 from rpc_protocol import HistoryOverflow
 from session_controller import SessionController,archived_resume_error
 
@@ -229,9 +231,33 @@ stream_max_retries = 0
                 assert final["payload"]["type"]=="turn_aborted"
                 template=next(r for r in rows if r["payload"].get("type")=="item_completed")
                 base=rows
-                for scenario in ("concentrated","image","single"):
+                def large_conversation(turn_count,item_count,padding):
+                    # Reuse only the synthetic session and lifecycle envelopes.
+                    started=next(row for row in base if row["payload"].get("type")=="task_started")
+                    context=next(row for row in base if row["type"]=="turn_context")
+                    history=[base[0]]
+                    expected=[]
+                    for number in range(turn_count):
+                        target=str(uuid.uuid4())
+                        def add(row):
+                            cloned=json.loads(json.dumps(row).replace(turn["id"],target))
+                            history.append(dict(cloned,ordinal=len(history)))
+                        add(started);add(context)
+                        for n in range(item_count):
+                            text=f"sample-{number}-{n} "+"x"*padding
+                            expected.append(text)
+                            item={"type":"UserMessage","id":f"message-{number}-{n}",
+                                  "content":[{"type":"text","text":text,"text_elements":[]}]}
+                            add(dict(template,payload=dict(template["payload"],item=item)))
+                        add(final)
+                    return history,expected
+
+                budgets={"many":(13,176,0),"bytes":(12,1,2_250_000)}
+                for scenario in ("concentrated","image","single",*budgets):
                     rows=base.copy()
-                    if scenario=="concentrated":
+                    if scenario in budgets:
+                        rows,expected=large_conversation(*budgets[scenario])
+                    elif scenario=="concentrated":
                         for n in range(22):
                             text=f"sample-{n} "+("x"*450000 if n<20 else "end")
                             item={"type":"UserMessage","id":f"turn-message-{n}","content":[{"type":"text","text":text,"text_elements":[]}]}
@@ -246,7 +272,7 @@ stream_max_retries = 0
                             content=[{"type":"text","text":"x"*(9*1024*1024),"text_elements":[]}]
                         item={"type":"UserMessage","id":"large-item","content":content}
                         rows.append(dict(template,ordinal=len(rows),payload=dict(template["payload"],item=item)))
-                    rows.append(dict(final,ordinal=len(rows)))
+                    if scenario not in budgets:rows.append(dict(final,ordinal=len(rows)))
                     probe=root/scenario;probe.mkdir()
                     path=probe/src.relative_to(codex_home);path.parent.mkdir(parents=True)
                     path.write_text("".join(json.dumps(r)+"\n" for r in rows))
@@ -255,9 +281,36 @@ stream_max_retries = 0
                     notifications_before=notifications;notifications=[]
                     rpc=Rpc(executable,messages.put,lambda:None,project,env=dict(env,CODEX_HOME=str(probe)),stderr=stderr)
                     try:
-                        request("initialize",{"clientInfo":{"name":"offline","version":"1.0.13"},"capabilities":{"experimentalApi":True}})
+                        request("initialize",{"clientInfo":{"name":"offline","version":VERSION},"capabilities":{"experimentalApi":True}})
                         rpc.notify("initialized")
                         request("thread/resume",{"threadId":ident,"excludeTurns":True})
+                        if scenario in budgets:
+                            from session_history import page_messages,MAX_ITEM_PAGES
+                            params=dict(threadId=ident,itemsView="full",limit=12,sortDirection="desc")
+                            loaded=[];sizes=[]
+                            # Dispatch callbacks iteratively, as the desktop event loop does.
+                            for _ in range(15):
+                                pending=[];pages=[];failures=[];reads=[]
+                                request_turn_page(lambda *args:pending.append(args),params,
+                                                  lambda:True,pages.append,failures.append,transcript=True)
+                                while pending:history_request(*pending.pop())
+                                assert len(pages)==1 and not failures
+                                assert reads.count("thread/items/list")<=MAX_ITEM_PAGES
+                                page=pages[0];sizes.append(len(page["data"]))
+                                loaded[:0]=[text for _,_,text in page_messages(page["data"])]
+                                if not page.get("nextCursor"):break
+                                params["cursor"]=page["nextCursor"]
+                            assert loaded==expected and sizes==([6,7] if scenario=="many" else [6,6])
+                            oldest=page["data"][-1]
+                            pending=[];pages=[];reads=[]
+                            request_turn_page(lambda *args:pending.append(args),dict(threadId=ident,itemsView="full",limit=1),
+                                              lambda:True,pages.append,failures.append,transcript=True,
+                                              detail=(oldest["id"],oldest["status"]))
+                            while pending:history_request(*pending.pop())
+                            assert not failures and set(reads)=={"thread/items/list"}
+                            assert [text for _,_,text in page_messages(pages[0]["data"])]==expected[:budgets[scenario][1]]
+                            print("PASS adaptive CLI history",scenario,len(loaded),"messages, exact retry",flush=True)
+                            continue
                         if scenario=="concentrated":
                             oversized=rpc.request("thread/items/list",{"threadId":ident,"turnId":turn["id"],"limit":24,"sortDirection":"asc"})
                             while True:

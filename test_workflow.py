@@ -206,6 +206,72 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn("Check fixtures",wrong["text"])
             self.assertIn("task-only",wrong["text"])
 
+    def test_checkpoint_evidence_outlives_visible_rows(self):
+        from agent_activity import MAX_ITEMS
+        workspace="/fixture"
+        task=record(title="Long turn",notes="",status="In progress",thread="thread")
+        for size in (200,201,202,2288):
+            for live in (False,True):
+                with self.subTest(size=size,live=live):
+                    model=TurnActivity((workspace,"thread"))
+                    model.bind(dict(id="turn"),"running")
+                    items=[dict(id="error",type="commandExecution",status="failed",exitCode=1),
+                           dict(id="file",type="fileChange",status="completed",
+                                changes=[dict(path="old.py",kind=dict(type="update",move_path="new.py"))]),
+                           dict(id="ok",type="commandExecution",status="completed",exitCode=0),
+                           dict(id="proposal",type="fileChange",status="declined",changes=[dict(path="declined.py")])]
+                    items.extend(dict(id=str(i),type="mcpToolCall",status="completed") for i in range(size-len(items)))
+                    turn=dict(id="turn",status="completed",items=items)
+                    if live:
+                        for item in items:
+                            model.event("item/completed",dict(threadId="thread",turnId="turn",item=item))
+                    else:model.hydrate_items(turn)
+                    model.bind(turn)
+                    for _ in range(2):
+                        self.assertEqual(len(model.operations),MAX_ITEMS)
+                        self.assertEqual(model.command_counts(),(2,1,1))
+                        self.assertEqual(model.reported_paths(True),{"/fixture/old.py","/fixture/new.py"})
+                        self.assertIn("/fixture/declined.py",model.reported_paths())
+                        text=checkpoint(task,workspace,"thread","turn","completed",model)["text"]
+                        self.assertIn("Commands observed: 2 · exit-zero: 1 · failed: 1",text)
+                        self.assertIn("new.py",text)
+                        self.assertNotIn("declined.py",text)
+                        self.assertNotIn("Partial",text)
+                        model.hydrate_items(turn)
+                        model.event("item/commandExecution/outputDelta",dict(threadId="thread",turnId="turn",itemId="error",delta="late"))
+
+    def test_checkpoint_partial_limits_are_visible(self):
+        from unittest.mock import patch
+        from agent_activity import MAX_ITEMS
+        model=TurnActivity(("/fixture","thread"))
+        model.bind(dict(id="turn"),"running")
+        task=record(title="Limited",notes="",status="In progress",thread="thread")
+        def text():return checkpoint(task,"/fixture","thread","turn","completed",model)["text"]
+        model.item(dict(id="files",type="fileChange",status="completed",
+                        changes=[dict(path="file"+str(n)) for n in range(41)]),True)
+        self.assertIn("Partial file list",text())
+        with patch("agent_activity.MAX_SUMMARY_IDS",2),patch("agent_activity.MAX_SUMMARY_PATHS",3):
+            for i in range(MAX_ITEMS+5):
+                model.item(dict(id=str(i),type="commandExecution",status="completed",exitCode=0),True)
+            self.assertEqual(len(model.operations),MAX_ITEMS)
+            self.assertEqual(len(model._retired),2)
+            self.assertEqual(len(model.reported_paths(True)),3)
+            self.assertIn("Partial activity summary",text())
+        task["notes"]="x"*20010
+        self.assertEqual(len(text()),20000)
+        self.assertIn("Partial handover",text())
+
+    def test_checkpoint_with_all_visible_operations_still_running(self):
+        from agent_activity import MAX_ITEMS
+        model=TurnActivity(("/fixture","thread"))
+        model.bind(dict(id="turn"),"running")
+        for i in range(MAX_ITEMS):
+            model.item(dict(id=str(i),type="mcpToolCall",status="inProgress"))
+        for _ in range(2):
+            model.item(dict(id="last",type="commandExecution",status="failed",exitCode=1),True)
+        self.assertEqual(len(model.operations),MAX_ITEMS)
+        self.assertEqual(model.command_counts(),(1,0,1))
+
     def test_final_checkpoint_update_exact_identity_and_no_recreation(self):
         from workflow_model import refresh_checkpoint
         with tempfile.TemporaryDirectory() as d:
