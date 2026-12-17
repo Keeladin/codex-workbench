@@ -32,13 +32,14 @@ from inspector_views import FileExplorer, GitInspector
 from terminal_panel import TerminalPanel
 from chat_markdown import configure_markdown, insert_markdown, refresh_markdown_palette
 from inspector_views import refresh_diff_palette
-from preferences_model import PreferencesStore, defaults as preference_defaults, resolve_model, SHORTCUTS
+from preferences_model import PreferencesStore, defaults as preference_defaults, resolve_model, SHORTCUTS, TEXT_SCALES
+from qol_ui import accessible, name_controls, icon_button, ConversationFind, ActionPalette
 from settings_ui import SettingsWindow, shortcut_label
 from diagnostics_model import token_usage
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 APP_ID = "za.co.jacomvp.CodexWorkbench"
 ICON_NAME = "codex-workbench"
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
@@ -110,7 +111,9 @@ def box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=0):
 def button(text, callback, tooltip=None, icon=None):
     w = Gtk.Button(label=text) if not icon else Gtk.Button(icon_name=icon)
     w.connect("clicked", callback)
-    if tooltip: w.set_tooltip_text(tooltip)
+    if tooltip:
+        w.set_tooltip_text(tooltip)
+        if icon:accessible(w,tooltip)
     return w
 
 def scroll(child):
@@ -137,6 +140,7 @@ class Workbench(Adw.ApplicationWindow):
             self.preferences=preference_defaults()
             self.preferences_error="Preferences could not be read. Existing file preserved; restore defaults explicitly."
         self.settings_window=None;self.last_transport_health=None;self.foreground_usage=None
+        self.palette=None;self.a11y_css=None;self.motion_override=False;self.a11y_signature=None
         self.apply_theme()
         theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
         assets = str(Path(__file__).resolve().parent / "assets")
@@ -186,6 +190,7 @@ class Workbench(Adw.ApplicationWindow):
         self.session_data = []
         self.session_generation=0;self.session_cursor=None
         self.build()
+        self.apply_accessibility()
         self.connect("close-request", self.quit_client)
         self.load_projects()
         self.refresh_reference()
@@ -268,6 +273,7 @@ class Workbench(Adw.ApplicationWindow):
         head.pack_end(self.notifications_btn)
         self.preferences_btn=button("",lambda *_:self.open_preferences(),"Open Settings (Ctrl+,)","preferences-system-symbolic")
         self.preferences_btn.add_css_class("flat");head.pack_end(self.preferences_btn)
+        self.palette_btn=icon_button("system-search-symbolic","Quick actions (Ctrl+Shift+P)",lambda *_:self.open_palette());head.pack_end(self.palette_btn)
         head.pack_end(button("", self.open_docs, "Official Codex commands", "help-browser-symbolic"))
         self.right_toggle=Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic")
         self.right_toggle.set_tooltip_text("Toggle inspector drawer (Ctrl+Shift+B)")
@@ -331,13 +337,23 @@ class Workbench(Adw.ApplicationWindow):
         self.left_drawer.set_content(self.right_drawer)
         center=box(margin=16);center.set_hexpand(True)
         self.right_drawer.set_content(center)
-        self.project_title=label("Workspace","heading");center.append(self.project_title)
+        project_header=box(Gtk.Orientation.HORIZONTAL,spacing=3)
+        self.project_title=label("Workspace","heading");self.project_title.set_hexpand(True);self.project_title.set_ellipsize(3);project_header.append(self.project_title)
+        self.find_btn=icon_button("edit-find-symbolic","Find in conversation (Ctrl+Shift+F)",lambda *_:self.find_conversation());project_header.append(self.find_btn)
+        self.follow_btn=Gtk.ToggleButton(icon_name="media-playback-pause-symbolic",active=self.preferences["follow_responses"])
+        self.follow_btn.add_css_class("flat");project_header.append(self.follow_btn)
+        self.follow_btn.connect("toggled",self.follow_changed)
+        self.latest_btn=icon_button("go-bottom-symbolic","Jump to latest message (Ctrl+Shift+J)",lambda *_:self.jump_latest());project_header.append(self.latest_btn)
+        center.append(project_header)
         self.project_path=label(str(HOME),"dim-label",True);center.append(self.project_path)
-        self.transcript=Gtk.TextView(editable=False,cursor_visible=False,wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.transcript=Gtk.TextView(editable=False,cursor_visible=True,wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        accessible(self.transcript,"Conversation transcript","Read-only loaded messages. Use keyboard selection and copy, or find text.")
         self.transcript.add_css_class("transcript")
+        find_keys=Gtk.EventControllerKey.new();find_keys.connect("key-pressed",self.find_key);self.transcript.add_controller(find_keys)
         self.transcript.set_top_margin(10);self.transcript.set_bottom_margin(10)
         self.transcript.set_left_margin(14);self.transcript.set_right_margin(14)
         self.buffer=self.transcript.get_buffer()
+        self.transcript_end_mark=self.buffer.create_mark("workbench-end",self.buffer.get_end_iter(),False)
         self.buffer.create_tag("speaker",weight=700)
         self.buffer.create_tag("dim",foreground="#8b98a8")
         configure_markdown(self.buffer)
@@ -348,11 +364,13 @@ class Workbench(Adw.ApplicationWindow):
         self.history_hint=label("","dim-label");self.history_hint.set_hexpand(True);self.history_hint.set_ellipsize(3)
         self.history_bar.append(self.history_hint);center.append(self.history_bar)
         self.history_bar.set_visible(False)
+        self.find=ConversationFind(self);center.append(self.find)
         self.transcript_scroll=scroll(self.transcript);center.append(self.transcript_scroll)
         self.composer=box(margin=6,spacing=4);self.composer.add_css_class("message-composer")
         composer=self.composer
         # Compact, growing input: the message takes priority over controls.
-        self.prompt=Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.prompt=Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR,accepts_tab=False)
+        accessible(self.prompt,"Message composer","Enter adds a line; Ctrl+Enter sends or steers when available. Tab moves focus out.")
         self.prompt.add_css_class("prompt-input")
         self.prompt.set_top_margin(6);self.prompt.set_bottom_margin(6)
         self.prompt.set_left_margin(8);self.prompt.set_right_margin(8)
@@ -404,6 +422,7 @@ class Workbench(Adw.ApplicationWindow):
         for i,(title,control) in enumerate((
             ("Model",self.model_dropdown),("Reasoning",self.effort_dropdown),
             ("Sandbox",self.sandbox_dropdown),("Approvals",self.approval_dropdown))):
+            accessible(control,title)
             grid.attach(label(title,"dim-label"),0,i,1,1)
             grid.attach(control,1,i,1,1)
         settings.append(label("Changes apply to the next turn. Network access is restricted by default.","dim-label",True))
@@ -518,6 +537,10 @@ class Workbench(Adw.ApplicationWindow):
         self.connect("notify::is-active",self.window_activity_changed)
         self.say("Welcome to Codex Workbench", "Choose a workspace and connect your local Codex CLI. The reference library works offline.")
         self.permissions_changed()
+        name_controls(root)
+        accessible(self.project_list,"Workspaces");accessible(self.session_list,"Sessions")
+        accessible(self.terminal_toggle,"Toggle integrated terminal")
+        self.update_follow_icon()
         self.update_controls()
 
     def configure_drawers(self):
@@ -593,12 +616,133 @@ class Workbench(Adw.ApplicationWindow):
         for win in Gtk.Window.list_toplevels():
             if win is self or win.get_application() is self.get_application() or win.get_transient_for() is self:visit(win)
 
+    def apply_accessibility(self):
+        p=self.preferences
+        signature=tuple(p[k] for k in ("text_scale","terminal_scale","reduce_motion","strong_focus"))
+        if signature==self.a11y_signature:return
+        self.a11y_signature=signature
+        if self.a11y_css is None:
+            self.a11y_css=Gtk.CssProvider()
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),self.a11y_css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION+1)
+        scale=p["text_scale"]
+        css=f"textview.transcript, textview.prompt-input {{ font-size: {scale}%; }}"
+        if p["strong_focus"]:css+=" :focus-visible { outline: 3px solid @accent_color; outline-offset: -2px; }"
+        self.a11y_css.load_from_data(css.encode())
+        self.terminal_drawer.set_transition_duration(0 if p["reduce_motion"] else 180)
+        settings=Gtk.Settings.get_default()
+        if p["reduce_motion"] and not self.motion_override:
+            settings.set_property("gtk-enable-animations",False);self.motion_override=True
+        elif not p["reduce_motion"] and self.motion_override:
+            settings.reset_property("gtk-enable-animations");self.motion_override=False
+        term=self.terminal_panel.term
+        if term is not None:term.set_font_scale(p["terminal_scale"]/100)
+
+    def adjust_text_scale(self,delta):
+        current=TEXT_SCALES.index(self.preferences["text_scale"])
+        target=100 if delta==0 else TEXT_SCALES[max(0,min(len(TEXT_SCALES)-1,current+delta))]
+        if target!=self.preferences["text_scale"]:self.change_preferences({"text_scale":target})
+
+    def update_follow_icon(self):
+        active=self.follow_btn.get_active()
+        self.follow_btn.set_icon_name("media-playback-pause-symbolic" if active else "media-playback-start-symbolic")
+        text="Pause auto-follow" if active else "Resume auto-follow"
+        self.follow_btn.set_tooltip_text(text+" (does not interrupt the agent)")
+        accessible(self.follow_btn,text)
+
+    def follow_changed(self,b):
+        if getattr(self,"sync_follow",False):return
+        if not self.change_preferences({"follow_responses":b.get_active()}):
+            self.sync_follow=True;b.set_active(self.preferences["follow_responses"]);self.sync_follow=False
+        self.update_follow_icon()
+
+    def find_conversation(self):
+        self.find.show_find()
+
+    def find_key(self,_ctrl,key,_code,mods):
+        if key in (Gdk.KEY_f,Gdk.KEY_F) and mods & Gtk.accelerator_get_default_mod_mask()==Gdk.ModifierType.CONTROL_MASK:
+            self.find_conversation();return True
+        return False
+
+    def jump_latest(self):
+        if self.find.get_visible():self.find.hide_find()
+        self.buffer.place_cursor(self.buffer.get_end_iter())
+        self.scroll_transcript()
+
+    def loaded_transcript_text(self):
+        return self.buffer.get_text(self.buffer.get_start_iter(),self.buffer.get_end_iter(),False)
+
+    def copy_loaded_transcript(self):
+        self.get_clipboard().set(self.loaded_transcript_text())
+        self.set_status("Loaded conversation copied (plain text)")
+
+    def focus_composer(self):
+        self.prompt.grab_focus()
+
+    def open_inspector_tab(self,name):
+        self.right_drawer.set_show_sidebar(True);self.tabs.set_visible_child_name(name)
+        child=self.tabs.get_visible_child()
+        if child:child.child_focus(Gtk.DirectionType.TAB_FORWARD)
+
+    def focus_sessions(self):
+        self.left_drawer.set_show_sidebar(True);self.session_search.grab_focus()
+
+    def focus_cycle(self,reverse=False):
+        regions=[]
+        if self.left_drawer.get_show_sidebar():regions.append((self.left_drawer.get_sidebar(),self.session_search))
+        regions.extend(((self.transcript,self.transcript),(self.composer,self.prompt)))
+        if self.right_drawer.get_show_sidebar():regions.append((self.right_drawer.get_sidebar(),self.tabs.get_visible_child()))
+        if self.terminal_drawer.get_reveal_child() and self.terminal_panel.term:regions.append((self.terminal_panel,self.terminal_panel.term))
+        focus=self.get_focus()
+        index=next((i for i,(root,_target) in enumerate(regions) if focus is not None and (focus is root or focus.is_ancestor(root))),-1)
+        if index==-1 and reverse:index=0
+        for step in range(1,len(regions)+1):
+            _,target=regions[(index+(-step if reverse else step))%len(regions)]
+            if target and target.is_sensitive() and (target.grab_focus() or target.child_focus(Gtk.DirectionType.TAB_FORWARD)):return
+
+    def palette_workspace(self,path):
+        if self.busy or self.git_inspector.operation or path not in self.projects:return
+        for i,p in enumerate(self.projects):
+            if p==path:
+                row=self.project_list.get_row_at_index(i)
+                if row:self.project_list.select_row(row)
+                return
+
+    def palette_entries(self):
+        shortcuts=self.preferences["shortcuts"]
+        def key(action):return shortcut_label(shortcuts[action]) if action in shortcuts else ""
+        entries=[
+            ("Find in conversation","search messages chat",key("find-conversation"),self.find_conversation,True),
+            ("Focus composer","write prompt message",key("focus-composer"),self.focus_composer,True),
+            ("Jump to latest message","scroll bottom",key("latest"),self.jump_latest,True),
+            ("Copy loaded conversation as plain text","clipboard transcript","",self.copy_loaded_transcript,bool(self.buffer.get_char_count())),
+            ("Search sessions","workspace history","",self.focus_sessions,True),
+            ("Toggle workspace drawer","sidebar left",key("toggle-workspaces"),self.toggle_workspace_drawer,True),
+            ("Toggle inspector drawer","sidebar right",key("toggle-inspector"),self.toggle_inspector_drawer,True),
+            ("Toggle terminal drawer","shell bottom",key("toggle-terminal"),self.toggle_terminal_drawer,self.workspace_selected),
+            ("Search CLI reference","commands help flags",key("reference"),self.open_reference,True),
+            ("Open settings","preferences appearance",key("preferences"),self.open_preferences,True),
+            ("Open diagnostics","health resources",key("diagnostics"),self.open_diagnostics,True),
+            ("Increase conversation text size","zoom larger accessibility","Ctrl++",lambda:self.adjust_text_scale(1),self.preferences["text_scale"]<TEXT_SCALES[-1]),
+            ("Decrease conversation text size","zoom smaller accessibility","Ctrl+-",lambda:self.adjust_text_scale(-1),self.preferences["text_scale"]>100),
+            ("Reset conversation text size","zoom default","Ctrl+0",lambda:self.adjust_text_scale(0),self.preferences["text_scale"]!=100)]
+        for name,title in (("files","Files"),("git","Git"),("activity","Activity"),("approvals","Requests"),("integrations","Integrations"),("workflow","Workflow"),("agents","Agents")):
+            entries.append(("Open "+title,"inspector "+name,"",lambda page=name:self.open_inspector_tab(page),True))
+        for path in self.projects:
+            entries.append(("Workspace: "+path.name,str(path),"",lambda p=path:self.palette_workspace(p),not self.busy and not self.git_inspector.operation and path!=self.project))
+        return entries
+
+    def open_palette(self):
+        if self.closing:return
+        if self.palette is None:self.palette=ActionPalette(self)
+        self.palette.present();self.palette.entry.grab_focus()
+
     def apply_shortcuts(self):
         for name,accel in self.preferences["shortcuts"].items():
             self.get_application().set_accels_for_action("app."+name,[accel])
         for name,btn in (("toggle-workspaces",self.left_toggle),("toggle-inspector",self.right_toggle),
-                         ("toggle-terminal",self.terminal_toggle),("preferences",self.preferences_btn)):
-            btn.set_tooltip_text(SHORTCUTS[name][0]+" ("+shortcut_label(self.preferences["shortcuts"][name])+")")
+                         ("toggle-terminal",self.terminal_toggle),("preferences",self.preferences_btn),("palette",self.palette_btn),("find-conversation",self.find_btn),("latest",self.latest_btn)):
+            tip=SHORTCUTS[name][0]+" ("+shortcut_label(self.preferences["shortcuts"][name])+")"
+            btn.set_tooltip_text(tip);accessible(btn,SHORTCUTS[name][0],tip)
 
     def change_preferences(self,changes,reset=False):
         if self.preferences_error and not reset:
@@ -610,7 +754,8 @@ class Workbench(Adw.ApplicationWindow):
             self.preferences_error="Could not save preferences. Existing values retained; reopen if changed externally."
             self.set_status(self.preferences_error);return False
         self.preferences_error=""
-        self.apply_theme();self.apply_shortcuts()
+        self.apply_theme();self.apply_shortcuts();self.apply_accessibility()
+        self.sync_follow=True;self.follow_btn.set_active(self.preferences["follow_responses"]);self.sync_follow=False;self.update_follow_icon()
         if self.terminal_panel.term is not None:self.terminal_panel.term.set_scrollback_lines(self.preferences["scrollback"])
         if any(previous[k]!=self.preferences[k] for k in ("model_mode","model_id","effort_mode","effort_id")):
             for key in list(self.draft_models):
@@ -631,7 +776,7 @@ class Workbench(Adw.ApplicationWindow):
         grip=Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         grip.add_css_class("side-grip");grip.set_cursor_from_name("col-resize")
         grip.set_tooltip_text("Drag to resize drawer width (Left/Right when focused)")
-        grip.set_focusable(True);grip.set_vexpand(True)
+        grip.set_focusable(True);grip.set_vexpand(True);accessible(grip,"Resize "+key+" drawer","Use Left and Right arrow keys.")
         mark=Gtk.Box();mark.add_css_class("side-grip-bar");mark.set_size_request(3,42)
         mark.set_halign(Gtk.Align.CENTER);mark.set_valign(Gtk.Align.CENTER);mark.set_vexpand(True)
         grip.append(mark);self.side_grips[key]=grip
@@ -785,6 +930,7 @@ class Workbench(Adw.ApplicationWindow):
             else:
                 self.send_btn.set_icon_name("go-up-symbolic");self.send_btn.add_css_class("circular")
         self.send_btn.set_tooltip_text("Send guidance into the exact active turn (Ctrl+Enter)" if steering else "Send message (Ctrl+Enter)")
+        accessible(self.send_btn,"Steer active turn" if steering else "Send message","Ctrl+Enter")
         has_input=has_text or bool(self.attachments) or bool(self.selected_skills)
         self.send_btn.set_sensitive(has_input and (self.can_steer() if steering else available))
         self.send_btn.set_visible(not self.busy or steering)
@@ -886,6 +1032,7 @@ class Workbench(Adw.ApplicationWindow):
         self.update_controls()
 
     def prompt_key(self,_controller,keyval,_keycode,state):
+        if self.find_key(_controller,keyval,_keycode,state):return True
         if keyval in (Gdk.KEY_Return,Gdk.KEY_KP_Enter) and state & Gdk.ModifierType.CONTROL_MASK:
             if self.send_btn.get_sensitive():self.send_prompt()
             return True
@@ -1232,12 +1379,12 @@ class Workbench(Adw.ApplicationWindow):
         return selected_options(self.current_model(),self.current_effort())
 
     def following_transcript(self):
+        if not self.follow_btn.get_active() or self.find.get_visible() or self.buffer.get_has_selection():return False
         adj=self.transcript_scroll.get_vadjustment()
         return adj.get_upper()-adj.get_page_size()-adj.get_value()<48
 
     def scroll_transcript(self):
-        self.buffer.place_cursor(self.buffer.get_end_iter())
-        self.transcript.scroll_mark_onscreen(self.buffer.get_insert())
+        self.transcript.scroll_to_mark(self.transcript_end_mark,0.0,True,0.0,1.0)
 
     def insert_message(self,position,who,message,record=False):
         offset=position.get_offset()
@@ -1252,7 +1399,7 @@ class Workbench(Adw.ApplicationWindow):
             return (start,end,False,message)
 
     def say(self,who,message,record=False,force_follow=False):
-        follow=force_follow or self.following_transcript()
+        follow=self.following_transcript() or (force_follow and self.follow_btn.get_active() and not self.find.get_visible() and not self.buffer.get_has_selection())
         result=self.insert_message(self.buffer.get_end_iter(),who,message,record)
         if follow:self.scroll_transcript()
         return result
@@ -1341,6 +1488,7 @@ class Workbench(Adw.ApplicationWindow):
             self.history_items[key]=self.say("You",pair[1],record=True)
 
     def reset_transcript(self):
+        self.find.reset_context()
         marks=set()
         for start,stop,_ in self.stream_segments.values():marks.update((start,stop))
         for start,_ in self.stream_entries.values():marks.add(start)
@@ -1418,7 +1566,7 @@ class Workbench(Adw.ApplicationWindow):
         if old!=boundary and not any(old is r[0] for r in self.history_items.values()):
             self.buffer.delete_mark(old)
         if viewport:GLib.idle_add(self.restore_history_viewport,self.draft_key(),self.history.epoch,viewport)
-        elif follow or mode=="initial":self.scroll_transcript()
+        elif follow or (mode=="initial" and self.follow_btn.get_active() and not self.find.get_visible() and not self.buffer.get_has_selection()):self.scroll_transcript()
 
     def load_history(self,*_):
         if not self.ready or not self.thread_id or self.session.operation:return
@@ -1570,7 +1718,10 @@ class Workbench(Adw.ApplicationWindow):
         threading.Thread(target=work,daemon=True).start()
 
     def set_status(self,text):
+        changed=self.status.get_text()!=text
         self.status.set_text(text);self.status.set_tooltip_text(text)
+        if changed and self.is_active() and hasattr(self.status,"announce"):
+            self.status.announce(text,Gtk.AccessibleAnnouncementPriority.LOW)
 
     def check_cli(self, connect_after=False):
         self.executable=locate_codex()
@@ -2611,6 +2762,10 @@ class Workbench(Adw.ApplicationWindow):
 
     def quit_client(self,*_):
         self.closing=True;self.cancel_pending();self.history.cancel();self.transport_generation+=1
+        if self.palette:self.palette.close()
+        self.find.shutdown()
+        if self.a11y_css:Gtk.StyleContext.remove_provider_for_display(Gdk.Display.get_default(),self.a11y_css);self.a11y_css=None
+        if self.motion_override:Gtk.Settings.get_default().reset_property("gtk-enable-animations");self.motion_override=False
         if self.settings_window:self.settings_window.close()
         if self.theme_signal:Adw.StyleManager.get_default().disconnect(self.theme_signal);self.theme_signal=0
         self.integrations.close()
@@ -2656,11 +2811,18 @@ class Application(Adw.Application):
             ("reference",window.open_reference),
             ("preferences",window.open_preferences),
             ("diagnostics",window.open_diagnostics),
+            ("palette",window.open_palette),("find-conversation",window.find_conversation),
+            ("focus-composer",window.focus_composer),("latest",window.jump_latest),
+            ("cycle-focus",window.focus_cycle),("cycle-focus-back",lambda:window.focus_cycle(True)),
+            ("zoom-in",lambda:window.adjust_text_scale(1)),("zoom-out",lambda:window.adjust_text_scale(-1)),
+            ("zoom-reset",lambda:window.adjust_text_scale(0)),
         ):
             action=Gio.SimpleAction.new(name,None)
             action.connect("activate",lambda *_,cb=callback:cb())
             self.add_action(action)
         window.apply_shortcuts()
+        for name,keys in (("cycle-focus",["F6"]),("cycle-focus-back",["<Shift>F6"]),("zoom-in",["<Control>plus","<Control>equal"]),("zoom-out",["<Control>minus"]),("zoom-reset",["<Control>0"])):
+            self.set_accels_for_action("app."+name,keys)
         if self.smoke:
             window.open_wizard()
             GLib.timeout_add(1200,lambda:(print("GUI smoke PASS",flush=True),self.quit(),False)[2])

@@ -147,11 +147,12 @@ def insert_markdown(buffer,position,message,view=None):
             language=text.strip()
             if view is not None and i+1<len(runs) and "md_block" in runs[i+1][1]:
                 from gi.repository import Gtk
+                from qol_ui import accessible
                 code=runs[i+1][0]
                 buffer.insert_with_tags_by_name(position,text.rstrip("\n")+"  ",*tags)
                 anchor=buffer.create_child_anchor(position)
                 copy=Gtk.Button(icon_name="edit-copy-symbolic",tooltip_text="Copy code block")
-                copy.add_css_class("flat");copy.set_focus_on_click(False)
+                accessible(copy,"Copy code block");copy.add_css_class("flat");copy.set_focus_on_click(False)
                 copy.connect("clicked",lambda b,source=code:b.get_clipboard().set(source))
                 view.add_child_at_anchor(copy,anchor)
                 buffer.insert(position,"\n")

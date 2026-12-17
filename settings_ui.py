@@ -8,7 +8,8 @@ from pathlib import Path
 from gi.repository import Adw,Gtk,GLib
 from backend import DATA
 from terminal_panel import Vte
-from preferences_model import (defaults,THEMES,SCROLLBACK,SHORTCUTS,resolve_model)
+from preferences_model import (defaults,THEMES,SCROLLBACK,SHORTCUTS,resolve_model,TEXT_SCALES)
+from qol_ui import accessible
 from diagnostics_model import (probe_version,probe_auth,workspace_check,sample_resources,
                                summarize_resources,mib,gib,usage_text,support_report)
 
@@ -36,11 +37,11 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.runtime={"Python":platform.python_version(),"GTK":version_of(Gtk),"Libadwaita":version_of(Adw),"VTE":version_of(Vte) if Vte else "Not installed"}
         self.model_signature=None;self.pref_signature=None
         self.pages={}
-        for name,title,icon in (("general","General","preferences-system-symbolic"),("shortcuts","Shortcuts","input-keyboard-symbolic"),
+        for name,title,icon in (("general","General","preferences-system-symbolic"),("shortcuts","Shortcuts","input-keyboard-symbolic"),("accessibility","Accessibility","preferences-desktop-accessibility-symbolic"),
                                 ("diagnostics","Diagnostics","utilities-system-monitor-symbolic")):
             page=Adw.PreferencesPage(name=name,title=title,icon_name=icon)
             self.add(page);self.pages[name]=page
-        self.build_general();self.build_shortcuts();self.build_diagnostics()
+        self.build_general();self.build_shortcuts();self.build_accessibility();self.build_diagnostics()
         self.connect("close-request",self.close_window)
         self.connect("notify::visible-page-name",self.page_changed)
         self.connect("notify::visible",self.visibility_changed)
@@ -58,21 +59,21 @@ class SettingsWindow(Adw.PreferencesWindow):
         group.add(r);return r
 
     def add_button(self,row,text,callback,tip=None):
-        b=Gtk.Button(label=text,valign=Gtk.Align.CENTER)
+        b=Gtk.Button(label=text,valign=Gtk.Align.CENTER);accessible(b,row.get_title()+": "+text)
         if tip:b.set_tooltip_text(tip)
         b.connect("clicked",callback);row.add_suffix(b);return b
 
     def dropdown(self,row,values,callback):
         d=Gtk.DropDown.new_from_strings(values);d.set_valign(Gtk.Align.CENTER)
-        d.connect("notify::selected",callback);row.add_suffix(d);return d
+        accessible(d,row.get_title());d.connect("notify::selected",callback);row.add_suffix(d);return d
 
     def switch(self,row,callback):
-        s=Gtk.Switch(valign=Gtk.Align.CENTER);s.connect("notify::active",callback)
+        s=Gtk.Switch(valign=Gtk.Align.CENTER);accessible(s,row.get_title());s.connect("notify::active",callback)
         row.add_suffix(s);row.set_activatable_widget(s);return s
 
     def spin(self,row,minimum,maximum,step,callback):
         s=Gtk.SpinButton.new_with_range(minimum,maximum,step)
-        s.set_valign(Gtk.Align.CENTER);s.set_numeric(True)
+        s.set_valign(Gtk.Align.CENTER);s.set_numeric(True);accessible(s,row.get_title())
         s.connect("value-changed",callback);row.add_suffix(s);return s
 
     def update_pref(self,patch):
@@ -109,7 +110,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         resets=self.group("general","Preferences storage","Only non-secret preferences are stored locally.")
         self.storage_note=self.row(resets,"Preferences","Saved independently of Codex authentication, sessions and tasks.")
         self.add_button(self.storage_note,"Restore defaults",lambda *_:self.confirm("Restore application preferences?",
-            "Reset theme, startup connection, model defaults, scrollback and shortcut assignments. Layout, notifications, sessions, tasks, Git and credentials remain unchanged.",
+            "Reset theme, startup connection, model defaults, scrollback, accessibility and shortcut assignments. Layout, notifications, sessions, tasks, Git and credentials remain unchanged.",
             lambda:self.reset_preferences()))
 
     def reset_preferences(self):
@@ -152,13 +153,17 @@ class SettingsWindow(Adw.PreferencesWindow):
     def sync_preferences(self,force=False):
         if self.closed or self.syncing:return
         p=self.owner.preferences
-        signature=(p["theme"],p["auto_connect"],p["scrollback"],p["model_mode"],p["model_id"],p["effort_mode"],p["effort_id"],tuple(p["shortcuts"].items()),self.owner.preferences_error)
+        signature=(p["theme"],p["auto_connect"],p["scrollback"],p["model_mode"],p["model_id"],p["effort_mode"],p["effort_id"],tuple(p["shortcuts"].items()),tuple(p[k] for k in ("text_scale","terminal_scale","reduce_motion","strong_focus","follow_responses")),self.owner.preferences_error)
         model_sig=tuple((m["id"],m["label"],m["default"],m["default_effort"],tuple(e["id"] for e in m["efforts"])) for m in self.owner.models)
         if not force and signature==self.pref_signature and model_sig==self.model_signature:return
         self.pref_signature=signature;self.model_signature=model_sig;self.syncing=True
         try:
             self.theme.set_selected(THEMES.index(p["theme"]));self.auto_connect.set_active(p["auto_connect"])
             self.scrollback.set_selected(SCROLLBACK.index(p["scrollback"]))
+            self.text_scale.set_selected(TEXT_SCALES.index(p["text_scale"]))
+            self.terminal_scale.set_selected(TEXT_SCALES.index(p["terminal_scale"]))
+            self.reduce_motion.set_active(p["reduce_motion"]);self.strong_focus.set_active(p["strong_focus"])
+            self.follow_responses.set_active(p["follow_responses"])
             self.model_values=[("recommended",""),("inherit","")]+[("specific",m["id"]) for m in self.owner.models]
             labels=["Recommended by catalog","Session / CLI default"]+[m["label"] for m in self.owner.models]
             if p["model_mode"]=="specific" and ("specific",p["model_id"]) not in self.model_values:
@@ -213,8 +218,21 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.add_button(self.row(g,"Restore shortcut defaults"),"Reset",lambda *_:self.update_pref({"shortcuts":defaults()["shortcuts"]}))
         fixed=self.group("shortcuts","Contextual shortcuts","These remain fixed to avoid accidental send or terminal editing conflicts.")
         for title,keys in (("Send / steer (composer focused)","Ctrl+Enter"),("Terminal copy / paste","Ctrl+Shift+C / Ctrl+Shift+V"),
-                           ("Resize focused side drawer grip","Left / Right"),("Resize focused terminal grip","Up / Down")):
+                           ("Resize focused side drawer grip","Left / Right"),("Resize focused terminal grip","Up / Down"),("Cycle visible workspace regions","F6 / Shift+F6"),("Conversation zoom","Ctrl++ / Ctrl+- / Ctrl+0"),("Find (chat or composer focused)","Ctrl+F")):
             self.row(fixed,title,keys)
+
+    def build_accessibility(self):
+        text=self.group("accessibility","Reading and writing","Text size changes do not alter saved messages or drafts.")
+        self.text_scale=self.dropdown(self.row(text,"Conversation and composer size"),[f"{n}%" for n in TEXT_SCALES],lambda d,*_:self.update_pref({"text_scale":TEXT_SCALES[d.get_selected()]}))
+        self.terminal_scale=self.dropdown(self.row(text,"Terminal text size"),[f"{n}%" for n in TEXT_SCALES],lambda d,*_:self.update_pref({"terminal_scale":TEXT_SCALES[d.get_selected()]}))
+        self.follow_responses=self.switch(self.row(text,"Auto-follow responses","Follow only near the bottom; searching or selecting text always pauses scrolling."),lambda s,*_:self.update_pref({"follow_responses":s.get_active()}))
+        motion=self.group("accessibility","Focus and motion")
+        self.reduce_motion=self.switch(self.row(motion,"Reduce motion","Disable application animations; desktop-wide settings are not changed."),lambda s,*_:self.update_pref({"reduce_motion":s.get_active()}))
+        self.strong_focus=self.switch(self.row(motion,"Stronger keyboard focus","Show a thicker focus outline in addition to the system theme."),lambda s,*_:self.update_pref({"strong_focus":s.get_active()}))
+        navigation=self.group("accessibility","Keyboard navigation")
+        self.row(navigation,"Tab / Shift+Tab","Move between controls; Tab leaves the composer instead of inserting a tab.")
+        self.row(navigation,"F6 / Shift+F6","Cycle between visible workspace drawer, conversation, composer, inspector and terminal.")
+        self.row(navigation,"Quick actions","Open from the header or use the configurable shortcut. Search never executes CLI input.")
 
     def build_diagnostics(self):
         connection=self.group("diagnostics","Connection","Local CLI and transport checks; no model prompts, sign-in or configuration changes.")

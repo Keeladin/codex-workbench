@@ -4,6 +4,7 @@ gi.require_version("Gtk","4.0")
 from gi.repository import Gtk,Pango
 from interaction import MAX_ANSWER,question_response
 from inspector_views import row,label,action,clear_list
+from qol_ui import accessible
 
 class AttachmentBar(Gtk.ScrolledWindow):
     def __init__(self,owner):
@@ -24,7 +25,7 @@ class AttachmentBar(Gtk.ScrolledWindow):
             tip=("Native image input" if value.kind=="image" else "Local path reference (not uploaded)")+"\n"+value.path
             chip.set_tooltip_text(tip)
             remove=action("window-close-symbolic","Remove attachment",lambda *_,p=value.path:self.owner.remove_attachment(p))
-            chip.append(remove)
+            accessible(remove,"Remove attachment "+value.name);chip.append(remove)
             self.chips.append(chip)
         for ref in self.owner.selected_skills:
             chip=row(3);chip.add_css_class("attachment-chip")
@@ -51,7 +52,7 @@ class QuestionCard(Gtk.Box):
                 control=Gtk.CheckButton(label=title)
                 if group:control.set_group(group)
                 else:group=control
-                control.set_tooltip_text(tip or title)
+                control.set_tooltip_text(tip or title);accessible(control,title,q.text)
                 child=control.get_child()
                 if isinstance(child,Gtk.Label):child.set_wrap(True);child.set_wrap_mode(Pango.WrapMode.WORD_CHAR);child.set_xalign(0)
                 control.set_active(False);self.append(control);choices.append((title,control))
@@ -63,6 +64,7 @@ class QuestionCard(Gtk.Box):
                     other.set_group(group);other.set_active(False);self.append(other)
                     other.connect("toggled",self.changed)
                 entry=Gtk.Entry(placeholder_text="Enter answer",max_length=MAX_ANSWER,width_chars=12,hexpand=True)
+                accessible(entry,"Answer to: "+q.text,"Secret input" if q.secret else None)
                 if q.secret:entry.set_visibility(False);entry.set_input_purpose(Gtk.InputPurpose.PASSWORD)
                 entry.set_sensitive(other is None)
                 entry.connect("changed",self.changed);self.append(entry)

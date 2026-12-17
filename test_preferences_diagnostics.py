@@ -12,6 +12,15 @@ from diagnostics_model import (Proc,parse_proc_stat,proc_sample,process_usage,sa
                                summarize_resources,workspace_check,token_usage,support_report)
 
 class PreferencesTests(unittest.TestCase):
+    def test_accessibility_preference_migration_and_validation(self):
+        legacy={"version":1,"theme":"dark","shortcuts":{"reference":"<Control>k"}}
+        p=validate(legacy)
+        self.assertEqual(p["theme"],"dark");self.assertEqual(p["text_scale"],100)
+        self.assertEqual(p["terminal_scale"],100);self.assertTrue(p["follow_responses"])
+        self.assertFalse(p["reduce_motion"]);self.assertFalse(p["strong_focus"])
+        self.assertEqual(p["shortcuts"]["palette"],"<Control><Shift>p")
+        for key,value in (("text_scale",99),("terminal_scale",True),("follow_responses","yes"),("reduce_motion",1),("strong_focus",None)):
+            with self.assertRaises(ValueError):validate({**legacy,key:value})
     def test_private_atomic_and_conflicting_writes(self):
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/"preferences.json";a=PreferencesStore(path);b=PreferencesStore(path)

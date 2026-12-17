@@ -21,8 +21,9 @@ def label(text="",dim=False,wrap=False):
     return w
 
 def action(icon,tip,cb):
+    from qol_ui import accessible
     b=Gtk.Button(icon_name=icon)
-    b.add_css_class("flat");b.set_tooltip_text(tip);b.connect("clicked",cb)
+    b.add_css_class("flat");b.set_tooltip_text(tip);accessible(b,tip);b.connect("clicked",cb)
     return b
 
 def scrolled(widget,expand=True,horizontal=Gtk.PolicyType.AUTOMATIC):

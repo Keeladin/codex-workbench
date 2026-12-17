@@ -5,6 +5,7 @@ import gi
 gi.require_version("Gtk","4.0")
 from gi.repository import Gtk,GLib,Gio,Gdk
 from backend import DATA
+from qol_ui import accessible
 Vte=None
 try:
     gi.require_version("GIRepository","3.0")
@@ -29,7 +30,7 @@ class TerminalPanel(Gtk.Box):
         self.grip.add_css_class("terminal-grip")
         self.grip.set_cursor_from_name("row-resize")
         self.grip.set_tooltip_text("Drag to resize terminal height (Up/Down when focused)")
-        self.grip.set_focusable(True)
+        self.grip.set_focusable(True);accessible(self.grip,"Resize terminal drawer","Use Up and Down arrow keys.")
         bar=Gtk.Box();bar.add_css_class("terminal-grip-bar")
         bar.set_size_request(42,3);bar.set_halign(Gtk.Align.CENTER);bar.set_valign(Gtk.Align.CENTER)
         bar.set_hexpand(True);self.grip.append(bar);self.append(self.grip)
@@ -44,7 +45,7 @@ class TerminalPanel(Gtk.Box):
         self.title=Gtk.Label(label="Terminal",xalign=0,hexpand=True,ellipsize=3)
         self.title.add_css_class("dim-label");header.append(self.title)
         def action(icon,tip,callback):
-            b=Gtk.Button(icon_name=icon,tooltip_text=tip);b.add_css_class("flat")
+            b=Gtk.Button(icon_name=icon,tooltip_text=tip);b.add_css_class("flat");accessible(b,tip)
             b.connect("clicked",callback);header.append(b);return b
         self.start=action("media-playback-start-symbolic","Start shell in selected workspace",lambda *_:self.spawn())
         self.copy=action("edit-copy-symbolic","Copy terminal selection",lambda *_:self.term.copy_clipboard_format(Vte.Format.TEXT) if self.term else None)
@@ -54,7 +55,7 @@ class TerminalPanel(Gtk.Box):
         self.append(header)
         self.term=None
         if Vte:
-            self.term=Vte.Terminal()
+            self.term=Vte.Terminal();accessible(self.term,"Integrated terminal","Local interactive shell. Use Ctrl+Shift+C and Ctrl+Shift+V to copy and paste.")
             self.term.set_scrollback_lines(getattr(owner,"preferences",{}).get("scrollback",5000))
             self.term.set_mouse_autohide(True)
             self.term.set_vexpand(True);self.term.set_hexpand(True)

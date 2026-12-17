@@ -1028,6 +1028,67 @@ def main():
         settings.width_left.set_value(375);assert win.side_widths["workspaces"]==375
         settings.width_left.set_value(360)
         assert settings.width_left.get_value_as_int()==360
+        original_animations=Gtk.Settings.get_default().get_property("gtk-enable-animations")
+        settings.set_visible_page_name("accessibility")
+        win.realize();win.transcript.realize();win.prompt.realize()
+        old_font_size=win.transcript.get_pango_context().get_font_description().get_size()
+        settings.text_scale.set_selected(2);settings.terminal_scale.set_selected(3)
+        while GLib.MainContext.default().pending():GLib.MainContext.default().iteration(False)
+        layout.allocate(1440,900,-1,None)
+        assert win.transcript.get_pango_context().get_font_description().get_size()>old_font_size
+        settings.reduce_motion.set_active(True);settings.strong_focus.set_active(True)
+        assert win.preferences["text_scale"]==130 and win.preferences["terminal_scale"]==150
+        assert abs(win.terminal_panel.term.get_font_scale()-1.5)<.01
+        assert win.terminal_drawer.get_transition_duration()==0 and not Gtk.Settings.get_default().get_property("gtk-enable-animations")
+        settings.reduce_motion.set_active(False)
+        assert win.terminal_drawer.get_transition_duration()==180 and Gtk.Settings.get_default().get_property("gtk-enable-animations")==original_animations
+        settings.follow_responses.set_active(False)
+        assert not win.following_transcript() and not win.follow_btn.get_active()
+        assert win.prompt_text()==original_draft and win.permission_selection()==original_permission and not win.prompt.get_accepts_tab()
+        settings.follow_responses.set_active(True)
+        win.adjust_text_scale(1);assert settings.text_scale.get_selected()==3 and win.preferences["text_scale"]==150
+        win.adjust_text_scale(-1);assert win.preferences["text_scale"]==130
+        before=len(rpc.calls);win.reset_transcript()
+        win.set_focus(win.prompt);win.focus_cycle(True);assert win.get_focus() is win.transcript
+        win.focus_cycle();assert win.get_focus() is win.prompt
+        win.say("Codex","Fixture alpha ALPHA and **alpha**",record=True)
+        original=win.loaded_transcript_text()
+        assert win.find_key(None,Gdk.KEY_f,0,Gdk.ModifierType.CONTROL_MASK)
+        win.find.entry.set_text("alpha")
+        win.find.rebuild()
+        assert len(win.find.ranges)==3 and win.find.index==0 and not win.following_transcript()
+        win.find.navigate(-1);assert win.find.index==2
+        win.find.navigate(1);assert win.find.index==0
+        start,end=win.find.ranges[0]
+        assert win.buffer.get_iter_at_offset(start).has_tag(win.find.current_tag)
+        win.append_stream("qol-live","alpha")
+        wait_for(lambda:len(win.find.ranges)==4)
+        assert win.find.index==0 and not win.following_transcript()
+        win.find.hide_find(False);assert not win.find.get_visible() and not win.buffer.get_iter_at_offset(start).has_tag(win.find.all_tag)
+        win.buffer.select_range(win.buffer.get_iter_at_offset(start),win.buffer.get_iter_at_offset(end))
+        assert win.buffer.get_has_selection() and not win.following_transcript()
+        win.say("Codex","More response",force_follow=True)
+        assert win.buffer.get_has_selection()
+        win.jump_latest();assert not win.buffer.get_has_selection()
+        assert original in win.loaded_transcript_text()
+        win.find_conversation();win.find.entry.set_text("fixture-search");win.reset_transcript()
+        assert not win.find.get_visible() and win.find.entry.get_text()=="" and not win.find.pending
+        from qol_ui import matches
+        tmp=Gtk.TextBuffer();tmp.set_text("Écho ÉCHO écho")
+        assert len(matches(tmp,"écho",2)[0])==2 and matches(tmp,"écho",2)[1]
+        tmp.set_text("start end");tmp.create_child_anchor(tmp.get_iter_at_offset(5))
+        assert len(matches(tmp,"start",10)[0])==1
+        palette=w.ActionPalette(win);win.palette=palette
+        palette.entry.set_text("not-a-workbench-action-123")
+        assert not palette.rows and palette.list.get_selected_row() is None
+        palette.entry.emit("activate");assert not palette.closed
+        palette.entry.set_text("open files")
+        assert len(palette.rows)==1 and palette.rows[0].entry[0]=="Open Files"
+        row=palette.rows[0];palette.close=lambda:palette.closed_action()
+        palette.activated(palette.list,row);assert palette.closed and win.tabs.get_visible_child_name()=="files"
+        palette.destroy()
+        assert len(rpc.calls)==before
+        print("PASS accessibility preferences, loaded-chat find, live match update, selection-safe follow, palette filtering and guarded dispatch",flush=True)
         settings.set_visible_page_name("diagnostics")
         settings.page_active=lambda:not settings.closed
         settings.update_live();settings.sample_tick()
@@ -1039,7 +1100,7 @@ def main():
         result("thread/list",{"data":[{"id":"private-fixture-session","preview":"private-fixture-message"}]})
         assert "Responded" in settings.probe_result
         report=settings.report_text()
-        assert str(project) not in report and "private-fixture" not in report and "Workbench: 0.7.0" in report
+        assert str(project) not in report and "private-fixture" not in report and "Workbench: 0.8.0" in report
         # Closing invalidates diagnostic callbacks and leaves the parent's conversation intact.
         settings.close_window();settings.destroy()
         assert win.settings_window is None and not settings.timer
@@ -1049,6 +1110,8 @@ def main():
         restored=w.Workbench(app)
         assert restored.preferences["theme"]=="light" and restored.preferences["auto_connect"] is False
         assert restored.preferences["effort_id"]=="high" and restored.terminal_panel.term.get_scrollback_lines()==10000
+        assert restored.preferences["text_scale"]==130 and restored.preferences["terminal_scale"]==150 and restored.preferences["strong_focus"]
+        assert abs(restored.terminal_panel.term.get_font_scale()-1.5)<.01
         assert restored.terminal_height==340 and restored.terminal_panel.body_height==340
         assert restored.side_widths=={"workspaces":360,"inspector":460}
         assert not restored.terminal_drawer.get_visible()

@@ -12,6 +12,7 @@ THEMES=("system","light","dark")
 MODEL_MODES=("recommended","inherit","specific")
 EFFORT_MODES=("recommended","inherit","specific")
 SCROLLBACK=(1000,5000,10000,20000,50000)
+TEXT_SCALES=(100,115,130,150,175,200)
 # Distinct alternatives intentionally avoid editing, sending, terminal copy/paste and
 # system-wide shortcuts. New actions use the same registry as the UI/help.
 SHORTCUTS={
@@ -21,6 +22,10 @@ SHORTCUTS={
     "reference":("Search CLI reference",("<Control>k","<Control><Alt>k","<Control>F5")),
     "preferences":("Open settings",("<Control>comma","<Control><Alt>p","<Control>F6")),
     "diagnostics":("Open diagnostics",("<Control><Shift>d","<Control><Alt>d","<Control>F7")),
+    "palette":("Quick actions",("<Control><Shift>p","<Control><Alt>q","<Control>F8")),
+    "find-conversation":("Find in conversation",("<Control><Shift>f","<Control><Alt>f","<Control>F9")),
+    "focus-composer":("Focus composer",("<Control><Shift>l","<Control><Alt>j","<Control>F10")),
+    "latest":("Jump to latest message",("<Control><Shift>j","<Control><Alt>End","<Control><Alt>Home")),
 }
 MAX_BYTES=65536
 
@@ -28,6 +33,7 @@ MAX_BYTES=65536
 def defaults():
     return dict(version=1,theme="system",auto_connect=True,scrollback=5000,
                 model_mode="recommended",model_id="",effort_mode="recommended",effort_id="",
+                text_scale=100,terminal_scale=100,reduce_motion=False,strong_focus=False,follow_responses=True,
                 shortcuts={key:choices[0] for key,(_,choices) in SHORTCUTS.items()})
 
 
@@ -40,9 +46,14 @@ def validate(value):
             if value[key] not in allowed or (key=="scrollback" and type(value[key]) is not int):
                 raise ValueError("Invalid preference: "+key)
             result[key]=value[key]
-    if "auto_connect" in value:
-        if type(value["auto_connect"]) is not bool:raise ValueError("Invalid auto-connect preference.")
-        result["auto_connect"]=value["auto_connect"]
+    for key in ("auto_connect","reduce_motion","strong_focus","follow_responses"):
+        if key in value:
+            if type(value[key]) is not bool:raise ValueError("Invalid boolean preference: "+key)
+            result[key]=value[key]
+    for key in ("text_scale","terminal_scale"):
+        if key in value:
+            if type(value[key]) is not int or value[key] not in TEXT_SCALES:raise ValueError("Invalid text scale: "+key)
+            result[key]=value[key]
     for key in ("model_id","effort_id"):
         if key in value:
             v=value[key]
