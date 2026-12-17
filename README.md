@@ -1,4 +1,4 @@
-# Codex Workbench 0.1.10
+# Codex Workbench 0.1.11
 
 A native Ubuntu desktop client using Python 3, GTK4, Libadwaita, VTE and Codex app-server.
 
@@ -18,7 +18,9 @@ The integrated terminal uses GTK4 VTE (`gir1.2-vte-3.91` and `libvte-2.91-gtk4-0
 - Searchable, compact CLI reference with hover descriptions, copy buttons, and installed CLI help discovery (bounded).
 - Native Markdown formatting for completed and resumed messages; fenced code has language-based syntax colouring (Pygments), copy buttons, and selectable text. Live deltas remain plain until completed. Links remain text; no external resources loaded.
 - Lazy file tree with hidden-file toggle, bounded text previews, copy paths and enlarged preview. Live updates monitor the workspace root and expanded/visited directories (up to 128 monitors); manual refresh available.
-- Git inspector with colour-coded working-tree/staged unified diffs and untracked-file previews. Auto-refresh on watched file changes/turn completion and periodic polling when Git is visible. Stage and unstage selected paths only. Commit requires a review of all staged files in the repository and an explicit message; push requires a remote and reviewed branch/commit, never force-pushes or pushes tags/submodules. Git uses the user's normal identity, credentials, hooks and configuration. Git actions are human-operated, separate from the Codex sandbox.
+- Git inspector with colour-coded working-tree/staged unified diffs and untracked-file previews. Auto-refresh on watched file changes/turn completion and periodic polling when Git is visible. Stage and unstage selected paths, review/commit, fetch, pull and push from the compact toolbar. Pull is clean-tree, fast-forward-only; push reviews the remote destination and current branch/commit, with optional upstream tracking and no force/tags/submodule pushes. Git uses the user's normal identity, credentials, hooks and configuration. Git actions are human-operated, separate from the Codex sandbox.
+- **Repository** menu: initialise, clone into a new folder, add/edit/remove remotes, create/switch/merge local branches, abort an in-progress merge, inspect the latest 100 commits and individual diffs, discard a specifically reviewed unstaged change or single untracked file. Switching/merging requires a clean tree. Discard preserves staged changes. Clone opens the new workspace.
+- **GitHub** (Repository menu): sign in using the local official GitHub CLI (`gh auth login`), create an empty hosted repository, or publish the reviewed current branch to a new hosted repository and configure its local remote; private by default. GitHub sign-in and HTTPS Git credential setup are user-initiated; neither Workbench nor its test suite stores or copies authentication tokens. Additional GitHub actions may require network access.
 - Local app-server initialize, list, start and resume conversations, turn events and interrupt. Search sessions by server-provided title, page through results, rename, archive, restore or permanently delete. Use the per-row ellipsis or the selected session's Actions menu, and the labelled Archived toggle to find archived sessions. Deletion requires explicit confirmation and uses the official single-thread Codex RPC, without manipulating conversation files. Archived sessions must be restored before resuming.
 - Model and reasoning-effort pickers use the authenticated app-server catalog. Read-only / Never ask by default; workspace-write, On request and Untrusted options. Explicit one-time command/file/network reviews; incomplete or broad grants declined.
 
@@ -26,13 +28,13 @@ The integrated terminal uses GTK4 VTE (`gir1.2-vte-3.91` and `libvte-2.91-gtk4-0
 
 - Slash commands are reference-only in the GUI; execute them in the terminal. CLI help scanning is bounded and best-effort.
 - File previews, repository status and diff sizes are bounded; file explorer is read-only, not an editor. Live watching is not an unlimited recursive filesystem scan.
-- Commit includes all staged files in the repository, even when a subdirectory is selected; the review shows repository and staged paths. Push requires an existing configured remote and credentials. No branch creation, merge, force-push or Git remote setup UI yet.
+- Commit includes all staged files in the repository, even when a subdirectory is selected; the review shows repository and staged paths. Pull is fast-forward-only and switching/merging requires a clean working tree. Merge conflicts require manual resolution or Abort merge. Each push requires a configured single supported destination and credentials; complex multi-URL or credential-bearing remote configurations must be reviewed or edited first. Branch controls operate on local branches; force push and arbitrary resets are intentionally unavailable.
 - Session search matches extracted session titles, not full chat content. Session operations use the installed Codex app-server protocol; unsupported CLI versions may reject specific methods.
 - No persistent or broad permissions or full-access sandbox in this GUI. Configured tools/MCP may have their own capabilities and access controls.
 - CLI install via npm is explicitly user-initiated. System prerequisites are not installed by the app.
 
 ## Tests
 
-`/usr/bin/python3 -m unittest -v test_core` runs offline tests, including Git stage/unstage/commit and push to an isolated temporary **local bare repository** only.
+`/usr/bin/python3 -m unittest -v test_core` runs offline tests, including Git lifecycle, stage/unstage/commit, clone, branches, merge/abort, discard and sync against isolated temporary **local bare repositories** only. GitHub repository creation is mocked; publishing orchestration is tested against a local bare repository, not a real GitHub account.
 
 `/usr/bin/python3 smoke_ui.py` runs opt-in GTK/VTE smoke checks in a desktop session. It uses temporary workspaces and fake session RPC responses, not the user's live sessions or model usage.

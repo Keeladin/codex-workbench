@@ -20,7 +20,7 @@ from chat_markdown import configure_markdown, insert_markdown
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.1.10"
+VERSION = "0.1.11"
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
 MIN_SIDE_WIDTHS = {"workspaces":245,"inspector":300}
 MAX_SIDE_WIDTHS = {"workspaces":720,"inspector":850}
@@ -904,14 +904,18 @@ class Workbench(Adw.ApplicationWindow):
                 selected=dialog.get_file()
                 value=selected.get_path() if selected else None
                 if value and Path(value).is_dir():
-                    path=Path(value).resolve()
-                    if path not in self.projects:
-                        self.projects.append(path);self.draw_projects()
-                    self.project_list.select_row(self.project_list.get_row_at_index(self.projects.index(path)))
+                    self.open_workspace_path(Path(value))
                     if on_selected:on_selected()
                 else:self.set_status("Choose an existing local folder or create one in the chooser.")
             dialog.destroy()
         chooser.connect("response",response);chooser.show()
+
+    def open_workspace_path(self,path):
+        path=Path(path).resolve()
+        if not path.is_dir() or self.busy or self.git_inspector.operation:return
+        if path not in self.projects:
+            self.projects.append(path);self.draw_projects()
+        self.project_list.select_row(self.project_list.get_row_at_index(self.projects.index(path)))
 
     def select_project(self,_,row):
         if not row:return

@@ -1,13 +1,18 @@
 """Explicit, narrowly scoped Git actions for the human-operated inspector."""
 import hashlib
 import os
+import re
 from pathlib import PurePosixPath
 from workspace_data import _git,MAX_STATUS,display_path
+
+def redact_git_text(text):
+    text=re.sub(r"(?i)(https?|ssh|git)://[^/\s]+@",r"\1://[redacted]@",text)
+    return re.sub(r"(?i)((?:https?|ssh|git)://[^\s?'\"]+)\?[^\s'\"]+",r"\1?[redacted]",text)
 
 def checked(repo,args,limit=MAX_STATUS,timeout=25):
     data,rc,limited=_git(repo,args,limit=limit,timeout=timeout)
     if rc or limited:
-        raise RuntimeError("Git operation did not complete: "+data.decode("utf-8",errors="replace")[:4000])
+        raise RuntimeError("Git operation did not complete: "+redact_git_text(data.decode("utf-8",errors="replace"))[:4000])
     return data
 
 def paths_for(entry):

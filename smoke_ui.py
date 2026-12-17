@@ -100,6 +100,106 @@ def main():
         ins.change_index(False)
         wait_for(lambda:not ins.operation and ins.selected and ins.selected.status==" M")
         print("PASS Git toolbar stages/unstages only fixture",flush=True)
+        # Exercise the new Repository menu dialogs without displaying windows.
+        from git_repository import remotes,current_tip,branch_plan
+        controls=ins.repo_controls
+        assert controls.menu.get_sensitive() and controls.fetch_btn.get_sensitive() and controls.pull_btn.get_sensitive()
+        assert not controls.buttons["init"].get_sensitive()
+        assert all(controls.buttons[k].get_sensitive() for k in ("remotes","clone","history","branch_create","switch","merge","abort","signin","github_create","publish","discard"))
+        dialogs=[]
+        real_present=Adw.MessageDialog.present
+        Adw.MessageDialog.present=lambda dialog:dialogs.append(dialog)
+        def widgets(widget,kind):
+            result=[widget] if isinstance(widget,kind) else []
+            child=widget.get_first_child()
+            while child:
+                result.extend(widgets(child,kind));child=child.get_next_sibling()
+            return result
+        def next_dialog(action):
+            before=len(dialogs);action();wait_for(lambda:len(dialogs)>before)
+            return dialogs[-1]
+        try:
+            blank=projects/"blank";blank.mkdir()
+            win.open_workspace_path(blank)
+            wait_for(lambda:ins.workspace==blank and not ins.refreshing and ins.repo is None)
+            assert controls.buttons["init"].get_sensitive()
+            d=next_dialog(controls.review_init);d.emit("response","cancel")
+            assert not (blank/".git").exists()
+            d=next_dialog(controls.review_init);d.emit("response","confirm")
+            wait_for(lambda:ins.repo==blank)
+            win.open_workspace_path(project)
+            wait_for(lambda:ins.repo==project and not ins.refreshing)
+            bare=root/"ui-fixture.git"
+            subprocess.run(["git","init","--bare",str(bare)],check=True,capture_output=True)
+            d=next_dialog(controls.manage_remotes);d.emit("response","add")
+            d=dialogs[-1];inputs=widgets(d.get_extra_child(),Gtk.Entry)
+            assert len(inputs)==2
+            inputs[0].set_text("fixture");inputs[1].set_text(str(bare));d.emit("response","confirm")
+            wait_for(lambda:not ins.operation and bool(remotes(project)))
+            assert remotes(project)[0]["name"]=="fixture"
+            d=next_dialog(controls.review_push)
+            assert d.get_default_response()=="cancel" and str(bare) in d.get_body()
+            d.emit("response","confirm")
+            branch,tip=current_tip(project)
+            def pushed():
+                if ins.operation:return False
+                r=subprocess.run(["git","-C",str(bare),"rev-parse","refs/heads/"+branch],capture_output=True,text=True)
+                return r.returncode==0 and r.stdout.strip()==tip
+            wait_for(pushed)
+            d=next_dialog(controls.review_fetch);d.emit("response","confirm");wait_for(lambda:not ins.operation)
+            d=next_dialog(controls.review_pull);d.emit("response","cancel")
+            d=next_dialog(controls.review_branch_create)
+            form=d.get_extra_child();widgets(form,Gtk.Entry)[0].set_text("ui-test-branch")
+            widgets(form,Gtk.CheckButton)[0].set_active(False)
+            d.emit("response","confirm")
+            wait_for(lambda:not ins.operation and "ui-test-branch" in [n for n,_ in branch_plan(project)[2]])
+            d=next_dialog(lambda:controls.review_branch_action(False));d.emit("response","cancel")
+            d=next_dialog(lambda:controls.review_branch_action(True));d.emit("response","cancel")
+            row=ins.file_list.get_first_child()
+            while row and row.entry.path!="tracked.txt":row=row.get_next_sibling()
+            ins.file_list.select_row(row)
+            d=next_dialog(controls.review_discard);d.emit("response","cancel")
+            assert tracked.read_text()=="working\n"
+            d=next_dialog(controls.manage_remotes);d.emit("response","remove")
+            dialogs[-1].emit("response","confirm")
+            wait_for(lambda:not ins.operation and not remotes(project))
+        finally:
+            Adw.MessageDialog.present=real_present
+            for d in dialogs:d.destroy()
+        print("PASS repository settings, init cancel/confirm, remote setup/removal, local push/fetch, branch and discard dialogs",flush=True)
+        # Verify the actual history window and GitHub review forms without network.
+        import git_repository as repository
+        from unittest.mock import patch
+        history_windows=[]
+        original_window_present=Gtk.Window.present
+        Gtk.Window.present=lambda window:history_windows.append(window)
+        try:
+            controls.show_history();wait_for(lambda:bool(history_windows))
+            history_window=history_windows[-1]
+            history_view=history_window.get_child().get_end_child().get_child()
+            wait_for(lambda:"fixture" in names(history_view.get_buffer()))
+        finally:
+            Gtk.Window.present=original_window_present
+            for window in history_windows:window.destroy()
+        # No GitHub CLI operation is executed by these dialog tests.
+        dialogs=[];Adw.MessageDialog.present=lambda dialog:dialogs.append(dialog)
+        fake_url="https://github.com/fixture/project.git"
+        try:
+            with patch.object(repository,"github_account",return_value="fixture"), patch.object(repository,"github_create",return_value=fake_url) as create, patch.object(repository,"github_publish",return_value=fake_url) as publish:
+                d=next_dialog(lambda:controls.review_github(False))
+                assert widgets(d.get_extra_child(),Gtk.DropDown)[0].get_selected()==0
+                d.emit("response","cancel");create.assert_not_called()
+                d=next_dialog(lambda:controls.review_github(False));d.emit("response","confirm")
+                wait_for(lambda:not ins.operation and create.called)
+                create.assert_called_once_with(project,"fixture/fixture","private")
+                d=next_dialog(lambda:controls.review_github(True));d.emit("response","confirm")
+                wait_for(lambda:not ins.operation and publish.called)
+                branch,head=current_tip(project)
+                publish.assert_called_once_with(project,"fixture/fixture","private","origin",branch,head)
+        finally:
+            Adw.MessageDialog.present=real_present
+            for d in dialogs:d.destroy()
+        print("PASS commit history window and GitHub create/publish review (mocked)",flush=True)
         # Exercise session protocol callbacks with a fake transport.
         calls=[];thread={"id":"fixture-thread","cwd":str(project),"name":"Fixture"}
         def request(method,params,cb):

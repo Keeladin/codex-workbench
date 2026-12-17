@@ -7,6 +7,7 @@ from pathlib import Path
 import threading
 from workspace_data import directory_entries,preview_file,git_status,git_diff,display_path
 import git_actions
+from repository_ui import RepositoryControls
 
 def column(spacing=7):
     return Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=spacing)
@@ -247,8 +248,10 @@ class GitInspector(Gtk.Box):
         self.stage_btn=action("list-add-symbolic","Stage selected file",lambda *_:self.change_index(True))
         self.unstage_btn=action("list-remove-symbolic","Unstage selected file",lambda *_:self.change_index(False))
         self.commit_btn=action("object-select-symbolic","Review and commit all staged files",self.review_commit)
-        self.push_btn=action("go-up-symbolic","Review and push current branch",self.review_push)
-        for b in (self.stage_btn,self.unstage_btn,self.commit_btn,self.push_btn):ops.append(b)
+        for b in (self.stage_btn,self.unstage_btn,self.commit_btn):ops.append(b)
+        self.repo_controls=RepositoryControls(self,top,ops)
+        self.push_btn=action("go-up-symbolic","Review and push current branch",self.repo_controls.review_push)
+        ops.append(self.push_btn)
         self.operation_label=label("",True);self.operation_label.set_hexpand(True);self.operation_label.set_ellipsize(3)
         ops.append(self.operation_label);self.append(ops)
         self.summary=label("Choose a workspace",True,True);self.append(self.summary)
@@ -299,8 +302,8 @@ class GitInspector(Gtk.Box):
                 old_entries=self.entries;old_repo=self.repo
                 self.repo,branch,self.entries,limited=result
                 self.branch.set_text(display_path(branch) if self.repo else "Not a Git repository")
-                self.branch.set_tooltip_text(str(self.repo) if self.repo else "Not a Git repository")
-                self.summary.set_text(f"{len(self.entries)} changed files"+(" · status truncated" if limited else "") if self.repo else "No repository found for this workspace.")
+                self.branch.set_tooltip_text((display_path(branch)+"\n"+str(self.repo)) if self.repo else "Not a Git repository")
+                self.summary.set_text(f"{len(self.entries)} changed files"+(" · status truncated" if limited else "") if self.repo else "No repository found. Use Repository → Initialise or Clone.")
                 if quiet and old_repo==self.repo and old_entries==self.entries:
                     self.update_actions()
                     if self.selected:self.refresh_diff(quiet=True)
@@ -373,10 +376,14 @@ class GitInspector(Gtk.Box):
         self.unstage_btn.set_sensitive(ready and bool(st) and st!="??" and st[0]!=" ")
         self.commit_btn.set_sensitive(ready)
         self.push_btn.set_sensitive(ready)
+        if hasattr(self,"repo_controls"):self.repo_controls.update()
 
-    def perform(self,message,func,callback=None,refresh=True):
-        if self.operation or not self.repo or getattr(self.owner,"busy",False):return
-        repo=self.repo;self.operation=True;self.status_generation+=1;self.refreshing=False;self.operation_label.set_text(message)
+    def perform(self,message,func,callback=None,refresh=True,workspace=False):
+        if self.operation or getattr(self.owner,"busy",False):return
+        context=self.workspace
+        repo=(context or Path.home()) if workspace else self.repo
+        if not repo:return
+        self.operation=True;self.status_generation+=1;self.refreshing=False;self.operation_label.set_text(message)
         self.update_actions();self.owner.update_controls()
         def work():
             try:result=func(repo);error=None
@@ -388,7 +395,7 @@ class GitInspector(Gtk.Box):
                     self.owner.set_status(error)
                     d=Adw.MessageDialog(transient_for=self.owner,heading="Git operation",body=error[:3000])
                     d.add_response("ok","OK");d.present()
-                elif self.repo==repo:
+                elif self.workspace==context and (workspace or self.repo==repo):
                     if callback:callback(repo,result)
                     else:self.owner.set_status(message+" completed")
                 if refresh:self.refresh()
@@ -415,28 +422,12 @@ class GitInspector(Gtk.Box):
             d.set_response_enabled("commit",False)
             name.connect("changed",lambda *_:d.set_response_enabled("commit",bool(name.get_text().strip())))
             def response(_d,choice):
-                if choice=="commit" and self.repo==repo:self.perform("Committing",lambda r:git_actions.commit(r,name.get_text(),fingerprint))
+                if choice=="commit" and self.repo==repo:self.perform("Committing",lambda r,message=name.get_text():git_actions.commit(r,message,fingerprint))
             d.connect("response",response);d.present()
         self.perform("Reviewing staged files",git_actions.commit_plan,review,False)
 
     def review_push(self,*_):
-        def review(repo,plan):
-            branch,head,remotes=plan
-            d=Adw.MessageDialog(transient_for=self.owner,heading="Push current branch?",
-                body=str(repo)+"\n\nBranch: "+branch+"\nCommit: "+head[:12]+"\nPush only this branch and its missing commits to the selected remote. No forced updates.")
-            rem=Gtk.DropDown.new_from_strings(remotes);d.set_extra_child(rem)
-            if len(remotes)>1:rem.set_selected(Gtk.INVALID_LIST_POSITION)
-            d.add_response("cancel","Cancel");d.add_response("push","Push")
-            d.set_default_response("cancel");d.set_close_response("cancel")
-            d.set_response_appearance("push",Adw.ResponseAppearance.SUGGESTED)
-            d.set_response_enabled("push",len(remotes)==1)
-            rem.connect("notify::selected",lambda *_:d.set_response_enabled("push",rem.get_selected()<len(remotes)))
-            def response(_d,choice):
-                idx=rem.get_selected()
-                if choice=="push" and self.repo==repo and idx<len(remotes):
-                    self.perform("Pushing",lambda r:git_actions.push(r,remotes[idx],branch,head))
-            d.connect("response",response);d.present()
-        self.perform("Checking remotes",git_actions.push_plan,review,False)
+        self.repo_controls.review_push()
 
     def open_preview(self,*_):
         if self.selected and self.preview:

@@ -194,5 +194,138 @@ class HighlightTests(unittest.TestCase):
         self.assertTrue(any("syntax_number" in tags for _,tags in runs))
         self.assertEqual(list(syntax_runs(code,"unknown-language")),[(code,())])
 
+class RepositoryLifecycleTests(unittest.TestCase):
+    def test_local_repository_remote_branches_sync_history(self):
+        import subprocess
+        import git_repository as g
+        from git_actions import stage,commit_plan,commit
+        from workspace_data import git_status
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);repo=root/"project";repo.mkdir()
+            g.init_repo(repo)
+            def git(*args,cwd=repo):
+                return subprocess.run(["git","-C",str(cwd),*args],check=True,capture_output=True).stdout.decode().strip()
+            def identify(path):
+                git("config","user.name","Fixture",cwd=path);git("config","user.email","fixture@example.invalid",cwd=path)
+            def add_commit(path,file,content,message):
+                (path/file).write_text(content)
+                entry=next(e for e in git_status(path)[2] if e.path==file)
+                stage(path,entry);commit(path,message,commit_plan(path)[0])
+            identify(repo);add_commit(repo,"base.txt","base","initial")
+            branch,head,branches=g.branch_plan(repo)
+            self.assertEqual(branches,[(branch,head)])
+            g.create_branch(repo,"fixture-feature",branch,head,True)
+            add_commit(repo,"feature.txt","feature","feature")
+            feature,feature_tip=g.current_tip(repo)
+            g.switch_branch(repo,branch,head,feature,feature_tip)
+            add_commit(repo,"main.txt","main","main change")
+            main,main_head=g.current_tip(repo)
+            g.merge_branch(repo,feature,feature_tip,main,main_head)
+            self.assertTrue((repo/"feature.txt").exists())
+            self.assertEqual(len(git("rev-list","--parents","-n","1","HEAD").split()),3)
+            bare=root/"remote.git";other=root/"other.git"
+            git("init","--bare",str(bare),cwd=root);git("init","--bare",str(other),cwd=root)
+            g.add_remote(repo,"origin",str(bare));target=g.remote_state(repo,"origin")
+            g.edit_remote(repo,"origin",str(other),target["fingerprint"])
+            with self.assertRaises(RuntimeError):g.remote_state(repo,"origin",target["fingerprint"])
+            g.edit_remote(repo,"origin",str(bare),g.remote_state(repo,"origin")["fingerprint"])
+            branch,head=g.current_tip(repo)
+            g.push_reviewed(repo,"origin",branch,head,g.remote_state(repo,"origin")["fingerprint"],True)
+            self.assertEqual(g.sync_plan(repo)[3:],("origin",branch))
+            git("symbolic-ref","HEAD","refs/heads/"+branch,cwd=bare)
+            cloned=g.clone_repo(root,"clone",str(bare))
+            identify(cloned);self.assertEqual(git("rev-parse","HEAD",cwd=cloned),head)
+            add_commit(cloned,"remote.txt","remote change","from clone")
+            cb,ct=g.current_tip(cloned)
+            g.push_reviewed(cloned,"origin",cb,ct,g.remote_state(cloned,"origin")["fingerprint"])
+            g.fetch(repo,"origin",g.remote_state(repo,"origin")["fingerprint"])
+            self.assertFalse((repo/"remote.txt").exists())
+            g.pull(repo,"origin",branch,branch,head,g.remote_state(repo,"origin")["fingerprint"])
+            self.assertEqual((repo/"remote.txt").read_text(),"remote change")
+            history=g.history(repo);self.assertGreaterEqual(len(history),5)
+            self.assertIn("remote.txt",g.commit_detail(repo,history[0][0]))
+            self.assertEqual(history[0][0],ct)
+            g.remove_remote(repo,"origin",g.remote_state(repo,"origin")["fingerprint"])
+            self.assertEqual(g.remotes(repo),[]);self.assertTrue(bare.is_dir())
+
+    def test_discard_only_reviewed_file_and_preserve_index(self):
+        import subprocess
+        import git_repository as g
+        from git_actions import stage,commit_plan,commit
+        from workspace_data import git_status
+        with tempfile.TemporaryDirectory() as directory:
+            repo=Path(directory);g.init_repo(repo)
+            for k,v in (("user.name","Fixture"),("user.email","fixture@example.invalid")):
+                subprocess.run(["git","-C",directory,"config",k,v],check=True)
+            f=repo/"tracked";f.write_text("base")
+            stage(repo,git_status(repo)[2][0]);commit(repo,"base",commit_plan(repo)[0])
+            f.write_text("staged");stage(repo,git_status(repo)[2][0]);f.write_text("working")
+            ent=git_status(repo)[2][0];fp=g.discard_plan(repo,ent)
+            f.write_text("changed")
+            with self.assertRaises(RuntimeError):g.discard(repo,ent,fp)
+            g.discard(repo,ent,g.discard_plan(repo,ent))
+            self.assertEqual(f.read_text(),"staged");self.assertEqual(git_status(repo)[2][0].status,"M ")
+            (repo/"remove.txt").write_text("selected");(repo/"keep.txt").write_text("safe")
+            ent=next(e for e in git_status(repo)[2] if e.path=="remove.txt")
+            g.discard(repo,ent,g.discard_plan(repo,ent))
+            self.assertFalse((repo/"remove.txt").exists());self.assertTrue((repo/"keep.txt").is_file())
+
+    def test_github_create_mock_and_remote_validation(self):
+        from unittest.mock import patch
+        import git_repository as g
+        with patch.object(g,"gh_command",return_value="") as gh:
+            self.assertEqual(g.github_create(Path("/tmp"),"fixture/example","private"),"https://github.com/fixture/example.git")
+            gh.assert_called_once_with(Path("/tmp"),["repo","create","fixture/example","--private"],timeout=90)
+        for url in ("https://user:secret@example.org/repo","https://token@example.org/repo","ext::danger","https://example.org/repo?token=secret"):
+            with self.assertRaises(ValueError):g.remote_url(url)
+        self.assertEqual(g.remote_url("git@example.org:owner/repo.git"),"git@example.org:owner/repo.git")
+        self.assertEqual(g.remote_url("https://example.org/repo.git"),"https://example.org/repo.git")
+
+    def test_publish_orchestration_mock_github_local_remote(self):
+        import subprocess
+        from unittest.mock import patch
+        import git_repository as g
+        from git_actions import stage,commit,commit_plan
+        from workspace_data import git_status
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);repo=root/"project";repo.mkdir();bare=root/"github-fixture.git"
+            g.init_repo(repo)
+            for k,v in (("user.name","Fixture"),("user.email","fixture@example.invalid")):
+                subprocess.run(["git","-C",str(repo),"config",k,v],check=True)
+            (repo/"file.txt").write_text("fixture")
+            stage(repo,git_status(repo)[2][0]);commit(repo,"fixture",commit_plan(repo)[0])
+            subprocess.run(["git","-C",directory,"init","--bare",str(bare)],check=True,capture_output=True)
+            branch,head=g.current_tip(repo)
+            with patch.object(g,"github_create",return_value=str(bare)) as create:
+                result=g.github_publish(repo,"fixture/project","private","origin",branch,head)
+                create.assert_called_once_with(repo,"fixture/project","private")
+                self.assertEqual(result,str(bare))
+            self.assertEqual(g.sync_plan(repo)[3:],("origin",branch))
+            tip=subprocess.run(["git","-C",str(bare),"rev-parse","refs/heads/"+branch],check=True,capture_output=True,text=True).stdout.strip()
+            self.assertEqual(tip,head)
+
+    def test_merge_conflict_and_abort(self):
+        import subprocess
+        import git_repository as g
+        from git_actions import stage,commit_plan,commit
+        from workspace_data import git_status
+        with tempfile.TemporaryDirectory() as directory:
+            repo=Path(directory);g.init_repo(repo)
+            for k,v in (("user.name","Fixture"),("user.email","fixture@example.invalid")):
+                subprocess.run(["git","-C",directory,"config",k,v],check=True)
+            f=repo/"conflict"
+            def save(content,msg):
+                f.write_text(content);stage(repo,git_status(repo)[2][0]);commit(repo,msg,commit_plan(repo)[0])
+            save("base\n","base");main,head=g.current_tip(repo)
+            g.create_branch(repo,"feature",main,head,True)
+            save("feature\n","feature");feature,feature_tip=g.current_tip(repo)
+            g.switch_branch(repo,main,head,feature,feature_tip)
+            save("main\n","main");main,main_tip=g.current_tip(repo)
+            with self.assertRaises(RuntimeError):g.merge_branch(repo,feature,feature_tip,main,main_tip)
+            self.assertTrue(g.merge_in_progress(repo))
+            g.abort_merge(repo)
+            self.assertFalse(g.merge_in_progress(repo));self.assertEqual(f.read_text(),"main\n")
+            self.assertEqual(g.current_tip(repo),(main,main_tip))
+
 if __name__ == "__main__":
     unittest.main()
