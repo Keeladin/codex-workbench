@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
+from session_controller import SessionController, DraftStore, PendingRequest, is_reference_slash_command, TERMINAL
 from catalog import STARTER, discover
 from model_catalog import normalize_models, preferred_model, selected_options
 from inspector_views import FileExplorer, GitInspector
@@ -20,7 +21,7 @@ from chat_markdown import configure_markdown, insert_markdown
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview)
 
-VERSION = "0.1.13"
+VERSION = "0.1.14"
 APP_ID = "za.co.jacomvp.CodexWorkbench"
 ICON_NAME = "codex-workbench"
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
@@ -109,9 +110,13 @@ class Workbench(Adw.ApplicationWindow):
         self.rpc = None
         self.ready = False
         self.pending = {}
-        self.thread_id = None
-        self.turn_id = None
-        self.busy = False
+        self.session = SessionController()
+        self.drafts = DraftStore()
+        self.draft_permissions = {}
+        self.pending_submission = None
+        self.deferred_events = []
+        self.transport_generation = 0
+        self.closing = False
         self.stream_segments = {}
         self.executable = locate_codex()
         self.auth_state = "unknown"
@@ -136,6 +141,43 @@ class Workbench(Adw.ApplicationWindow):
         self.refresh_reference()
         self.check_cli(connect_after=True)
         self.git_poll=GLib.timeout_add_seconds(8,self.poll_git)
+
+    @property
+    def thread_id(self):return self.session.thread_id
+
+    @property
+    def turn_id(self):return self.session.turn_id
+
+    @property
+    def busy(self):return self.session.busy
+
+    def draft_key(self):
+        return self.drafts.key(self.project,self.thread_id)
+
+    def prompt_text(self):
+        buf=self.prompt.get_buffer()
+        return buf.get_text(buf.get_start_iter(),buf.get_end_iter(),False)
+
+    def save_draft(self):
+        if self.workspace_selected:
+            self.drafts.save(self.draft_key(),self.prompt_text())
+            self.draft_permissions[self.draft_key()]=self.permission_selection()
+
+    def restore_draft(self,permissions=None):
+        self.prompt.get_buffer().set_text(self.drafts.load(self.draft_key()) if self.workspace_selected else "")
+        sandbox,approval=permissions or self.draft_permissions.get(self.draft_key(),("read-only","never"))
+        self.sandbox_dropdown.set_selected(SANDBOX_MODES.index(sandbox))
+        self.approval_dropdown.set_selected(APPROVAL_POLICIES.index(approval))
+        self.permissions_changed()
+
+    def switch_thread(self,ident,migrate=False,permissions=None):
+        if ident==self.thread_id:return
+        old=self.draft_key()
+        self.save_draft()
+        self.session.select(ident)
+        self.clear_turn_reviews()
+        if migrate:self.drafts.move(old,self.draft_key())
+        self.restore_draft(permissions)
 
     def build(self):
         root = box(spacing=0)
@@ -362,6 +404,8 @@ class Workbench(Adw.ApplicationWindow):
         self.terminal_toggle.connect("toggled",lambda b:self.set_terminal_visible(b.get_active()))
         foot.append(self.terminal_toggle)
         self.status=label("Not connected");self.status.set_hexpand(True);self.status.set_ellipsize(3);foot.append(self.status)
+        self.reconnect_btn=button("Reconnect",self.recover_clicked,"Reconnect and reconcile the current conversation without resending prompts")
+        self.reconnect_btn.add_css_class("flat");foot.append(self.reconnect_btn)
         foot.append(label("Codex Workbench "+VERSION,"dim-label"));root.append(foot)
         self.say("Welcome to Codex Workbench", "Choose a workspace and connect your local Codex CLI. The reference library works offline.")
         self.permissions_changed()
@@ -558,8 +602,16 @@ class Workbench(Adw.ApplicationWindow):
         has_text=bool(prompt_buffer.get_text(prompt_buffer.get_start_iter(),prompt_buffer.get_end_iter(),False).strip())
         self.send_btn.set_sensitive(available and has_text)
         self.send_btn.set_visible(not self.busy)
-        self.stop_btn.set_sensitive(self.busy and bool(self.turn_id))
-        self.stop_btn.set_visible(self.busy)
+        self.stop_btn.set_sensitive(self.ready and self.rpc is not None and bool(self.turn_id) and
+                                    self.session.operation is None and self.session.phase!="interrupting")
+        self.stop_btn.set_visible(self.session.phase in ("starting","running","interrupting","uncertain"))
+        self.stop_btn.set_tooltip_text("Interrupt current turn" if self.turn_id else "Waiting for server to confirm the turn identity")
+        self.prompt.set_editable(self.session.phase!="starting" and self.session.operation not in ("start","resume","reconcile"))
+        if hasattr(self,"reconnect_btn"):
+            uncertain=self.session.phase=="uncertain"
+            self.reconnect_btn.set_label("Recheck session" if self.ready else "Reconnect")
+            self.reconnect_btn.set_visible((uncertain and self.ready) or (not self.ready and self.rpc is None and self.workspace_selected))
+            self.reconnect_btn.set_sensitive(self.session.operation is None and self.auth_state!="checking")
         self.settings_btn.set_sensitive(not self.busy)
         self.project_list.set_sensitive(not self.busy and not git_busy)
         self.session_list.set_sensitive(not self.busy and not git_busy)
@@ -570,6 +622,7 @@ class Workbench(Adw.ApplicationWindow):
         self.sandbox_dropdown.set_sensitive(not self.busy)
         self.approval_dropdown.set_sensitive(not self.busy)
         self.terminal_toggle.set_sensitive(self.workspace_selected)
+        self.permissions_changed()
         if self.setup_update:self.setup_update()
 
     def prompt_changed(self,buffer):
@@ -610,9 +663,20 @@ class Workbench(Adw.ApplicationWindow):
         self.sandbox_dropdown.set_tooltip_text(descriptions[sandbox])
         self.approval_dropdown.set_tooltip_text(policies[approval])
         policy_label={"never":"Never ask","on-request":"On request","untrusted":"Untrusted"}
-        self.mode.set_text(("Read-only" if sandbox=="read-only" else "Workspace write")+" · "+policy_label[approval])
-        self.mode.set_tooltip_text(descriptions[sandbox]+" "+policies[approval])
-        if sandbox=="workspace-write":
+        if self.session.phase=="uncertain":
+            self.mode.set_text("Active state unverified")
+            self.mode.set_tooltip_text("Recheck the conversation before sending another prompt or granting approval.")
+        elif self.session.phase in ("running","interrupting","starting"):
+            active_sandbox=self.active_sandbox_mode
+            active_approval=self.active_approval_policy
+            sandbox_label={"read-only":"Read-only","workspace-write":"Workspace write"}.get(active_sandbox,"Sandbox unverified")
+            self.mode.set_text(sandbox_label+" · "+policy_label[active_approval])
+            self.mode.set_tooltip_text("Active turn · "+descriptions.get(active_sandbox,"The active sandbox profile is not controlled or verified by Workbench.")+" "+policies[active_approval])
+        else:
+            self.mode.set_text(("Read-only" if sandbox=="read-only" else "Workspace write")+" · "+policy_label[approval])
+            self.mode.set_tooltip_text(descriptions[sandbox]+" "+policies[approval])
+        displayed=self.active_sandbox_mode if self.session.phase in ("running","interrupting","starting") else sandbox
+        if displayed!="read-only" or self.session.phase=="uncertain":
             self.mode.remove_css_class("dim-label")
             self.mode.add_css_class("permission-write")
         else:
@@ -646,7 +710,7 @@ class Workbench(Adw.ApplicationWindow):
             actions=box(Gtk.Orientation.HORIZONTAL)
             allow=button("Approve once",lambda _,rid=request_id:self.decide_approval(rid,"accept"),
                          "Approve this exact request only; no persistent policy change")
-            allow.set_sensitive(record["accept"])
+            allow.set_sensitive(record["accept"] and self.ready and self.session.phase!="uncertain" and self.session.operation is None)
             actions.append(allow)
             decline=button("Decline",lambda _,rid=request_id:self.decide_approval(rid,"decline"),"Decline this request, continue the turn")
             actions.append(decline)
@@ -663,7 +727,7 @@ class Workbench(Adw.ApplicationWindow):
         if not record or decision not in ("accept","decline","cancel"):return
         if decision=="accept" and not record["accept"]:return
         if record["threadId"]!=self.thread_id or record["turnId"]!=self.turn_id or not self.busy:return
-        if decision=="accept" and self.active_approval_policy=="never":return
+        if decision=="accept" and (self.active_approval_policy=="never" or not self.ready or self.session.phase=="uncertain" or self.session.operation):return
         # Remove before sending to make the callback one-shot; never replay an uncertain result.
         self.approvals.pop(request_id,None)
         self.reviewed_request_ids.add(request_id)
@@ -674,6 +738,10 @@ class Workbench(Adw.ApplicationWindow):
             self.log("Approval decision sent: "+decision+" · "+record["title"])
         except Exception:
             self.log("Approval delivery failed or uncertain. Do not retry automatically.")
+            self.session.phase="uncertain"
+            self.render_approvals()
+            self.set_status("Approval delivery uncertain · recheck session")
+            self.update_controls()
 
     def clear_turn_reviews(self):
         self.approvals.clear()
@@ -689,7 +757,9 @@ class Workbench(Adw.ApplicationWindow):
             self.log("Additional permission profile declined: no automatic or broad grants")
         elif method in REVIEWABLE:
             if ident in self.reviewed_request_ids:return
-            active=(self.busy and self.thread_id and self.turn_id and
+            if (self.session.phase=="starting" or (self.session.phase=="uncertain" and self.session.active_hint and not self.turn_id)) and self.thread_id==params.get("threadId") and params.get("turnId"):
+                self.turn_started({"id":params["turnId"],"status":"inProgress"})
+            active=(self.busy and self.ready and self.thread_id and self.turn_id and
                     params.get("threadId")==self.thread_id and params.get("turnId")==self.turn_id)
             if not active or self.active_approval_policy=="never":
                 self.reviewed_request_ids.add(ident)
@@ -706,6 +776,8 @@ class Workbench(Adw.ApplicationWindow):
         else:
             self.rpc.reject(ident)
             self.log("Unsupported server request declined: "+method)
+            self.set_status("Unsupported agent request · see Activity")
+            self.say("Workbench","This client does not yet support "+method+". The request was declined; no permission was granted.")
 
     def current_model(self):
         i=self.model_dropdown.get_selected()
@@ -836,7 +908,7 @@ class Workbench(Adw.ApplicationWindow):
             return
         if self.ready:
             self.auth_state="authenticated"
-            self.set_status("Connected · authenticated with Codex")
+            if not self.busy:self.set_status("Connected · authenticated with Codex")
             self.update_controls()
             return
         self.auth_state="checking"
@@ -933,8 +1005,14 @@ class Workbench(Adw.ApplicationWindow):
     def select_project(self,_,row):
         if not row:return
         if self.workspace_selected and row.path==self.project:return
-        self.project=row.path;self.workspace_selected=True;self.thread_id=None;self.turn_id=None
-        self.reset_permissions()
+        if self.busy or self.git_inspector.operation:
+            if self.workspace_selected and self.project in self.projects:
+                self.project_list.select_row(self.project_list.get_row_at_index(self.projects.index(self.project)))
+            return
+        self.save_draft()
+        self.project=row.path;self.workspace_selected=True;self.session.select(None)
+        self.pending_submission=None
+        self.restore_draft()
         self.clear_turn_reviews()
         self.project_title.set_text(self.project.name)
         self.project_path.set_text(str(self.project))
@@ -975,36 +1053,100 @@ class Workbench(Adw.ApplicationWindow):
             GLib.idle_add(done)
         threading.Thread(target=work,daemon=True).start()
 
-    def request(self,method,params,callback):
-        if not self.rpc:return
+    def report_failure(self,method,message,kind,context):
+        detail=str(message)[:3000]
+        text=method+" · "+detail
+        self.log("Request "+kind+": "+text)
+        self.set_status("Request "+kind+": "+method+" · see Activity")
+        if method not in ("thread/list","model/list") and context==self.draft_key():
+            self.say("Codex error",text)
+
+    def request_failed(self,record,message,kind):
+        if record.on_error:
+            try:record.on_error(kind)
+            except Exception as e:self.log("Error recovery failed: "+str(e)[:500])
+        self.report_failure(record.method,message,kind,record.context)
+        self.update_controls()
+
+    def request_timeout(self,ident,generation):
+        if generation!=self.transport_generation:return False
+        record=self.pending.pop(ident,None)
+        if record:
+            record.timeout=0
+            self.request_failed(record,"No response received. Delivery may be uncertain; no automatic retry.","timeout")
+        return False
+
+    def request(self,method,params,callback,on_error=None):
+        record=PendingRequest(method,callback,on_error,context=self.draft_key())
+        if not self.rpc:
+            self.request_failed(record,"App-server is disconnected.","delivery")
+            return None
         try:
-            ident=self.rpc.request(method,params);self.pending[ident]=callback;return ident
+            ident=self.rpc.request(method,params)
+            self.pending[ident]=record
+            record.timeout=GLib.timeout_add_seconds(90 if method in ("thread/start","thread/resume","turn/start") else 45,
+                                                   self.request_timeout,ident,self.transport_generation)
+            return ident
         except Exception as e:
-            self.set_status(str(e));return None
+            self.request_failed(record,str(e),"delivery")
+            return None
+
+    def cancel_pending(self):
+        for record in self.pending.values():
+            if record.timeout:GLib.source_remove(record.timeout)
+        self.pending.clear()
+
+    def receive_message(self,generation,message):
+        if generation==self.transport_generation and not self.closing:self.handle_message(message)
+        return False
 
     def connect_codex(self,*_):
-        if self.rpc or not self.executable or self.auth_state!="authenticated":return
+        if self.rpc or not self.executable or self.auth_state!="authenticated" or self.closing:return
         self.set_status("Connecting to local app-server…")
+        self.transport_generation+=1;generation=self.transport_generation
         try:
-            self.rpc=Rpc(self.executable,lambda m:GLib.idle_add(self.handle_message,m),lambda:GLib.idle_add(self.disconnected),str(self.project))
-            self.request("initialize",{"clientInfo":{"name":"codex_workbench","title":"Codex Workbench","version":VERSION}},self.initialized)
+            self.rpc=Rpc(self.executable,lambda m:GLib.idle_add(self.receive_message,generation,m),
+                         lambda:GLib.idle_add(self.disconnected,generation),str(self.project))
+            self.request("initialize",{"clientInfo":{"name":"codex_workbench","title":"Codex Workbench","version":VERSION}},
+                         self.initialized,lambda _:self.connection_failed())
         except Exception as e:
             self.rpc=None;self.set_status("Connection failed: "+str(e))
         self.update_controls()
+
+    def connection_failed(self):
+        rpc=self.rpc
+        self.disconnected(self.transport_generation)
+        if rpc:rpc.close()
 
     def initialized(self,result):
         self.rpc.notify("initialized");self.ready=True
         self.set_status("Connected · authenticated with Codex")
         self.log("Connected to Codex app-server")
+        if self.thread_id:self.recover_session()
         self.update_controls();self.refresh_models();self.refresh_sessions();self.scan_reference()
 
-    def disconnected(self):
-        self.finish_streams()
-        self.ready=False;self.rpc=None;self.busy=False;self.pending.clear();self.thread_id=None;self.turn_id=None
-        self.clear_turn_reviews()
-        self.reset_permissions()
-        self.set_status("App-server disconnected");self.update_controls()
+    def disconnected(self,generation=None):
+        if self.closing or (generation is not None and generation!=self.transport_generation):return False
+        self.transport_generation+=1
+        self.finish_streams();self.save_draft()
+        self.ready=False;self.rpc=None;self.cancel_pending()
+        previous=self.thread_id
+        self.session.disconnected()
+        if previous!=self.thread_id:self.restore_draft()
+        self.deferred_events.clear();self.clear_turn_reviews()
+        self.set_status("Disconnected · conversation retained; reconnect before sending" if self.thread_id else "App-server disconnected")
+        self.log("App-server disconnected. No pending request will be replayed.")
+        self.update_controls()
         return False
+
+    def recover_clicked(self,*_):
+        if self.ready:self.recover_session()
+        elif self.auth_state=="authenticated":self.connect_codex()
+        else:self.check_cli(connect_after=True)
+
+    def recover_session(self):
+        if not self.ready or not self.thread_id or self.session.operation:return
+        self.open_thread(self.thread_id,recover=True)
 
     def selected_session(self):
         row=self.session_list.get_selected_row()
@@ -1083,9 +1225,10 @@ class Workbench(Adw.ApplicationWindow):
         params={"cwd":cwd,"limit":50,"archived":archived,"sourceKinds":["cli","vscode","appServer"]}
         if query:params["searchTerm"]=query
         if more and self.session_cursor:params["cursor"]=self.session_cursor
-        else:self.session_cursor=None;self.session_data=[];self.render_sessions()
+        else:self.session_cursor=None
         def done(result):
             if generation!=self.session_generation or cwd!=str(self.project):return
+            if not more:self.session_data=[]
             known={t["id"] for t in self.session_data}
             for thread in result.get("data",[]):
                 if thread.get("cwd") and Path(thread["cwd"])!=Path(cwd):continue
@@ -1098,10 +1241,12 @@ class Workbench(Adw.ApplicationWindow):
         if not self.session_actions_available():return
         if method not in ("thread/name/set","thread/archive","thread/unarchive","thread/delete"):return
         if not any(t.get("id")==params.get("threadId") for t in self.session_data):return
-        self.busy=True;self.update_controls()
+        self.session.begin_operation("session-change");self.update_controls()
         def done(_result):
-            if method in ("thread/archive","thread/delete") and self.thread_id==params["threadId"]:
-                self.thread_id=None;self.turn_id=None;self.reset_transcript()
+            if method in ("thread/archive","thread/delete") and self.thread_id==params["threadId"] and self.session.phase in ("idle","failed"):
+                old_key=self.draft_key()
+                self.switch_thread(None);self.reset_transcript()
+                if method=="thread/delete":self.drafts.forget(old_key)
                 if method=="thread/delete":
                     self.say("Session deleted","Start a new session or select another conversation.")
                 else:self.say("Session archived","Start a new session or restore it from archived sessions.")
@@ -1109,8 +1254,11 @@ class Workbench(Adw.ApplicationWindow):
             elif method=="thread/archive":self.set_status("Session archived.")
             elif method=="thread/unarchive":self.set_status("Session restored.")
             elif method=="thread/name/set":self.set_status("Session renamed.")
-            self.busy=False;self.update_controls();self.refresh_sessions()
-        if self.request(method,params,done) is None:self.busy=False;self.update_controls()
+            if method=="thread/delete":
+                key=self.drafts.key(self.project,params["threadId"])
+                self.drafts.forget(key);self.draft_permissions.pop(key,None)
+            self.session.end_operation();self.update_controls();self.refresh_sessions()
+        self.request(method,params,done,lambda _:self.session.end_operation())
 
     def rename_session(self,*_,thread=None):
         thread=thread or self.selected_session()
@@ -1155,29 +1303,64 @@ class Workbench(Adw.ApplicationWindow):
 
     def new_session(self,*_,after=None):
         if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
-        self.busy=True;self.update_controls()
+        self.session.begin_operation("start");self.update_controls()
+        sandbox,approval=self.permission_selection()
         def done(result):
-            self.thread_id=result["thread"]["id"];self.busy=False
+            thread=result["thread"];ident=thread["id"]
+            if Path(thread.get("cwd") or self.project).resolve()!=Path(self.project).resolve():
+                raise RuntimeError("Server returned a different workspace")
+            self.switch_thread(ident,migrate=after is not None,permissions=(sandbox,approval))
+            self.session.end_operation()
             self.reset_transcript()
             self.say("New session","Sandbox: "+sandbox+" · approvals: "+approval+". Send a message to begin.")
             self.update_controls();self.refresh_sessions()
             if after:after()
-        sandbox,approval=self.permission_selection()
         params={"cwd":str(self.project),"sandbox":sandbox,"approvalPolicy":approval}
         selected=self.selection_options()
         if "model" in selected:params["model"]=selected["model"]
-        self.request("thread/start",params,done)
+        self.request("thread/start",params,done,lambda _:self.session.end_operation())
 
     def resume_session(self,_,row):
         if self.archived_toggle.get_active():
             self.set_status("Restore the archived session before resuming.")
             return
         if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
-        self.busy=True;self.update_controls()
+        if Path(row.thread.get("cwd") or self.project).resolve()!=Path(self.project).resolve():return
+        self.open_thread(row.thread["id"])
+
+    def open_thread(self,ident,recover=False):
+        if self.session.operation:return
+        self.session.begin_operation("reconcile" if recover else "resume",ident)
+        self.deferred_events.clear()
+        self.update_controls()
+        def failed(kind):
+            if recover or kind!="rpc" or self.deferred_events:
+                self.switch_thread(ident)
+                self.session.phase="uncertain"
+            self.session.end_operation()
+            # Never replay an unreviewed pending approval to a different conversation.
+            for event in self.deferred_events:
+                if "id" in event and "method" in event and self.rpc:
+                    try:self.rpc.reject(event["id"])
+                    except Exception:pass
+            self.deferred_events.clear()
         def done(result):
-            thread=result["thread"];self.thread_id=thread["id"];self.reset_transcript()
-            self.say("Resumed session",thread.get("name") or thread.get("preview") or self.thread_id)
-            # Inherit stored settings when the response does not expose a model.
+            thread=result["thread"]
+            if thread["id"]!=ident or Path(thread.get("cwd") or self.project).resolve()!=Path(self.project).resolve():
+                raise RuntimeError("Server returned a different conversation or workspace")
+            previous_turn=self.turn_id
+            self.switch_thread(ident)
+            self.session.hydrate(thread)
+            if not self.session.busy or previous_turn!=self.turn_id:self.clear_turn_reviews()
+            self.active_approval_policy=result.get("approvalPolicy") if result.get("approvalPolicy") in APPROVAL_POLICIES else "never"
+            policy=result.get("sandbox") or {}
+            self.active_sandbox_mode={"workspaceWrite":"workspace-write","readOnly":"read-only"}.get(policy.get("type") if isinstance(policy,dict) else None,"unknown")
+            # Retain the visible transcript if recovery returns metadata only.
+            preserve=recover and not any(t.get("items") for t in thread.get("turns",[]))
+            if not preserve:
+                self.reset_transcript()
+                self.say("Recovered session" if recover else "Resumed session",thread.get("name") or thread.get("preview") or ident)
+            else:self.log("Reconnected to "+ident+"; visible history preserved")
             model_id=result.get("model") or thread.get("model")
             effort=result.get("reasoningEffort") or thread.get("reasoningEffort")
             self.apply_model(model_id,effort,inherit_effort=not bool(effort))
@@ -1186,59 +1369,170 @@ class Workbench(Adw.ApplicationWindow):
                     if item.get("type")=="userMessage":
                         self.say("You","\n".join(x.get("text","") for x in item.get("content",[]) if x.get("type")=="text"))
                     elif item.get("type")=="agentMessage":self.say("Codex",item.get("text",""))
-            self.busy=False;self.update_controls()
-        sandbox,approval=self.permission_selection()
-        self.request("thread/resume",{"threadId":row.thread["id"],"cwd":str(self.project),"sandbox":sandbox,"approvalPolicy":approval},done)
+            if recover and self.pending_submission:
+                self.say("Workbench","A previous prompt had uncertain delivery. Its draft was preserved; check this conversation before sending it again. Workbench did not retry.")
+                self.pending_submission=None
+            self.set_status("Active turn recovered · Stop is available" if self.turn_id else
+                            "Turn identity unconfirmed · recheck session before sending" if self.session.phase=="uncertain" else
+                            "Connected · conversation ready")
+            queued,self.deferred_events=self.deferred_events,[]
+            if self.session.phase=="uncertain" and self.session.active_hint:
+                for event in queued:
+                    params=event.get("params") or {}
+                    if event.get("method") in REVIEWABLE and params.get("turnId") and params["turnId"] not in self.session.finished:
+                        self.session.observe_started({"id":params["turnId"],"status":"inProgress"})
+                        break
+            for event in queued:self.handle_message(event)
+            if self.session.phase=="uncertain" and self.session.active_hint:
+                # Newer paginated threads may omit the live turn from resume.
+                def latest(result):
+                    if self.thread_id!=ident or self.session.phase!="uncertain":return
+                    active=[t for t in result.get("data",[]) if t.get("status")=="inProgress"]
+                    if len(active)==1 and self.session.observe_started(active[0]):
+                        self.set_status("Active turn recovered · Stop is available")
+                    self.update_controls()
+                self.request("thread/turns/list",{"threadId":ident,"limit":10,"sortDirection":"desc"},latest)
+            self.render_approvals()
+            self.update_controls()
+        # Rejoin without overwriting the existing thread's permissions; future turns explicitly set them.
+        # A normal resume keeps the user's selected policy for subsequent turns only.
+        self.request("thread/resume",{"threadId":ident},done,failed)
 
     def send_prompt(self,*_):
         if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
-        buf=self.prompt.get_buffer();text=buf.get_text(buf.get_start_iter(),buf.get_end_iter(),False).strip()
+        raw=self.prompt_text();text=raw.strip()
         if not text:return
-        if text.startswith("/"):
-            self.say("Workbench","Slash commands are not sent as prompts in 0.1. Use the integrated reference and terminal for these commands.")
+        if is_reference_slash_command(text,self.catalog):
+            self.say("Workbench","This reference-only slash command is not supported in the GUI. Use the integrated terminal.")
             return
+        workspace=self.project
         def send():
-            self.busy=True;self.finish_streams();self.clear_turn_reviews();self.update_controls()
-            self.say("You",text);buf.set_text("")
+            if self.project!=workspace or not self.thread_id or self.prompt_text()!=raw:return
+            generation=self.session.begin_turn()
+            self.pending_submission=(generation,self.draft_key(),raw,text)
+            self.finish_streams();self.clear_turn_reviews()
             options=self.selection_options()
             self.active_sandbox_mode,self.active_approval_policy=self.permission_selection()
+            self.update_controls()
             params={"threadId":self.thread_id,"input":[{"type":"text","text":text}],"cwd":str(self.project)}
             params.update(turn_permissions(self.active_sandbox_mode,self.active_approval_policy,self.project))
             params.update(options)
             self.log("Turn permissions: "+self.active_sandbox_mode+" · "+self.active_approval_policy)
             if options:self.log("Turn settings: "+options["model"]+" · "+options.get("effort","default"))
-            self.request("turn/start",params,lambda r:self.turn_started(r.get("turn",{})))
+            def done(result):
+                if self.session.generation!=generation:return
+                turn=result["turn"]
+                if not turn.get("id"):raise ValueError("Turn identity missing")
+                if turn.get("status") in TERMINAL:self.complete_turn(turn)
+                else:self.turn_started(turn)
+            def failed(kind):
+                self.session.start_failed(generation,kind=="rpc")
+                if self.session.phase=="failed":self.pending_submission=None
+                elif self.session.phase=="uncertain":self.log("Prompt delivery uncertain; draft preserved. Recheck session; never automatically resend.")
+            self.request("turn/start",params,done,failed)
         if self.thread_id:send()
         else:self.new_session(after=send)
 
+    def accept_submission(self):
+        submission=self.pending_submission
+        if not submission:return
+        generation,key,raw,text=submission
+        if generation!=self.session.generation or key!=self.draft_key():return
+        self.pending_submission=None
+        self.say("You",text)
+        self.drafts.forget(key)
+        if self.prompt_text()==raw:self.prompt.get_buffer().set_text("")
+
     def turn_started(self,turn):
-        if self.busy:self.turn_id=turn.get("id")
+        if self.session.phase in ("idle","failed"):
+            self.active_approval_policy="never"
+            self.active_sandbox_mode="unknown"
+        if self.session.observe_started(turn):
+            self.accept_submission()
+            self.set_status("Agent running")
         self.update_controls()
 
     def stop_turn(self,*_):
-        if self.turn_id and self.thread_id:
-            self.request("turn/interrupt",{"threadId":self.thread_id,"turnId":self.turn_id},lambda _: self.log("Interrupt requested"))
+        if not self.ready or not self.rpc or self.session.operation or not self.turn_id or self.session.phase=="interrupting":return
+        ident=self.turn_id
+        self.session.phase="interrupting";self.update_controls()
+        def done(_):
+            if self.turn_id==ident and self.session.phase=="interrupting":
+                # An acknowledgement is not a completion; retain the turn and allow a manual repeat.
+                self.session.phase="running"
+                self.set_status("Interrupt requested · waiting for turn completion")
+                self.log("Interrupt requested");self.update_controls()
+        def failed(kind):
+            if self.turn_id==ident:
+                self.session.phase="running" if kind=="rpc" else "uncertain"
+        self.request("turn/interrupt",{"threadId":self.thread_id,"turnId":ident},done,failed)
+
+    def complete_turn(self,turn):
+        if not self.session.observe_completed(turn):return
+        self.accept_submission();self.finish_streams()
+        self.clear_turn_reviews()
+        status=turn.get("status","unknown")
+        error=turn.get("error")
+        if error:self.show_agent_error(error,False)
+        self.set_status("Turn "+status+(" · see conversation" if error else ""))
+        self.update_controls();self.refresh_sessions();self.refresh_git();self.file_explorer.refresh(preserve=True)
+        self.log("Turn completed: "+status)
+
+    def show_agent_error(self,error,will_retry):
+        if not isinstance(error,dict):error={"message":str(error)}
+        message=str(error.get("message") or "Unknown agent error")[:2000]
+        detail=error.get("additionalDetails")
+        if detail:message+="\n"+str(detail)[:1500]
+        reason=error.get("codexErrorInfo")
+        if reason:message+="\nError type: "+str(reason)[:500]
+        message+="\n"+("Codex will retry this operation." if will_retry else "See Activity; no request was automatically resent by Workbench.")
+        self.say("Codex error",message);self.log(message)
+        self.set_status("Agent error · "+("retrying" if will_retry else "see conversation"))
 
     def handle_message(self,m):
+        p=m.get("params") or {}
+        if self.session.operation in ("resume","reconcile") and p.get("threadId")==self.session.target:
+            if len(self.deferred_events)<500:
+                self.deferred_events.append(m);return False
+            self.log("Resume event buffer full; review session again")
         if "id" in m and "method" in m:
             try:self.handle_server_request(m)
             except Exception:
                 self.log("Server request handling failed. No approval was granted.")
+                self.set_status("Server request failed · see Activity")
             return False
         if "id" in m:
-            callback=self.pending.pop(m["id"],None)
+            record=self.pending.pop(m["id"],None)
+            if not record:return False
+            if record.timeout:GLib.source_remove(record.timeout)
             if "error" in m:
-                self.busy=False;self.update_controls()
-                self.say("Codex error",str(m["error"].get("message","Unknown error")))
-                self.set_status("Request failed; see conversation")
-            elif callback:
-                try:callback(m.get("result",{}))
-                except Exception as e:self.busy=False;self.update_controls();self.log("Response error: "+str(e))
+                self.request_failed(record,(m["error"] or {}).get("message","Unknown error"),"rpc")
+            else:
+                try:record.callback(m.get("result",{}))
+                except Exception as e:self.request_failed(record,str(e),"response")
             return False
-        method=m.get("method","");p=m.get("params",{})
+        method=m.get("method","")
         if p.get("threadId") and p["threadId"]!=self.thread_id:return False
+        if p.get("turnId") and (p["turnId"] in self.session.finished or
+                               (self.turn_id and p["turnId"]!=self.turn_id)):return False
         if method=="turn/started":
-            if self.busy:self.turn_started(p.get("turn",{}))
+            if p.get("threadId")==self.thread_id and self.thread_id:self.turn_started(p.get("turn",{}))
+        elif method=="thread/status/changed":
+            status=p.get("status") or {}
+            if isinstance(status,dict) and status.get("type")=="active" and self.session.phase in ("idle","failed","starting") and not self.turn_id:
+                self.session.active_hint=True
+                if self.session.phase!="starting":
+                    self.active_approval_policy="never"
+                    self.active_sandbox_mode="unknown"
+                    self.session.phase="uncertain"
+                self.set_status("Thread active · waiting for confirmed turn identity" if self.session.phase=="starting" else "Thread became active · recheck session for turn identity")
+                self.update_controls()
+        elif method=="error":
+            retry=bool(p.get("willRetry"))
+            self.show_agent_error(p.get("error") or {},retry)
+            if not retry and self.session.phase in ("starting","running","interrupting"):
+                self.session.phase="uncertain"
+                self.render_approvals();self.update_controls()
         elif method=="serverRequest/resolved":
             self.approvals.pop(p.get("requestId"),None)
             self.reviewed_request_ids.add(p.get("requestId"))
@@ -1267,9 +1561,7 @@ class Workbench(Adw.ApplicationWindow):
                         updated=True
                 if updated:self.render_approvals()
         elif method=="turn/completed":
-            self.finish_streams()
-            self.busy=False;self.turn_id=None;self.clear_turn_reviews();self.update_controls();self.refresh_sessions();self.refresh_git();self.file_explorer.refresh(preserve=True)
-            self.log("Turn completed: "+str(p.get("turn",{}).get("status","unknown")))
+            if p.get("threadId")==self.thread_id and self.thread_id:self.complete_turn(p.get("turn",{}))
         return False
 
     def open_docs(self,*_):
@@ -1389,6 +1681,7 @@ class Workbench(Adw.ApplicationWindow):
         if not self.ready and self.auth_state!="checking":self.check_cli(connect_after=True)
 
     def quit_client(self,*_):
+        self.closing=True;self.cancel_pending();self.transport_generation+=1
         if getattr(self,"git_poll",0):GLib.source_remove(self.git_poll);self.git_poll=0
         self.file_explorer.stop_monitors();self.terminal_panel.close();self.git_inspector.repo_controls.close()
         if self.rpc:self.rpc.close()

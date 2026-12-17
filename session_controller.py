@@ -1,0 +1,154 @@
+"""Pure state and draft isolation for the Codex app-server session lifecycle."""
+from dataclasses import dataclass
+from pathlib import Path
+
+TERMINAL = {"completed", "interrupted", "failed"}
+
+@dataclass
+class PendingRequest:
+    method: str
+    callback: object
+    on_error: object = None
+    timeout: int = 0
+    context: object = None
+
+class SessionController:
+    def __init__(self):
+        self.thread_id = None
+        self.turn_id = None
+        self.phase = "idle"
+        self.active_hint = False
+        self.operation = None
+        self.target = None
+        self.generation = 0
+        self.finished = set()
+
+    @property
+    def busy(self):
+        return self.operation is not None or self.phase in {
+            "starting", "running", "interrupting", "uncertain"}
+
+    def select(self, thread_id):
+        self.thread_id = thread_id
+        self.turn_id = None
+        self.phase = "idle"
+        self.active_hint = False
+        self.operation = self.target = None
+        self.generation += 1
+        self.finished.clear()
+
+    def begin_operation(self, operation, target=None):
+        self.operation, self.target = operation, target
+
+    def end_operation(self):
+        self.operation = self.target = None
+
+    def begin_turn(self):
+        if self.busy or not self.thread_id:
+            raise RuntimeError("Conversation is not ready for a new turn")
+        self.generation += 1
+        self.turn_id = None
+        self.phase = "starting"
+        self.active_hint = False
+        return self.generation
+
+    def observe_started(self, turn):
+        ident = turn.get("id")
+        if not ident or ident in self.finished:
+            return False
+        if self.turn_id and self.turn_id != ident:
+            return False
+        if turn.get("status") in TERMINAL:
+            return False
+        self.turn_id = ident
+        self.active_hint = True
+        if self.phase != "interrupting":
+            self.phase = "running"
+        return True
+
+    def observe_completed(self, turn):
+        ident = turn.get("id")
+        if not ident or ident in self.finished or turn.get("status") not in TERMINAL:
+            return False
+        if self.turn_id and ident != self.turn_id:
+            return False
+        if not self.turn_id and self.phase not in ("starting", "uncertain"):
+            return False
+        self.finished.add(ident)
+        self.phase = "failed" if turn["status"] == "failed" else "idle"
+        self.turn_id = None
+        self.active_hint = False
+        return True
+
+    def start_failed(self, generation, definitive):
+        if generation != self.generation or self.phase not in ("starting", "running", "interrupting"):
+            return
+        if self.turn_id:
+            return  # observed server activity takes precedence over request failure
+        self.phase = "failed" if definitive and not self.active_hint else "uncertain"
+
+    def disconnected(self):
+        # The same thread (or a thread being resumed) must be reconciled before sending.
+        if self.target and self.target != self.thread_id:
+            self.select(self.target)
+        self.end_operation()
+        self.phase = "uncertain" if self.thread_id else "idle"
+        self.active_hint = False
+        self.generation += 1
+
+    def hydrate(self, thread):
+        """Trust current runtime status over a stale historical inProgress turn."""
+        ident = thread.get("id")
+        if not ident:
+            raise ValueError("Missing thread identity")
+        if self.thread_id != ident:
+            self.select(ident)
+        else:
+            self.end_operation()
+        turns = thread.get("turns") or []
+        self.finished.update(t["id"] for t in turns if t.get("id") and t.get("status") in TERMINAL)
+        active = [t["id"] for t in turns if t.get("id") and t.get("status") == "inProgress"
+                  and t["id"] not in self.finished]
+        status = thread.get("status") or {}
+        status = status.get("type") if isinstance(status, dict) else status
+        self.active_hint = status=="active" or bool(active) and status not in ("idle","systemError")
+        if status in ("idle", "systemError"):
+            self.turn_id = None
+            self.phase = "failed" if status == "systemError" else "idle"
+        elif status == "active" or active:
+            self.turn_id = active[-1] if len(active) == 1 else None
+            self.phase = "running" if self.turn_id else "uncertain"
+        else:
+            self.turn_id = None
+            self.phase = "uncertain"
+
+class DraftStore:
+    """In-memory only: never write potentially sensitive unsent prompts to disk."""
+    def __init__(self):
+        self.values = {}
+
+    @staticmethod
+    def key(workspace, thread_id):
+        return (str(Path(workspace).resolve()), thread_id)
+
+    def save(self, key, text):
+        if text:
+            self.values[key] = text
+        else:
+            self.values.pop(key, None)
+
+    def load(self, key):
+        return self.values.get(key, "")
+
+    def move(self, source, destination):
+        if source != destination:
+            self.save(destination, self.values.pop(source, ""))
+
+    def forget(self, key):
+        self.values.pop(key, None)
+
+def is_reference_slash_command(text, catalog):
+    # Only explicit reference commands, never arbitrary absolute paths.
+    first = text.strip().split(maxsplit=1)
+    return bool(first and any(category == "Slash" and command == first[0]
+                              for command, category, _ in catalog))

@@ -269,7 +269,21 @@ def github_create(repo,name,visibility):
     gh_command(repo,["repo","create",name,"--"+visibility],timeout=90)
     return "https://github.com/"+name+".git"
 
-def github_publish(repo,name,visibility,remote,branch,head):
+def require_publish_root(repo,workspace):
+    root=repo_root(workspace)
+    if root is None or Path(repo).resolve()!=root or Path(workspace).resolve()!=root:
+        raise ValueError("Publishing requires the repository root as the selected workspace. Select the root: "+str(root or repo))
+    return root
+
+def publication_plan(repo,workspace):
+    root=require_publish_root(repo,workspace)
+    branch,head=current_tip(root)
+    names=checked(root,["ls-tree","-r","--name-only","-z",head])
+    files=[display_path(os.fsdecode(n)) for n in names.split(b"\0") if n]
+    return branch,head,files
+
+def github_publish(repo,name,visibility,remote,branch,head,*,workspace):
+    repo=require_publish_root(repo,workspace)
     verify_tip(repo,branch,head);remote=name_ok(remote)
     if any(r["name"]==remote for r in remotes(repo)):raise ValueError("Choose an unused remote name.")
     url=github_create(repo,name,visibility)

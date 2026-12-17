@@ -296,8 +296,15 @@ class RepositoryLifecycleTests(unittest.TestCase):
             stage(repo,git_status(repo)[2][0]);commit(repo,"fixture",commit_plan(repo)[0])
             subprocess.run(["git","-C",directory,"init","--bare",str(bare)],check=True,capture_output=True)
             branch,head=g.current_tip(repo)
+            nested=repo/"nested";nested.mkdir()
             with patch.object(g,"github_create",return_value=str(bare)) as create:
-                result=g.github_publish(repo,"fixture/project","private","origin",branch,head)
+                with self.assertRaisesRegex(ValueError,"repository root"):
+                    g.github_publish(repo,"fixture/project","private","origin",branch,head,workspace=nested)
+                with self.assertRaisesRegex(ValueError,"repository root"):
+                    g.github_publish(nested,"fixture/project","private","origin",branch,head,workspace=nested)
+                create.assert_not_called()
+                self.assertEqual(g.publication_plan(repo,repo),(branch,head,["file.txt"]))
+                result=g.github_publish(repo,"fixture/project","private","origin",branch,head,workspace=repo)
                 create.assert_called_once_with(repo,"fixture/project","private")
                 self.assertEqual(result,str(bare))
             self.assertEqual(g.sync_plan(repo)[3:],("origin",branch))
@@ -346,6 +353,67 @@ class GitHubAuthStatusTests(unittest.TestCase):
             self.assertEqual(github_auth_status(),("unverified",None))
         with patch("git_repository.shutil.which",return_value=None):
             self.assertEqual(github_auth_status(),("missing",None))
+
+
+class SessionControllerTests(unittest.TestCase):
+    def test_active_turn_and_stale_events(self):
+        from session_controller import SessionController
+        c=SessionController();c.select("thread");g=c.begin_turn()
+        self.assertTrue(c.busy)
+        self.assertTrue(c.observe_started({"id":"one","status":"inProgress"}))
+        c.start_failed(g,True)
+        self.assertTrue(c.busy);self.assertEqual(c.turn_id,"one")
+        self.assertFalse(c.observe_completed({"id":"other","status":"completed"}))
+        self.assertTrue(c.observe_completed({"id":"one","status":"completed"}))
+        self.assertFalse(c.busy)
+        g2=c.begin_turn();self.assertNotEqual(g,g2)
+        self.assertFalse(c.observe_started({"id":"one","status":"inProgress"}))
+        c.start_failed(g,True);self.assertTrue(c.busy)
+        self.assertTrue(c.observe_started({"id":"two","status":"inProgress"}))
+        self.assertFalse(c.observe_completed({"id":"one","status":"completed"}))
+        self.assertEqual(c.turn_id,"two")
+
+    def test_definite_failure_versus_uncertain_delivery(self):
+        from session_controller import SessionController
+        c=SessionController();c.select("thread");g=c.begin_turn()
+        c.start_failed(g,True);self.assertFalse(c.busy)
+        g=c.begin_turn();c.start_failed(g,False)
+        self.assertTrue(c.busy);self.assertEqual(c.phase,"uncertain")
+        with self.assertRaises(RuntimeError):c.begin_turn()
+
+    def test_resume_disconnect_and_reconcile(self):
+        from session_controller import SessionController
+        c=SessionController()
+        active={"id":"thread","status":{"type":"active"},"turns":[{"id":"one","status":"inProgress"}]}
+        c.hydrate(active);self.assertEqual(c.turn_id,"one");self.assertTrue(c.busy)
+        c.disconnected();self.assertEqual(c.thread_id,"thread")
+        self.assertEqual(c.turn_id,"one");self.assertTrue(c.busy)
+        c.hydrate(active);self.assertEqual(c.phase,"running")
+        c.hydrate({"id":"thread","status":{"type":"idle"},"turns":[{"id":"one","status":"inProgress"}]})
+        self.assertFalse(c.busy);self.assertIsNone(c.turn_id)
+        c.hydrate({"id":"thread","status":{"type":"active"},"turns":[]})
+        self.assertTrue(c.busy);self.assertIsNone(c.turn_id)
+        c.begin_operation("reconcile","thread");c.disconnected()
+        self.assertEqual(c.thread_id,"thread");self.assertTrue(c.busy)
+
+    def test_drafts_and_absolute_paths(self):
+        from session_controller import DraftStore,is_reference_slash_command
+        from catalog import STARTER
+        d=DraftStore()
+        with tempfile.TemporaryDirectory() as root:
+            a=Path(root)/"a";b=Path(root)/"b"
+            k=d.key(a,None);d.save(k,"draft A")
+            d.save(d.key(b,None),"draft B")
+            self.assertEqual(d.load(d.key(a,None)),"draft A")
+            self.assertEqual(d.load(d.key(a,"one")),"")
+            d.move(k,d.key(a,"one"))
+            self.assertEqual(d.load(k),"")
+            self.assertEqual(d.load(d.key(a,"one")),"draft A")
+            self.assertEqual(d.load(d.key(b,None)),"draft B")
+        for text in ("/home/jaco/project review this","/srv/app","/status/file","/home"):
+            self.assertFalse(is_reference_slash_command(text,STARTER))
+        self.assertTrue(is_reference_slash_command("/status",STARTER))
+        self.assertTrue(is_reference_slash_command("/plan fix this",STARTER))
 
 if __name__ == "__main__":
     unittest.main()

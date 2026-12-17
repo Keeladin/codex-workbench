@@ -211,17 +211,26 @@ def main():
                 d=next_dialog(lambda:controls.review_github(False));d.emit("response","confirm")
                 wait_for(lambda:not ins.operation and create.called)
                 create.assert_called_once_with(project,"fixture/fixture","private")
-                d=next_dialog(lambda:controls.review_github(True));d.emit("response","confirm")
+                d=next_dialog(lambda:controls.review_github(True))
+                assert str(project) in d.get_body() and "reachable commit history" in d.get_body()
+                assert "tracked.txt" in names(widgets(d.get_extra_child(),Gtk.TextView)[0].get_buffer())
+                d.emit("response","confirm")
                 wait_for(lambda:not ins.operation and publish.called)
                 branch,head=current_tip(project)
-                publish.assert_called_once_with(project,"fixture/fixture","private","origin",branch,head)
+                publish.assert_called_once_with(project,"fixture/fixture","private","origin",branch,head,workspace=project)
+                publish.reset_mock()
+                win.open_workspace_path(sub);wait_for(lambda:ins.workspace==sub and ins.repo==project)
+                d=next_dialog(lambda:controls.review_github(True))
+                assert "repository root" in d.get_heading().lower()
+                publish.assert_not_called()
+                win.open_workspace_path(project);wait_for(lambda:ins.workspace==project and ins.repo==project)
         finally:
             Adw.MessageDialog.present=real_present
             for d in dialogs:d.destroy()
         print("PASS commit history window and GitHub create/publish review (mocked)",flush=True)
         # Exercise session protocol callbacks with a fake transport.
         calls=[];thread={"id":"fixture-thread","cwd":str(project),"name":"Fixture"}
-        def request(method,params,cb):
+        def request(method,params,cb,on_error=None):
             calls.append((method,params))
             if method=="thread/list":cb({"data":[thread],"nextCursor":"next"})
             else:cb({})
@@ -231,7 +240,7 @@ def main():
         win.session_search.set_text("Fixture");win.refresh_sessions()
         assert calls[-1][1]["searchTerm"]=="Fixture"
         win.session_change("thread/name/set",{"threadId":"fixture-thread","name":"Renamed"})
-        win.thread_id="fixture-thread"
+        win.switch_thread("fixture-thread")
         win.session_change("thread/archive",{"threadId":"fixture-thread"})
         assert win.thread_id is None
         win.archived_toggle.set_active(True);assert calls[-1][1]["archived"]
@@ -255,7 +264,7 @@ def main():
             dialog=dialogs[-1]
             assert dialog.get_default_response()=="cancel" and "Second fixture" in dialog.get_body()
             dialog.emit("response","cancel");assert len(calls)==before
-            delete.emit("clicked");dialog=dialogs[-1];win.thread_id="second-fixture"
+            delete.emit("clicked");dialog=dialogs[-1];win.switch_thread("second-fixture")
             dialog.emit("response","delete")
             assert ("thread/delete",{"threadId":"second-fixture"}) in calls
             assert win.thread_id is None and "Session deleted" in names(win.buffer)
@@ -264,6 +273,112 @@ def main():
             Adw.MessageDialog.present=original_dialog_present
             for dialog in dialogs:dialog.destroy()
         print("PASS session search, rename, archive/restore, delete menu and cancel/confirm RPC wiring",flush=True)
+        # Real request dispatcher against an isolated in-memory fake app-server.
+        del win.request
+        class Transport:
+            def __init__(self):
+                self.calls=[];self.responses=[];self.fail=None
+            def request(self,method,params):
+                if self.fail==method:raise OSError("fixture pipe failure")
+                ident=len(self.calls)+1
+                self.calls.append((ident,method,params));return ident
+            def respond(self,ident,result):self.responses.append((ident,result))
+            def reject(self,ident):self.responses.append((ident,"rejected"))
+            def close(self):pass
+        rpc=Transport();win.rpc=rpc;win.ready=True
+        win.switch_thread("fixture-thread")
+        win.sandbox_dropdown.set_selected(1);win.approval_dropdown.set_selected(1)
+        def result(method,payload):
+            ident=next(i for i,m,_ in reversed(rpc.calls) if m==method and i in win.pending)
+            win.handle_message({"id":ident,"result":payload})
+        def error(method):
+            ident=next(i for i,m,_ in reversed(rpc.calls) if m==method and i in win.pending)
+            win.handle_message({"id":ident,"error":{"message":"fixture rejected request"}})
+        def notification(method,params):
+            win.handle_message({"method":method,"params":{"threadId":win.thread_id,**params}})
+        prompt=win.prompt.get_buffer()
+        prompt.set_text("/home/jaco/project inspect")
+        win.send_prompt()
+        assert rpc.calls[-1][1]=="turn/start" and win.busy and win.prompt_text()=="/home/jaco/project inspect"
+        result("turn/start",{"turn":{"id":"turn-1","status":"inProgress"}})
+        assert win.turn_id=="turn-1" and win.busy and win.stop_btn.get_sensitive() and win.prompt_text()==""
+        win.refresh_sessions();error("thread/list")
+        assert win.busy and win.turn_id=="turn-1" and win.stop_btn.get_sensitive() and not win.project_list.get_sensitive()
+        win.open_workspace_path(sub);assert win.project==project
+        request={"id":900,"method":"item/commandExecution/requestApproval","params":{"threadId":win.thread_id,"turnId":"turn-1","itemId":"item","command":"echo fixture","cwd":str(project)}}
+        win.handle_message(request)
+        assert 900 in win.approvals and not rpc.responses
+        win.decide_approval(900,"decline");assert rpc.responses[-1]==(900,{"decision":"decline"})
+        notification("error",{"turnId":"turn-1","error":{"message":"network retry","additionalDetails":"temporary failure"},"willRetry":True})
+        assert win.busy and "temporary failure" in names(win.buffer) and "will retry" in names(win.buffer)
+        notification("turn/completed",{"turn":{"id":"other","status":"completed"}})
+        assert win.busy and win.turn_id=="turn-1"
+        win.stop_turn();error("turn/interrupt")
+        assert win.busy and win.stop_btn.get_sensitive()
+        notification("turn/completed",{"turn":{"id":"turn-1","status":"failed","error":{"message":"fixture agent failed"}}})
+        assert not win.busy and win.turn_id is None and "fixture agent failed" in names(win.buffer)
+        prompt.set_text("/srv/app inspect")
+        win.send_prompt();error("turn/start")
+        assert not win.busy and win.prompt_text()=="/srv/app inspect"
+        rpc.fail="turn/start";win.send_prompt()
+        assert win.busy and win.session.phase=="uncertain" and win.reconnect_btn.get_visible()
+        assert win.prompt_text()=="/srv/app inspect";rpc.fail=None
+        win.recover_session()
+        result("thread/resume",{"thread":{"id":"fixture-thread","cwd":str(project),"status":{"type":"idle"},"turns":[]},"approvalPolicy":"never"})
+        assert not win.busy and win.prompt_text()=="/srv/app inspect"
+        # Exact workspace and conversation drafts, including permissions.
+        prompt.set_text("draft A");win.switch_thread("second-fixture")
+        assert win.prompt_text()=="" and win.permission_selection()==("read-only","never")
+        prompt.set_text("draft B");win.switch_thread("fixture-thread")
+        assert win.prompt_text()=="draft A" and win.permission_selection()==("workspace-write","on-request")
+        win.open_workspace_path(sub);assert win.prompt_text()==""
+        prompt.set_text("nested draft");win.open_workspace_path(project)
+        assert win.prompt_text()=="" # workspace's new-session slot, not old conversation
+        win.switch_thread("fixture-thread");assert win.prompt_text()=="draft A"
+        win.switch_thread("second-fixture");assert win.prompt_text()=="draft B"
+        win.open_workspace_path(sub);assert win.prompt_text()=="nested draft"
+        win.open_workspace_path(project);wait_for(lambda:ins.workspace==project and ins.repo==project)
+        # Resume active session, then reconnect without losing history or duplicating a turn.
+        win.open_thread("fixture-thread")
+        active={"id":"fixture-thread","cwd":str(project),"status":{"type":"active"},"turns":[{"id":"resumed-turn","status":"inProgress","items":[]}]}
+        result("thread/resume",{"thread":active,"approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite"}})
+        assert win.busy and win.turn_id=="resumed-turn" and win.stop_btn.get_sensitive()
+        old_generation=win.transport_generation
+        win.disconnected()
+        assert not win.ready and win.thread_id=="fixture-thread" and win.turn_id=="resumed-turn" and win.busy
+        assert win.prompt_text()=="draft A"
+        win.receive_message(old_generation,{"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"resumed-turn","status":"completed"}}})
+        assert win.busy
+        rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session()
+        result("thread/resume",{"thread":active,"approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite"}})
+        assert win.busy and win.stop_btn.get_sensitive()
+        assert not any(m=="turn/start" for _,m,_ in rpc.calls)
+        notification("turn/completed",{"turn":{"id":"resumed-turn","status":"completed"}})
+        assert not win.busy and win.thread_id=="fixture-thread" and win.prompt_text()=="draft A"
+        # A late response after completion cannot revive the old turn.
+        win.send_prompt();start_id=rpc.calls[-1][0]
+        notification("turn/started",{"turn":{"id":"fast","status":"inProgress"}})
+        notification("turn/completed",{"turn":{"id":"fast","status":"completed"}})
+        win.handle_message({"id":start_id,"result":{"turn":{"id":"fast","status":"inProgress"}}})
+        assert not win.busy and win.turn_id is None
+        # Request timeout does not unlock an already confirmed active turn.
+        prompt.set_text("timeout fixture")
+        win.send_prompt()
+        notification("turn/started",{"turn":{"id":"slow","status":"inProgress"}})
+        ident=next(i for i,m,_ in reversed(rpc.calls) if m=="turn/start" and i in win.pending)
+        GLib.source_remove(win.pending[ident].timeout);win.pending[ident].timeout=0
+        win.request_timeout(ident,win.transport_generation)
+        assert win.busy and win.turn_id=="slow" and win.stop_btn.get_sensitive()
+        notification("turn/completed",{"turn":{"id":"slow","status":"interrupted"}})
+        # Failed initial thread creation preserves its draft and releases the opening lock.
+        win.switch_thread(None);prompt.set_text("new conversation draft")
+        rpc.fail="thread/start";win.send_prompt();rpc.fail=None
+        assert not win.busy and win.thread_id is None and win.prompt_text()=="new conversation draft"
+        # Failed resume leaves the old conversation attached.
+        win.open_thread("fixture-thread");error("thread/resume")
+        assert not win.busy and win.thread_id is None and win.prompt_text()=="new conversation draft"
+        win.cancel_pending()
+        print("PASS critical agent lifecycle, approvals, errors, drafts, disconnect/recovery, absolute paths and stale replies",flush=True)
         win.reset_transcript()
         win.append_stream("a","Code:\n\n")
         markdown="Code:\n\n"+chr(96)*3+"python\ndef answer():\n    return 42\n"+chr(96)*3

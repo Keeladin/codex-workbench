@@ -1,0 +1,125 @@
+"""Opt-in protocol test against installed Codex using only an isolated loopback provider."""
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from backend import locate_codex
+from session_controller import SessionController
+
+
+def main():
+    executable=locate_codex()
+    if not executable:
+        raise RuntimeError("Installed Codex CLI required")
+    with tempfile.TemporaryDirectory(prefix="workbench-protocol-") as directory:
+        root=Path(directory)
+        home=root/"home";home.mkdir()
+        codex_home=root/"codex";codex_home.mkdir()
+        project=root/"project";project.mkdir()
+        release=threading.Event()
+        entered=threading.Event()
+        class Provider(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length","0")))
+                entered.set()
+                # Hold the local request long enough to resume the active thread.
+                release.wait(25)
+                try:self.send_error(503,"Offline test provider")
+                except (OSError,BrokenPipeError):pass
+            def log_message(self,*_):pass
+        server=ThreadingHTTPServer(("127.0.0.1",0),Provider)
+        server.daemon_threads=True
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        port=server.server_address[1]
+        config=f'''model = "fixture-model"
+model_provider = "fixture"
+approval_policy = "never"
+sandbox_mode = "read-only"
+[model_providers.fixture]
+name = "Offline fixture"
+base_url = "http://127.0.0.1:{port}/v1"
+wire_api = "responses"
+requires_openai_auth = false
+request_max_retries = 0
+stream_max_retries = 0
+'''
+        (codex_home/"config.toml").write_text(config)
+        env={k:v for k,v in os.environ.items() if not any(word in k.upper() for word in ("API_KEY","ACCESS_TOKEN","AUTH_TOKEN","CODEX_HOME","CHATGPT"))}
+        env.update({"HOME":str(home),"CODEX_HOME":str(codex_home),
+                    "XDG_CONFIG_HOME":str(root/"config"),"XDG_DATA_HOME":str(root/"data"),
+                    "XDG_CACHE_HOME":str(root/"cache"),"NO_PROXY":"127.0.0.1,localhost",
+                    "no_proxy":"127.0.0.1,localhost",
+                    "HTTP_PROXY":"http://127.0.0.1:9","HTTPS_PROXY":"http://127.0.0.1:9",
+                    "ALL_PROXY":"http://127.0.0.1:9","http_proxy":"http://127.0.0.1:9",
+                    "https_proxy":"http://127.0.0.1:9","all_proxy":"http://127.0.0.1:9"})
+        messages=queue.Queue()
+        with (root/"stderr").open("w+") as stderr:
+            proc=subprocess.Popen([executable,"app-server"],cwd=project,env=env,
+                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=stderr,text=True,bufsize=1)
+            def read():
+                for line in proc.stdout:
+                    try:messages.put(json.loads(line))
+                    except ValueError:pass
+            threading.Thread(target=read,daemon=True).start()
+            counter=0
+            notifications=[]
+            def send(msg):
+                proc.stdin.write(json.dumps(msg)+"\n");proc.stdin.flush()
+            def request(method,params):
+                nonlocal counter
+                counter+=1;ident=counter
+                send({"id":ident,"method":method,"params":params})
+                deadline=time.monotonic()+15
+                while time.monotonic()<deadline:
+                    message=messages.get(timeout=max(.1,deadline-time.monotonic()))
+                    if message.get("id")==ident and "method" not in message:
+                        if "error" in message:raise RuntimeError(method+": "+str(message["error"].get("message")))
+                        return message["result"]
+                    notifications.append(message)
+                raise TimeoutError(method)
+            try:
+                request("initialize",{"clientInfo":{"name":"workbench_offline_test","version":"0.1.14"}})
+                send({"method":"initialized","params":{}})
+                start=request("thread/start",{"cwd":str(project),"sandbox":"read-only","approvalPolicy":"never","model":"fixture-model"})
+                ident=start["thread"]["id"]
+                turn=request("turn/start",{"threadId":ident,"input":[{"type":"text","text":"Offline fixture; no tools."}],
+                      "approvalPolicy":"never","sandboxPolicy":{"type":"readOnly","networkAccess":False},"cwd":str(project)})["turn"]
+                if not entered.wait(6):raise RuntimeError("Local fixture provider did not receive the request")
+                resumed=request("thread/resume",{"threadId":ident})["thread"]
+                controller=SessionController();controller.hydrate(resumed)
+                if controller.turn_id is None and controller.active_hint:
+                    listed=request("thread/turns/list",{"threadId":ident,"limit":10,"sortDirection":"desc"})
+                    active=[t for t in listed["data"] if t["status"]=="inProgress"]
+                    if len(active)==1:controller.observe_started(active[0])
+                assert controller.busy and controller.turn_id==turn["id"], "Active resume failed"
+                print("PASS installed app-server active resume and exact turn identity",flush=True)
+                request("turn/interrupt",{"threadId":ident,"turnId":controller.turn_id})
+                deadline=time.monotonic()+10
+                while time.monotonic()<deadline:
+                    if notifications:message=notifications.pop(0)
+                    else:message=messages.get(timeout=max(.1,deadline-time.monotonic()))
+                    if message.get("method")=="turn/completed" and message["params"]["threadId"]==ident:
+                        if controller.observe_completed(message["params"]["turn"]):break
+                assert not controller.busy,"Interrupt did not reach terminal state"
+                print("PASS installed app-server terminal interruption",flush=True)
+                resumed=request("thread/resume",{"threadId":ident})["thread"]
+                controller.hydrate(resumed)
+                assert not controller.busy,"Completed thread resumed as active"
+                print("PASS installed app-server idle resume",flush=True)
+            finally:
+                release.set()
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:proc.kill();proc.wait()
+                proc.stdin.close();proc.stdout.close()
+                server.shutdown();server.server_close()
+
+if __name__=="__main__":
+    main()

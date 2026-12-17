@@ -367,31 +367,45 @@ class RepositoryControls:
         except Exception as e:self.inform("GitHub sign in",str(e))
 
     def review_github(self,publish):
+        workspace=self.inspector.workspace
+        repo=self.inspector.repo
+        if publish and (not workspace or not repo or Path(workspace).resolve()!=Path(repo).resolve()):
+            self.inform("Select the repository root",
+                        "Publishing a nested workspace would upload its entire parent repository. No files uploaded. Select the repository root first:\n"+str(repo or workspace))
+            return
         def prepare(repo):
-            account=git.github_account(repo)
             if publish:
-                branch,head=git.current_tip(repo);names={r["name"] for r in git.remotes(repo)}
-                return account,branch,head,names
-            return account,None,None,set()
+                branch,head,files=git.publication_plan(repo,workspace)
+                names={r["name"] for r in git.remotes(repo)}
+                return git.github_account(repo),branch,head,names,files
+            return git.github_account(repo),None,None,set(),[]
         def show(repo,plan):
-            account,branch,head,names=plan
-            project=self.inspector.workspace or repo
-            default=project.name if self.inspector.workspace else ""
+            account,branch,head,names,files=plan
+            project=workspace or repo
+            default=project.name if workspace else ""
             name=entry("owner/repository",account+"/"+default)
             visibility=Gtk.DropDown.new_from_strings(["Private","Public"])
             remote=entry("Remote name","origin" if "origin" not in names else "github")
             form=fields(field("GitHub owner / repository",name),field("Visibility",visibility))
-            if publish:form.append(field("New local remote",remote))
+            if publish:
+                form.append(field("New local remote",remote))
+                listing=Gtk.TextView(editable=False,cursor_visible=False,monospace=True,wrap_mode=Gtk.WrapMode.CHAR)
+                listing.get_buffer().set_text("\n".join(files))
+                scroll=Gtk.ScrolledWindow(min_content_height=130,max_content_height=230,propagate_natural_height=True)
+                scroll.set_policy(Gtk.PolicyType.AUTOMATIC,Gtk.PolicyType.AUTOMATIC)
+                scroll.set_child(listing);form.append(field(f"Files at reviewed commit ({len(files)})",scroll))
             def confirm():
+                if self.inspector.workspace!=workspace or (publish and self.inspector.repo!=repo):
+                    self.inform("Workspace changed","Review the publication again from the intended workspace.")
+                    return
                 vis="public" if visibility.get_selected()==1 else "private"
                 if publish:
-                    if self.inspector.repo==repo:
-                        self.perform("Publishing to GitHub",lambda p,n=name.get_text(),r=remote.get_text():git.github_publish(p,n,vis,r,branch,head),
-                            lambda _,url:self.inform("Published to GitHub",url))
+                    self.perform("Publishing to GitHub",lambda p,n=name.get_text(),r=remote.get_text():git.github_publish(p,n,vis,r,branch,head,workspace=workspace),
+                        lambda _,url:self.inform("Published to GitHub",url))
                 else:self.perform("Creating GitHub repository",lambda p,n=name.get_text():git.github_create(p,n,vis),
                     lambda _,url:self.inform("GitHub repository created",url+"\nNo local files were uploaded."),workspace=True)
-            body=("Signed in as "+account+"\n"+str(project)+"\n\nPublic repositories expose their contents to anyone. Private is the default.\n"+
-                ("Publish the reviewed current branch "+branch+" at "+head[:12]+" to a new empty GitHub repository and configure its remote." if publish
+            body=("Signed in as "+account+"\nWorkspace: "+str(project)+"\n\nPublic repositories expose their contents to anyone. Private is the default.\n"+
+                ("Repository root: "+str(repo)+"\nBranch: "+branch+"\nReviewed commit: "+head+"\n\nPublish the entire committed branch, including all reachable commit history (which may contain previously deleted files). Uncommitted changes are not pushed. No other branches or tags are requested." if publish
                  else "Create an empty GitHub repository without pushing local files."))
             self.dialog("Publish to GitHub" if publish else "Create GitHub repository",body,
                 "Create and push" if publish else "Create",confirm,form)
