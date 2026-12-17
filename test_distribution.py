@@ -9,7 +9,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from release_info import VERSION,APP_ID
+from release_info import VERSION,APP_ID,ICON_NAME
 ROOT=Path(__file__).resolve().parent
 spec=importlib.util.spec_from_file_location("workbench_packager",ROOT/"packaging/build_release.py")
 builder=importlib.util.module_from_spec(spec);spec.loader.exec_module(builder)
@@ -96,6 +96,39 @@ class DistributionTests(unittest.TestCase):
         subprocess.run(command+["--remove","codex-workbench"],check=True,capture_output=True,timeout=15)
         self.assertFalse((root/"usr/bin/codex-workbench").exists())
         self.assertEqual((data/"sentinel").read_text(),"preserve")
+    @unittest.skipUnless(shutil.which("gtk-update-icon-cache") or shutil.which("gtk4-update-icon-cache"),"GTK icon cache tool unavailable")
+    def test_source_icon_cache_migration_and_repair(self):
+        # A stale cache can report a missing icon as present and shadow the
+        # system package even after the user-local SVG has been deleted.
+        home=self.root/"icon-migration"
+        data=home/"data"
+        theme=data/"icons/hicolor"
+        icon=theme/"scalable/apps"/(ICON_NAME+".svg")
+        cache=theme/"icon-theme.cache"
+        other=icon.with_name("other-app.svg")
+        other.parent.mkdir(parents=True)
+        other.write_bytes((ROOT/"assets"/icon.name).read_bytes())
+        env={**os.environ,"HOME":str(home),"XDG_DATA_HOME":str(data)}
+        def launcher(*args):
+            subprocess.run([sys.executable,str(ROOT/"install_launcher.py"),*args],env=env,check=True,capture_output=True)
+        for already_removed in (False,True):
+            with self.subTest(already_removed=already_removed):
+                launcher()
+                self.assertIn(ICON_NAME.encode(),cache.read_bytes())
+                if already_removed:
+                    icon.unlink()
+                    (data/"applications"/(APP_ID+".desktop")).unlink()
+                launcher("--remove")
+                self.assertFalse(icon.exists())
+                self.assertNotIn(ICON_NAME.encode(),cache.read_bytes())
+                self.assertIn(b"other-app",cache.read_bytes())
+                self.assertTrue(other.is_file())
+        share=self.extracted/"usr/share"
+        desktop=share/"applications"/(APP_ID+".desktop")
+        self.assertIn("Icon="+ICON_NAME,desktop.read_text().splitlines())
+        packaged=share/"icons/hicolor/scalable/apps"/icon.name
+        self.assertEqual(packaged.read_bytes(),(ROOT/"assets"/icon.name).read_bytes())
+
     def test_source_launcher_migration(self):
         home=self.root/"migration-home";home.mkdir()
         data=home/"data";state=data/"codex-workbench";state.mkdir(parents=True)

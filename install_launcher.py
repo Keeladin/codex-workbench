@@ -4,6 +4,7 @@ import argparse
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from gi.repository import GLib
@@ -18,6 +19,20 @@ def exec_quote(value):
     for character in ('\\', '"', '$', '`'):
         escaped = escaped.replace(character, "\\" + character)
     return '"' + escaped + '"'
+
+
+def refresh_icon_cache(icons):
+    """Refresh only the current user's hicolor theme, including after removal."""
+    if not icons.is_dir():
+        return
+    tool = shutil.which("gtk-update-icon-cache") or shutil.which("gtk4-update-icon-cache")
+    if not tool:
+        print("GTK icon cache tool unavailable. The desktop icon may need a manual refresh.", file=sys.stderr)
+        return
+    try:
+        subprocess.run([tool, "--force", "--ignore-theme-index", str(icons)], check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"Could not refresh the user icon cache at {icons}: {exc}", file=sys.stderr)
 
 
 def main():
@@ -40,6 +55,9 @@ def main():
             launcher.unlink()
         if icon.is_file() and icon.read_bytes()==(ROOT/"assets"/icon.name).read_bytes():
             icon.unlink()
+        # Older versions removed the SVG without invalidating its cached path.
+        # Running --remove again must repair those profiles as well.
+        refresh_icon_cache(icons)
         print("Source launcher removed if present; application data preserved.")
         return
     icon.parent.mkdir(parents=True, exist_ok=True)
@@ -61,10 +79,7 @@ def main():
     entry.set_boolean(group, "StartupNotify", True)
     launcher.write_text(entry.to_data()[0], encoding="utf-8")
 
-    cache = shutil.which("gtk-update-icon-cache")
-    if cache:
-        subprocess.run([cache, "--force", "--ignore-theme-index", str(icons)],
-                       check=False)
+    refresh_icon_cache(icons)
     print(f"Installed {launcher}\nInstalled {icon}")
 
 

@@ -35,7 +35,16 @@ def main():
         win.native_notify=lambda *args:notifications.append(args)
         win.clear_notice=lambda ident:withdrawn.append(ident)
         assert win.get_icon_name()==w.ICON_NAME
-        assert Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).has_icon(w.ICON_NAME)
+        # has_icon() alone also succeeds for a stale path in the user cache.
+        from gi.repository import GdkPixbuf
+        theme=Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        assert theme.has_icon(w.ICON_NAME)
+        icon=theme.lookup_icon(w.ICON_NAME,None,48,1,Gtk.TextDirection.NONE,Gtk.IconLookupFlags(0))
+        icon_file=icon.get_file()
+        assert icon_file and icon_file.query_exists(None),"Workbench icon path is missing"
+        pixels=GdkPixbuf.Pixbuf.new_from_file_at_scale(icon_file.get_path(),48,48,True)
+        assert (pixels.get_width(),pixels.get_height())==(48,48)
+        print("PASS GTK resolves and decodes the Workbench icon",flush=True)
         assert not win.workspace_selected and not win.new_btn.get_sensitive()
         assert not win.terminal_drawer.get_visible()
         # Allocate the real GTK layout without mapping a window or stealing focus.

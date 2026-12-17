@@ -21,7 +21,7 @@ Finish active turns, close Workbench, install the package, and remove the existi
 cd ~/Workspace/Projects/codex-workbench
 /usr/bin/python3 install_launcher.py --remove
 ```
-This checks that the launcher matches this checkout and removes the matching icon only. Inspect customized launchers manually. The application ID, icon name and data location are retained; preferences, workspaces, agent/task records, local CLI, Git history and credentials are not removed. The system package is installed under /usr, not the checkout.
+This checks that the launcher matches this checkout, removes the matching icon and refreshes your user icon cache. If the icon disappeared after an earlier migration, run the updated removal command again. It can refresh the cache even when the old files are already gone. Inspect customized launchers manually. The application ID, icon name and data location are retained; preferences, workspaces, agent/task records, local CLI, Git history and credentials are not removed. The system package is installed under /usr, not the checkout.
 
 ## Upgrade and uninstall
 Close Workbench (after completing or interrupting active turns); install a newer verified .deb using APT. Avoid running source and packaged versions simultaneously. To uninstall:

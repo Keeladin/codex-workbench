@@ -17,7 +17,7 @@ Use this checklist for every release candidate. Record the exact Git commit, tar
 | Task ownership | Rejected launch rollback, verified replacement transfers linked task, exact original delegated turn generates one checkpoint; subsequent or ambiguous work generates none automatically. |
 | Archived drafts | Confirm/cancel restore; external archive during disconnection; copy text, attachments and skills without moving original or automatically sending; preserve another new-session draft; previously active/uncertain source remains locked until reconciled. |
 | Isolated real app-server | Run loopback integration against the supported installed CLI without live model, GitHub or MCP account changes. Include actual protocol history pagination, archive APIs, native inputs and exact-turn interruption. |
-| Installation lifecycle | Disposable package root install/reinstall/remove, separate fresh-user profile, correct application launcher and runtime dependencies, data preserved. Manually verify the supported system package upgrade and ordinary desktop launch before public distribution. |
+| Installation lifecycle | Disposable package root install/reinstall/remove, separate fresh-user profile, correct application launcher and runtime dependencies, data preserved. After source launcher removal, verify that GTK resolves and decodes the packaged icon and check the GNOME dock and app grid. Manually verify the supported system package upgrade and ordinary desktop launch before public distribution. |
 | Independent review | Reproduce earlier findings, investigate adjacent cases and record any remaining limitation. No unresolved critical reliability/security finding at release sign-off. |
 
 ## Linux commands
