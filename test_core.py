@@ -506,6 +506,29 @@ class SessionControllerTests(unittest.TestCase):
         c.select("external");c.mark_fresh();c.observe_activity()
         c.disconnected();self.assertFalse(c.abandon_unsent())
 
+    def test_first_prompt_rejection_is_distinct_from_uncertain_delivery(self):
+        from session_controller import SessionController
+        c=SessionController();c.select("fresh");c.mark_fresh();g=c.begin_turn()
+        c.start_failed(g,True);self.assertTrue(c.rejected_first)
+        c.disconnected();self.assertTrue(c.abandon_unsent());self.assertTrue(c.replacement_required)
+        c.select("retry");c.mark_fresh();c.start_failed(c.begin_turn(),True)
+        c.start_failed(c.begin_turn(),False);c.disconnected();self.assertFalse(c.abandon_unsent())
+        c.select("live");c.mark_fresh();g=c.begin_turn()
+        c.observe_started({"id":"actual","status":"inProgress"});c.start_failed(g,True)
+        c.disconnected();self.assertFalse(c.abandon_unsent())
+
+    def test_draft_recovery_metadata_and_workspace_keys(self):
+        from session_controller import DraftStore
+        d=DraftStore();a=d.key("/tmp/a","empty");new=d.key("/tmp/a",None);b=d.key("/tmp/b","other")
+        d.save(a,"Recovered");d.save(new,"Unrelated");d.save(b,"Other workspace")
+        d.remember_recovery(a,"replacement")
+        attach=d.key("/tmp/a","attachment-only")
+        self.assertEqual(set(d.keys("/tmp/a",{attach:("file",)})),{a,new,attach})
+        self.assertEqual(d.recovery[a],"replacement")
+        dest=d.key("/tmp/a","replacement");d.move(a,dest)
+        self.assertEqual(d.load(dest),"Recovered");self.assertNotIn(a,d.recovery)
+        self.assertEqual(d.load(new),"Unrelated");self.assertEqual(d.load(b),"Other workspace")
+
     def test_drafts_and_absolute_paths(self):
         from session_controller import DraftStore,is_reference_slash_command
         from catalog import STARTER

@@ -1,4 +1,4 @@
-# Security and stability — 1.0.1
+# Security and stability — 1.0.2
 
 ## Trust boundary
 

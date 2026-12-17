@@ -42,6 +42,11 @@ class AgentStore(WorkflowStore):
                 raise ValueError("Invalid agent workspace.")
             if item.get("submission","unknown") not in ("unknown","not-sent","attempted","rejected"):
                 raise ValueError("Invalid agent submission state.")
+            if not isinstance(item.get("untracked_turn",False),bool):raise ValueError("Invalid turn provenance.")
+            pending=item.get("pending_turns",[])
+            if (not isinstance(pending,list) or len(pending)>32 or any(not isinstance(t,str) or not t or len(t)>256 for t in pending)
+                    or len(set(pending))!=len(pending) or not isinstance(item.get("pending_overflow",False),bool)):
+                raise ValueError("Invalid unreconciled turn evidence.")
             before=item.get("task_before")
             if before is not None and (not isinstance(before,dict) or before.get("status") not in STATES or ("agent" in before and not isinstance(before["agent"],str))):
                 raise ValueError("Invalid prior task assignment.")
@@ -93,11 +98,79 @@ def restore_failed_delegation(board,entry):
 
 
 def disconnected_status(entry,active_hint=False):
+    if entry.get("pending_turns") or entry.get("pending_overflow"):return "unverified"
     if not entry["thread"]:return "not-started"
     if not entry["turn"] and not active_hint:
         if entry.get("submission")=="not-sent":return "not-started"
         if entry.get("submission")=="rejected":return "failed"
     return "unverified"
+
+
+def reconcile_agent(status,turns,cursor,buffer,round_start,known,pending=()):
+    """Classify two runtime observations and intervening lifecycle evidence.
+
+    Earlier rounds can be superseded by a later explicit turn state, but an
+    unaccounted-for start is never discarded just because the history is paged.
+    Return (state, exact turn or None); conflicts remain locked for a new round.
+    """
+    if status not in ("active","idle","systemError") or not isinstance(turns,list):
+        return "retry",None
+    by_id={}
+    for turn in turns:
+        if not isinstance(turn,dict) or not isinstance(turn.get("id"),str) or not turn["id"] or turn["id"] in by_id or turn.get("status") not in TERMINAL|{"inProgress"}:
+            return "retry",None
+        by_id[turn["id"]]=turn
+    running=[t for t in turns if t["status"]=="inProgress"]
+    if (not turns and cursor) or len(running)>1 or (status=="active")!=bool(running):
+        return "retry",None
+    latest={}
+    hint=None
+    for index,event in enumerate(buffer):
+        p=event.get("params") or {};method=event.get("method")
+        if method in ("turn/started","turn/completed"):
+            turn=p.get("turn") or {};ident=turn.get("id")
+            if not isinstance(ident,str) or not ident:return "retry",None
+            state="inProgress" if method=="turn/started" else turn.get("status")
+            if state not in TERMINAL|{"inProgress"}:return "retry",None
+            latest[ident]=(state,index,turn)
+            if index>=round_start:
+                hint="active" if state=="inProgress" else "idle"
+        elif method=="thread/status/changed" and index>=round_start:
+            kind=(p.get("status") or {}).get("type")
+            if kind in ("active","idle","systemError"):hint=kind
+        elif "id" in event and method and p.get("turnId"):
+            # A pending request implies observed work even if turn/started has
+            # not arrived yet. Only an explicit later terminal observation can
+            # account for it; never unlock on an uncorrelated idle list.
+            ident=p["turnId"]
+            if not isinstance(ident,str):return "retry",None
+            prior=latest.get(ident)
+            if not prior or prior[0]=="inProgress":
+                latest[ident]=("inProgress",index,{"id":ident,"status":"inProgress"})
+                if index>=round_start:hint="active"
+    # A recent lifecycle notification must agree with the later observation.
+    if hint is not None and (hint=="active")!=bool(running):
+        return "retry",None
+    for ident,(state,index,turn) in latest.items():
+        observed=by_id.get(ident)
+        if state=="inProgress":
+            if not observed or (observed["status"]!="inProgress" and index>=round_start):
+                return "retry",None
+        elif observed and observed["status"]=="inProgress":
+            return "retry",None
+    for ident in pending:
+        if ident not in by_id and not (ident in latest and latest[ident][0] in TERMINAL):
+            return "retry",None
+    if running:return "active",running[0]
+    if known and known in by_id and by_id[known]["status"] in TERMINAL:
+        return "terminal",by_id[known]
+    if known and known in latest and latest[known][0] in TERMINAL:
+        return "terminal",latest[known][2]
+    if not known and len(turns)==1 and not cursor and turns[0]["status"] in TERMINAL:
+        return "terminal",turns[0]
+    if not turns and not known and not cursor and not latest:
+        return "empty",None
+    return "idle",None
 
 
 class AgentJob:

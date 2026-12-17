@@ -47,6 +47,18 @@ class DistributionTests(unittest.TestCase):
             self.assertTrue((self.extracted/relative).is_file())
         self.assertFalse((self.extracted/"home").exists())
         self.assertFalse(any(p.name.startswith(".") for p in self.extracted.rglob("*")))
+    def test_debian_changelog_matches_current_release(self):
+        import gzip
+        content=gzip.decompress((self.extracted/"usr/share/doc/codex-workbench/changelog.gz").read_bytes()).decode()
+        self.assertTrue(content.startswith(f"codex-workbench ({VERSION})"))
+        import re
+        changes=(ROOT/"CHANGELOG.md").read_text().split("## "+VERSION+" — ",1)[1].split("\n## ",1)[0]
+        bullets=[line[2:] for line in changes.splitlines() if line.startswith("- ")]
+        normalized=re.sub(r"\s+"," ",content)
+        self.assertTrue(bullets)
+        for bullet in bullets:self.assertIn(bullet,normalized)
+        if VERSION!="1.0.0":self.assertNotIn("First native package release",content)
+
     def test_source_allowlist(self):
         with tarfile.open(self.source,"r:gz") as archive:
             members=archive.getmembers()

@@ -23,6 +23,8 @@ class SessionController:
         self.generation = 0
         self.finished = set()
         self.fresh_unsent = False
+        self.rejected_first = False
+        self.first_attempt = False
         self.replacement_required = False
 
     @property
@@ -39,6 +41,8 @@ class SessionController:
         self.generation += 1
         self.finished.clear()
         self.fresh_unsent = False
+        self.rejected_first = False
+        self.first_attempt = False
         self.replacement_required = False
 
     def mark_fresh(self):
@@ -47,7 +51,7 @@ class SessionController:
 
     def abandon_unsent(self):
         """Keep its draft identity, but require a new thread before sending."""
-        if not self.fresh_unsent or self.turn_id or self.active_hint:
+        if not (self.fresh_unsent or self.rejected_first) or self.turn_id or self.active_hint:
             return False
         self.end_operation()
         self.phase = "idle"
@@ -57,7 +61,21 @@ class SessionController:
 
     def observe_activity(self):
         self.fresh_unsent = False
+        self.rejected_first = False
+        self.first_attempt = False
         self.replacement_required = False
+
+    def local_recovery_state(self):
+        if self.replacement_required:return "replacement"
+        if self.fresh_unsent:return "unsent"
+        if self.rejected_first:return "rejected"
+        return None
+
+    def restore_local_recovery(self,state):
+        if self.thread_id and self.phase=="idle":
+            self.fresh_unsent=state in ("unsent","replacement")
+            self.rejected_first=state=="rejected"
+            self.replacement_required=state=="replacement"
 
     def begin_operation(self, operation, target=None):
         self.operation, self.target = operation, target
@@ -71,7 +89,9 @@ class SessionController:
         self.generation += 1
         self.turn_id = None
         self.phase = "starting"
+        first=self.fresh_unsent or self.rejected_first
         self.observe_activity()
+        self.first_attempt=first
         self.active_hint = False
         return self.generation
 
@@ -111,6 +131,8 @@ class SessionController:
         if self.turn_id:
             return  # observed server activity takes precedence over request failure
         self.phase = "failed" if definitive and not self.active_hint else "uncertain"
+        self.rejected_first = self.phase=="failed" and self.first_attempt
+        self.first_attempt=False
 
     def disconnected(self):
         # The same thread (or a thread being resumed) must be reconciled before sending.
@@ -153,6 +175,7 @@ class DraftStore:
     """In-memory only: never write potentially sensitive unsent prompts to disk."""
     def __init__(self):
         self.values = {}
+        self.recovery = {}
 
     @staticmethod
     def key(workspace, thread_id):
@@ -170,9 +193,21 @@ class DraftStore:
     def move(self, source, destination):
         if source != destination:
             self.save(destination, self.values.pop(source, ""))
+            self.recovery.pop(source,None)
+
+    def remember_recovery(self,key,state):
+        if key[1] and state:self.recovery[key]=state
+        else:self.recovery.pop(key,None)
+
+    def keys(self,workspace,*collections):
+        root=str(Path(workspace).resolve())
+        keys={k for k,v in self.values.items() if v.strip()}
+        for collection in collections:keys.update(k for k,v in collection.items() if v)
+        return sorted((k for k in keys if k[0]==root),key=lambda k:(k[1] is not None,k[1] or ""))
 
     def forget(self, key):
         self.values.pop(key, None)
+        self.recovery.pop(key,None)
 
 def is_reference_slash_command(text, catalog):
     # Only explicit reference commands, never arbitrary absolute paths.

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from xml.etree import ElementTree as ET
@@ -71,7 +72,14 @@ def build_deb(directory,stamp,maintainer):
     write(root,"usr/share/icons/hicolor/scalable/apps/"+ICON_NAME+".svg",input_bytes(ASSETS[0]))
     write(root,"usr/share/metainfo/"+APP_ID+".metainfo.xml",input_bytes("packaging/metainfo.xml"))
     write(root,"usr/share/doc/"+PACKAGE+"/copyright",input_bytes("LICENSE"))
-    changelog=f"{PACKAGE} ({VERSION}) unstable; urgency=medium\n\n  * First native package release.\n\n -- {maintainer}  {format_datetime(datetime.fromtimestamp(stamp,timezone.utc))}\n"
+    changes=input_bytes("CHANGELOG.md").decode()
+    header=re.search(r"^## "+re.escape(VERSION)+r"\s+—\s+\d{4}-\d{2}-\d{2}\s*$",changes,re.M)
+    if not header:raise ValueError("Missing changelog section for release "+VERSION)
+    section=re.split(r"^## ",changes[header.end():],maxsplit=1,flags=re.M)[0]
+    bullets=[line[2:].strip() for line in section.splitlines() if line.startswith("- ") and line[2:].strip()]
+    if not bullets:raise ValueError("Missing release changelog entries")
+    body="\n".join(textwrap.fill(bullet,width=79,initial_indent="  * ",subsequent_indent="    ") for bullet in bullets)
+    changelog=f"{PACKAGE} ({VERSION}) unstable; urgency=medium\n\n{body}\n\n -- {maintainer}  {format_datetime(datetime.fromtimestamp(stamp,timezone.utc))}\n"
     write(root,"usr/share/doc/"+PACKAGE+"/changelog.gz",gzip.compress(changelog.encode(),mtime=stamp))
     # No package scripts: dpkg-managed files only; user homes/configuration untouched.
     files=sorted(p for p in root.rglob("*") if p.is_file())

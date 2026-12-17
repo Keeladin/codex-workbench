@@ -193,6 +193,17 @@ stream_max_retries = 0
                 controller.hydrate(resumed)
                 assert not controller.busy,"Completed thread resumed as active"
                 print("PASS installed app-server idle resume",flush=True)
+                # A deliberately malformed first input must be definitively
+                # rejected by the isolated app-server, without calling a provider.
+                fresh=request("thread/start",{"cwd":str(project),"sandbox":"read-only","approvalPolicy":"never","model":"fixture-model"})["thread"]
+                rejection=SessionController();rejection.select(fresh["id"]);rejection.mark_fresh()
+                rejected_generation=rejection.begin_turn()
+                try:request("turn/start",{"threadId":fresh["id"],"input":[{"type":"text","text":123}]})
+                except RuntimeError:rejection.start_failed(rejected_generation,True)
+                else:raise AssertionError("Malformed first prompt unexpectedly accepted")
+                assert rejection.rejected_first and not rejection.busy
+                rejection.disconnected();assert rejection.abandon_unsent() and rejection.replacement_required
+                print("PASS installed app-server definitive first-input rejection and safe local replacement",flush=True)
                 # Create two more fixture turns, without involving any real provider,
                 # then exercise exact opaque continuation cursors with a page size of one.
                 turn_ids=[turn["id"]]
@@ -206,6 +217,14 @@ stream_max_retries = 0
                     turn_ids.append(new_turn["id"])
                     assert entered.wait(6),"Local fixture request missing"
                     if number==2:
+                        # Real CLI status read taken before turn/start and a later
+                        # listing taken during the new turn must not unlock supervision.
+                        from agent_pool_model import reconcile_agent
+                        race_list=request("thread/turns/list",{"threadId":ident,"limit":10,"sortDirection":"desc","itemsView":"full"})
+                        assert reconcile_agent(resumed["status"]["type"],race_list["data"],race_list.get("nextCursor"),[],0,turn["id"])[0]=="retry"
+                        active_observation=request("thread/resume",{"threadId":ident,"excludeTurns":True})["thread"]
+                        state,live_turn=reconcile_agent(active_observation["status"]["type"],race_list["data"],race_list.get("nextCursor"),[],0,turn["id"])
+                        assert state=="active" and live_turn["id"]==new_turn["id"]
                         assert images_seen.is_set(),"Native image not observed by offline provider"
                         print("PASS installed app-server native image input to isolated provider",flush=True)
                     if number==3:
@@ -218,6 +237,13 @@ stream_max_retries = 0
                         params=message.get("params") or {}
                         if message.get("method")=="turn/completed" and params.get("turn",{}).get("id")==new_turn["id"]:break
                     else:raise AssertionError("Fixture turn did not complete")
+                    if number==2:
+                        race_list=request("thread/turns/list",{"threadId":ident,"limit":10,"sortDirection":"desc","itemsView":"full"})
+                        assert reconcile_agent(active_observation["status"]["type"],race_list["data"],race_list.get("nextCursor"),[],0,new_turn["id"])[0]=="retry"
+                        idle_observation=request("thread/resume",{"threadId":ident,"excludeTurns":True})["thread"]
+                        state,ended_turn=reconcile_agent(idle_observation["status"]["type"],race_list["data"],race_list.get("nextCursor"),[],0,new_turn["id"])
+                        assert state=="terminal" and ended_turn["id"]==new_turn["id"]
+                        print("PASS installed app-server real idle-to-active and active-to-terminal Recheck observations",flush=True)
                 resume=request("thread/resume",{"threadId":ident,"excludeTurns":True})
                 assert resume["thread"]["turns"]==[]
                 cursor=resume.get("turnsBackwardsCursor")

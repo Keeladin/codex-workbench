@@ -405,6 +405,9 @@ def main():
         # Regression: fresh empty sessions can be replaced, never replayed.
         win.new_session()
         result("thread/start",{"thread":{"id":"empty-foreground","cwd":str(project),"status":{"type":"idle"},"turns":[]}})
+        from workflow_model import record
+        task=record(title="Replacement task",notes="Check the recovered prompt",status="In progress",thread="empty-foreground")
+        wf=win.workflow;assert wf.mutate(lambda board:board["tasks"].insert(0,task))
         prompt.set_text("Unsent recovery fixture")
         assert win.add_attachments([project/"tracked.txt"])
         win.session.begin_operation("snapshot")
@@ -412,13 +415,51 @@ def main():
         error("thread/resume")
         assert not win.busy and win.session.replacement_required and win.prompt_text()=="Unsent recovery fixture"
         assert win.attachments and not any(m=="turn/start" for _,m,_ in rpc.calls)
+        # Switching workspaces cannot hide the recovered draft or overwrite the
+        # existing new-session draft. Reopen it through the compact local menu.
+        recovered_key=win.draft_key()
+        win.open_workspace_path(sub);assert recovered_key not in win.unsent_draft_keys()
+        win.open_workspace_path(project);wait_for(lambda:ins.workspace==project and ins.repo==project)
+        assert win.thread_id is None and win.prompt_text()=="new conversation draft"
+        assert recovered_key in win.unsent_draft_keys() and win.unsent_menu.get_visible()
+        win.populate_unsent_drafts()
+        win.open_unsent_draft(recovered_key)
+        assert win.session.replacement_required and win.thread_id=="empty-foreground" and win.attachments
+        assert win.prompt_text()=="Unsent recovery fixture"
+        # Failed task persistence must not consume the draft or submit to the replacement.
+        before=len([c for c in rpc.calls if c[1]=="turn/start"])
+        from unittest.mock import patch
+        with patch.object(wf.store,"save",side_effect=OSError("fixture store failure")):
+            win.send_prompt()
+            result("thread/start",{"thread":{"id":"unused-replacement","cwd":str(project),"status":{"type":"idle"},"turns":[]}})
+        assert win.thread_id=="empty-foreground" and win.session.replacement_required and win.prompt_text()=="Unsent recovery fixture"
+        assert len([c for c in rpc.calls if c[1]=="turn/start"])==before
         win.send_prompt()
         result("thread/start",{"thread":{"id":"replacement-foreground","cwd":str(project),"status":{"type":"idle"},"turns":[]}})
         wait_for(lambda:win.session.operation!="snapshot")
         assert rpc.calls[-1][1]=="turn/start" and rpc.calls[-1][2]["threadId"]=="replacement-foreground"
         assert win.prompt_text()=="Unsent recovery fixture" and win.attachments
-        error("turn/start")
+        assert next(t for t in wf.board["tasks"] if t["id"]==task["id"])["thread"]=="replacement-foreground"
+        error("turn/start");assert win.session.rejected_first
+        # A definite first prompt rejection remains recoverable after reconnect.
+        win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session()
+        error("thread/resume")
+        assert win.session.replacement_required and not win.busy and not any(m=="turn/start" for _,m,_ in rpc.calls)
+        win.send_prompt()
+        result("thread/start",{"thread":{"id":"replacement-final","cwd":str(project),"status":{"type":"idle"},"turns":[]}})
+        wait_for(lambda:win.session.operation!="snapshot")
+        assert rpc.calls[-1][2]["threadId"]=="replacement-final" and len([c for c in rpc.calls if c[1]=="turn/start"])==1
+        result("turn/start",{"turn":{"id":"recovered-task-turn","status":"inProgress"}})
+        notification("turn/completed",{"turn":{"id":"recovered-task-turn","status":"completed"}})
+        assert next(t for t in wf.board["tasks"] if t["id"]==task["id"])["thread"]=="replacement-final"
+        wait_for(lambda:any(c["task"]==task["id"] and c["thread"]=="replacement-final" and "Post-turn Git observation" in c["text"] for c in wf.board["checkpoints"]))
+        def remove_recovery_fixture(board):
+            board["tasks"]=[t for t in board["tasks"] if t["id"]!=task["id"]]
+            board["checkpoints"]=[c for c in board["checkpoints"] if c["task"]!=task["id"]]
+        assert wf.mutate(remove_recovery_fixture)
         win.switch_thread(None);assert win.prompt_text()=="new conversation draft"
+        assert recovered_key not in win.unsent_draft_keys()
+        print("PASS draft menu, cross-workspace replacement, rejected first prompt, guarded task transfer and final checkpoint",flush=True)
         win.cancel_pending()
         print("PASS critical agent lifecycle, approvals, errors, drafts, disconnect/recovery, absolute paths, empty-session replacement and stale replies",flush=True)
         # New history uses metadata-only resume and bounded newest-first pages.
@@ -1046,6 +1087,58 @@ def main():
             assert next(d for d in pool.store.load()["agents"] if d["id"]==empty.data["id"])["submission"]=="not-sent"
             wait_for(lambda:not pool.blocking)
             assert len([c for c in rpc.calls if c[1]=="turn/start"])==before
+            # A late active notification must re-lock even a previously retired
+            # record; then idle->active and active->terminal conflicting reads
+            # require another pair of observations before any lock is released.
+            notification("thread/status/changed",{"threadId":empty.data["thread"],"status":{"type":"active"}})
+            assert empty.data["status"]=="unverified" and pool.blocking
+            select_agent(empty);pool.recheck()
+            idle=thread_payload(empty.data["thread"],current_a,"read-only","never")
+            active_payload={**idle,"thread":{**idle["thread"],"status":{"type":"active"}}}
+            race_turn={"id":"race-turn","status":"inProgress","items":[]}
+            ended={**race_turn,"status":"interrupted"}
+            pool_result("thread/resume",idle)
+            late=next(i for i,m,_ in reversed(rpc.calls) if m=="thread/turns/list" and i in pool.pending)
+            notification("turn/started",{"threadId":empty.data["thread"],"turn":race_turn})
+            pool.disconnected()
+            win.handle_message({"id":late,"result":{"data":[],"nextCursor":None}})
+            assert pool.blocking and empty.data["status"]=="unverified" and "race-turn" in empty.data["pending_turns"]
+            select_agent(empty);pool.recheck();pool_result("thread/resume",idle)
+            notification("turn/started",{"threadId":empty.data["thread"],"turn":race_turn})
+            pool_result("thread/turns/list",{"data":[race_turn],"nextCursor":None})
+            assert empty.reconciling and pool.blocking and not pool.buttons["add"].get_sensitive() and not pool.buttons["remove"].get_sensitive()
+            pool_result("thread/resume",active_payload)
+            pool_result("thread/turns/list",{"data":[race_turn],"nextCursor":None})
+            assert pool.blocking and empty.data["turn"]=="race-turn" and pool.buttons["stop"].get_sensitive()
+            assert not empty.policy_verified # unexpected work only permits exact Stop
+            # Reverse race: completion while the list is pending, then repeat and
+            # release automatically on coherent terminal evidence.
+            pool.disconnected();select_agent(empty);pool.recheck()
+            pool_result("thread/resume",active_payload)
+            notification("turn/completed",{"threadId":empty.data["thread"],"turn":ended})
+            pool_result("thread/turns/list",{"data":[ended],"nextCursor":None})
+            assert pool.blocking and empty.reconciling and not pool.buttons["remove"].get_sensitive()
+            pool_result("thread/resume",idle)
+            pool_result("thread/turns/list",{"data":[ended],"nextCursor":None})
+            wait_for(lambda:not pool.blocking)
+            assert empty.data["status"]=="interrupted"
+            # Perpetual contradictory reads remain locked and allow a manual
+            # Recheck after the bounded retry budget, not an unbounded RPC loop.
+            notification("turn/started",{"threadId":empty.data["thread"],"turn":{"id":"next-race","status":"inProgress"}})
+            select_agent(empty);pool.recheck()
+            for _ in range(3):
+                pool_result("thread/resume",idle)
+                pool_result("thread/turns/list",{"data":[{"id":"next-race","status":"inProgress"}],"nextCursor":None})
+                assert pool.blocking and not pool.buttons["add"].get_sensitive()
+            assert not empty.reconciling and empty.data["status"]=="unverified" and pool.buttons["recheck"].get_sensitive()
+            # A final consistent active pair exposes exact interruption, without
+            # allowing untracked turn approvals, even after Recheck is repeated.
+            pool.recheck();pool_result("thread/resume",active_payload)
+            pool_result("thread/turns/list",{"data":[{"id":"next-race","status":"inProgress"}],"nextCursor":None})
+            assert empty.data["turn"]=="next-race" and not empty.policy_verified and pool.buttons["stop"].get_sensitive()
+            notification("turn/completed",{"threadId":empty.data["thread"],"turn":{"id":"next-race","status":"interrupted"}})
+            wait_for(lambda:not pool.blocking)
+            print("PASS agent Recheck start/complete races, late activity, bounded conflict retry and fail-closed turn identity",flush=True)
             win.cancel_pending()
         finally:Adw.MessageDialog.present=original_present
         win.tabs.set_visible_child_name("reference")

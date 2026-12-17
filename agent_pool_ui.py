@@ -7,7 +7,7 @@ import uuid
 from gi.repository import Adw,Gtk,GLib
 from inspector_views import column,row,label,action,scrolled,clear_list,expanded_preview
 from agent_pool_model import (AgentJob,AgentStore,ACTIVE,ROLES,MAX_AGENTS,new_agent,verify_thread,
-                              disconnected_status,restore_failed_delegation)
+                              disconnected_status,restore_failed_delegation,reconcile_agent)
 from agent_activity import TurnActivity
 from agent_snapshot import snapshot_workspace,compare_snapshots,format_comparison
 from session_controller import TERMINAL
@@ -28,7 +28,7 @@ class AgentPool(Gtk.Box):
         try:
             board=self.store.load();changed=False
             for data in board["agents"]:
-                if data["status"] in ACTIVE:
+                if data["status"] in ACTIVE or data.get("pending_turns") or data.get("pending_overflow"):
                     data["status"]=disconnected_status(data);changed=True
                 self.jobs[data["id"]]=AgentJob(data)
                 if data["status"] in ("not-started","failed"):self.restore_launch_task(data)
@@ -66,7 +66,7 @@ class AgentPool(Gtk.Box):
 
     @property
     def blocking(self):
-        return self.working or bool(self.active) or bool(self.finalizing)
+        return self.working or bool(self.active) or bool(self.finalizing) or any(j.reconciling for j in self.jobs.values())
 
     def selected(self):return self.jobs.get(self.chosen)
 
@@ -104,7 +104,7 @@ class AgentPool(Gtk.Box):
 
     def can_launch(self):
         return bool(self.connected() and self.free_primary() and not self.working and not self.finalizing and not self.error
-                    and len(self.active)<MAX_AGENTS and len(self.jobs)<100 and not any(j.data["status"]=="unverified" for j in self.active))
+                    and len(self.active)<MAX_AGENTS and len(self.jobs)<100 and not any(j.reconciling or j.data["status"]=="unverified" for j in self.jobs.values()))
 
     def say(self,text):
         self.status.set_text(text);self.owner.set_status(text)
@@ -149,7 +149,7 @@ class AgentPool(Gtk.Box):
             self.owner.agents_btn.set_label(f"Agents · {active}"+(f" / {requests} requests" if requests else ""))
         self.buttons["add"].set_sensitive(self.can_launch())
         self.buttons["open"].set_sensitive(bool(job and job.data["thread"] and job.data["status"]!="not-started" and job.data.get("submission")!="rejected" and not self.blocking and self.free_primary() and self.connected()))
-        self.buttons["remove"].set_sensitive(bool(job and not job.active and not self.working and job.data["id"] not in self.finalizing))
+        self.buttons["remove"].set_sensitive(bool(job and not job.active and not job.reconciling and not self.working and job.data["id"] not in self.finalizing))
         self.buttons["recheck"].set_sensitive(bool(job and job.data["status"]=="unverified" and job.data["thread"] and self.connected() and not job.reconciling))
         running=bool(job and job.data["status"]=="running" and job.data["turn"] and self.connected() and not job.reconciling)
         self.buttons["steer"].set_sensitive(running and not job.steering and not job.requests if job else False)
@@ -168,6 +168,7 @@ class AgentPool(Gtk.Box):
                 if current:text+="\nNow: "+current[:160]
             if job.tokens is not None:text+=f"\nThread tokens: {job.tokens:,}"
             if d["status"]=="unverified":text+="\nRecheck before starting or changing repositories."
+            if d.get("pending_overflow"):text+="\nExcess unresolved turn identities; inspect the runtime before any further work."
             self.detail.set_text(text)
         else:self.detail.set_text("Launch agents into separate registered worktrees. The main composer and Git mutations are locked during pool activity.")
         if self.error:self.status.set_text(self.error)
@@ -426,14 +427,43 @@ class AgentPool(Gtk.Box):
         job=next((j for j in self.jobs.values() if j.data["thread"]==tid),None)
         if not job or (not job.active and tid==self.owner.thread_id):return False
         method=m.get("method")
-        if job.active and job.data.get("submission")=="not-sent" and (
-                p.get("turnId") or method in ("turn/started","turn/completed") or
-                (method=="thread/status/changed" and (p.get("status") or {}).get("type")=="active")):
-            job.active_hint=True;job.data["submission"]="attempted";self.save()
+        started=(p.get("turn") or {}).get("id") if method=="turn/started" else None
+        completed=(p.get("turn") or {}).get("id") if method=="turn/completed" else None
+        active_notice=method=="thread/status/changed" and (p.get("status") or {}).get("type")=="active"
+        active_evidence=started or ("id" in m and method and p.get("turnId"))
+        changed=False
+        if job.active and (active_evidence or active_notice):
+            job.active_hint=True
+            if job.data.get("submission")=="not-sent":
+                job.data.update(submission="attempted",untracked_turn=True);changed=True
+        # Preserve outstanding identity evidence across a failed Recheck or
+        # transport restart, without storing request content or history payloads.
+        pending=list(job.data.get("pending_turns",[]))
+        if active_evidence and (job.reconciling or not job.live or active_evidence!=job.data["turn"]):
+            if not isinstance(active_evidence,str) or not active_evidence or len(active_evidence)>256:
+                raise ProtocolError("Invalid active turn identity")
+            if active_evidence not in pending:
+                if len(pending)>=32:
+                    job.data["pending_overflow"]=True;job.data["status"]="unverified";self.save()
+                    raise ProtocolError("Unreconciled turn identity limit reached")
+                pending.append(active_evidence);changed=True
+        if completed and completed in pending:
+            pending.remove(completed);changed=True
+        if changed:
+            job.data["pending_turns"]=pending;self.save()
         if job.reconciling and method:
             if len(job.buffer)>=200:raise ProtocolError("Agent reconciliation buffer full")
             job.buffer.append(m)
             return True
+        # Late activity after an idle decision must re-lock the workspace. An
+        # unexpected turn is not eligible for approval or interruption until verified.
+        new_start=bool(started and started!=job.data["turn"])
+        if (not job.active and (new_start or active_notice or ("id" in m and p.get("turnId") and p["turnId"]!=job.data["turn"]))) or (
+                job.active and job.data["turn"] and new_start):
+            job.data.update(status="unverified",submission="attempted",untracked_turn=True)
+            job.live=False;job.policy_verified=False;job.active_hint=True
+            self.changed(True)
+            if "id" not in m:return True
         if "id" in m and method:self.server_request(job,m);return True
         if not job.active:return True
         if method=="thread/status/changed" and (p.get("status") or {}).get("type")=="active":
@@ -624,58 +654,74 @@ class AgentPool(Gtk.Box):
                 if event["id"] in resolved and resolved[event["id"]] in (None,turn):
                     job.reviewed.add(event["id"]);continue
                 self.server_request(job,event)
-            elif verified:self.message(event)
+            elif verified and event.get("method") not in ("turn/started","turn/completed","thread/status/changed"):self.message(event)
         self.changed()
 
     def recheck(self,*_):
         job=self.selected()
         if not job or not self.buttons["recheck"].get_sensitive():return
-        d=job.data;job.reconciling=True;job.buffer=[];self.changed()
+        d=job.data;job.reconciling=True;job.buffer=[]
+        job.live=False;job.policy_verified=False;self.changed()
+        generation=self.owner.transport_generation
+        attempts=0
+        def current():
+            return job.reconciling and self.connected() and generation==self.owner.transport_generation
         def failed(kind):
+            if not current():return
             job.live=False;job.policy_verified=False
-            # Only known unsent records may release a failed resume without server evidence.
             d["status"]=disconnected_status(d,job.active_hint or bool(job.buffer)) if kind=="rpc" else "unverified"
             if d["status"] in ("not-started","failed"):self.restore_launch_task(d)
             self.clear_requests(job);self.drain_reconciliation(job,False);self.changed(True)
-            self.say("Could not establish agent runtime identity. No work replayed; unverified requests were declined.")
-        def resumed(result):
-            thread=result.get("thread") or {};status=(thread.get("status") or {}).get("type")
-            if thread.get("id")!=d["thread"] or str(Path(thread.get("cwd") or "/").resolve())!=d["cwd"] or status not in ("active","idle","systemError"):
-                failed("response");return
-            if status=="active":
-                job.active_hint=True
-                if d.get("submission")=="not-sent":d["submission"]="attempted";self.save()
-            def listed(result):
-                turns=result.get("data")
-                if not isinstance(turns,list):failed("response");return
-                matches=[t for t in turns if isinstance(t,dict) and t.get("id")==d["turn"]] if d["turn"] else []
-                running=[t for t in turns if isinstance(t,dict) and t.get("status")=="inProgress"]
-                if status=="active":
-                    if len(running)!=1 or (d["turn"] and running[0]["id"]!=d["turn"]):failed("response");return
-                    # Resume policy must still match the user's original sandbox and approval selection.
-                    job.policy_verified=resumed_policy==(d["sandbox"],d["approval"])
-                    job.live=True
-                    for item in running[0].get("items") or []:
-                        if isinstance(item,dict) and item.get("id") and item.get("type") in ("commandExecution","fileChange") and len(job.items)<512:
-                            job.items[item["id"]]=self.approval_item(item)
-                    self.turn(job,running[0])
-                    if not job.policy_verified:self.say("Active identity verified, but permissions differ. Only interruption is available.")
-                elif matches and matches[0].get("status") in TERMINAL:
-                    self.turn(job,matches[0])
-                elif not d["turn"] and len(turns)==1 and not result.get("nextCursor") and turns[0].get("status") in TERMINAL:
-                    self.turn(job,turns[0])
-                elif not turns and not d["turn"] and not result.get("nextCursor") and not job.buffer:
-                    # An authoritative empty, idle thread proves there is no active launch.
-                    d.update(status="not-started",submission="not-sent")
-                    self.restore_launch_task(d);self.changed(True)
-                elif status in ("idle","systemError"):
-                    d["status"]="idle-unconfirmed";self.clear_requests(job);self.changed(True)
-                else:
+            self.say("Could not establish agent runtime identity. Workspace remains locked if delivery is uncertain; no work replayed.")
+        def check():
+            nonlocal attempts
+            if not current():return
+            attempts+=1;round_start=len(job.buffer)
+            def resumed(result):
+                if not current():return
+                thread=result.get("thread") or {};status=(thread.get("status") or {}).get("type")
+                if thread.get("id")!=d["thread"] or not thread.get("cwd") or str(Path(thread["cwd"]).resolve())!=d["cwd"] or status not in ("active","idle","systemError"):
                     failed("response");return
-                self.drain_reconciliation(job,True)
-            resumed_policy=verified_resume_policy(result,d["cwd"])
-            self.rpc_request(job,"thread/turns/list",{"threadId":d["thread"],"limit":12,"sortDirection":"desc","itemsView":"full"},listed,failed)
-        self.rpc_request(job,"thread/resume",{"threadId":d["thread"],"excludeTurns":True},resumed,failed)
+                if status=="active":
+                    job.active_hint=True
+                    if d.get("submission")=="not-sent":d.update(submission="attempted",untracked_turn=True);self.save()
+                resumed_policy=verified_resume_policy(result,d["cwd"])
+                def listed(result):
+                    if not current():return
+                    state,turn=reconcile_agent(status,result.get("data"),result.get("nextCursor"),job.buffer,round_start,d["turn"],d.get("pending_turns",[]))
+                    if d.get("pending_overflow"):state="retry"
+                    if state=="retry":
+                        if attempts<3:
+                            self.say("Agent changed during Recheck · verifying again")
+                            check()
+                        else:failed("conflict")
+                        return
+                    d["pending_turns"]=[]
+                    if state=="active":
+                        prior=d["turn"]
+                        # New work on an existing thread may have different per-turn
+                        # permissions. Confirm the live identity for Stop, not approvals.
+                        changed_turn=bool(prior and prior!=turn["id"])
+                        if changed_turn:
+                            d["turn"]="";d["untracked_turn"]=True;job.activity=None;job.items.clear();self.clear_requests(job)
+                        job.policy_verified=not d.get("untracked_turn") and resumed_policy==(d["sandbox"],d["approval"])
+                        job.live=True
+                        for item in turn.get("items") or []:
+                            if isinstance(item,dict) and item.get("id") and item.get("type") in ("commandExecution","fileChange") and len(job.items)<512:
+                                job.items[item["id"]]=self.approval_item(item)
+                        self.turn(job,turn)
+                        if not job.policy_verified:self.say("Active identity verified, but original turn or permissions differ. Only interruption is available.")
+                    elif state=="terminal":self.turn(job,turn)
+                    elif state=="empty" and not job.active_hint:
+                        d.update(status="not-started",submission="not-sent")
+                        self.restore_launch_task(d);self.changed(True)
+                    else:
+                        d["status"]="idle-unconfirmed";self.clear_requests(job);self.changed(True)
+                    self.drain_reconciliation(job,True)
+                    self.owner.update_controls()
+                self.rpc_request(job,"thread/turns/list",{"threadId":d["thread"],"limit":12,"sortDirection":"desc","itemsView":"full"},listed,failed)
+            self.rpc_request(job,"thread/resume",{"threadId":d["thread"],"excludeTurns":True},resumed,failed)
+        check()
 
     def open_selected(self,*_):
         job=self.selected()
@@ -686,9 +732,9 @@ class AgentPool(Gtk.Box):
 
     def remove_dialog(self,*_):
         job=self.selected()
-        if not job or job.active or job.data["id"] in self.finalizing:return
+        if not job or job.active or job.reconciling or job.data["id"] in self.finalizing:return
         def remove():
-            if job.active or job.data["id"] in self.finalizing:return
+            if job.active or job.reconciling or job.data["id"] in self.finalizing:return
             self.jobs.pop(job.data["id"],None)
             if not self.save():self.jobs[job.data["id"]]=job
             self.changed()

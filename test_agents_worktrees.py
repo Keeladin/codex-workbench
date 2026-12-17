@@ -83,6 +83,30 @@ class AgentTests(unittest.TestCase):
         b.usage({"tokenUsage":{"total":{"totalTokens":432}}});self.assertEqual(b.tokens,432)
         b.append("a"*40000);self.assertEqual(len(b.output),32000)
 
+    def test_recheck_conflicting_status_and_event_order(self):
+        from agent_pool_model import reconcile_agent
+        active={"id":"t","status":"inProgress"};terminal={"id":"t","status":"completed"}
+        start={"method":"turn/started","params":{"turn":active}}
+        done={"method":"turn/completed","params":{"turn":terminal}}
+        new={"method":"turn/started","params":{"turn":{"id":"other","status":"inProgress"}}}
+        approval={"id":17,"method":"item/commandExecution/requestApproval","params":{"turnId":"other"}}
+        check=lambda status,turns,events=(),start_at=0,known="t":reconcile_agent(status,turns,None,list(events),start_at,known)
+        self.assertEqual(check("idle",[active])[0],"retry")
+        self.assertEqual(check("active",[terminal])[0],"retry")
+        self.assertEqual(check("idle",[terminal],[new])[0],"retry")
+        self.assertEqual(check("idle",[terminal],[approval])[0],"retry")
+        self.assertEqual(check("active",[active],[start])[0],"active")
+        self.assertEqual(check("active",[active],[done])[0],"retry")
+        self.assertEqual(check("idle",[terminal],[start,done]),("terminal",terminal))
+        self.assertEqual(check("idle",[terminal],[start],1),("terminal",terminal))
+        self.assertEqual(check("idle",[terminal],[new],1)[0],"retry")
+        self.assertEqual(check("active",[active,{"id":"other","status":"inProgress"}])[0],"retry")
+        self.assertEqual(check("idle",[],[],0,""),("empty",None))
+        self.assertEqual(reconcile_agent("idle",[],"next",[],0,"")[0],"retry")
+        self.assertEqual(check("idle",[terminal],[done,approval])[0],"retry")
+        self.assertEqual(reconcile_agent("idle",[terminal],None,[],0,"t",["other"])[0],"retry")
+        self.assertEqual(reconcile_agent("idle",[terminal,{"id":"other","status":"completed"}],None,[],0,"t",["other"])[0],"terminal")
+
     def test_unsent_marker_survives_registry_roundtrip_and_legacy_is_uncertain(self):
         from agent_pool_model import disconnected_status,restore_failed_delegation
         with tempfile.TemporaryDirectory() as d:
@@ -93,6 +117,9 @@ class AgentTests(unittest.TestCase):
             item=store.load()["agents"][0]
             self.assertEqual(disconnected_status(item),"not-started")
             self.assertEqual(disconnected_status(item,True),"unverified")
+            item["pending_turns"]=["known-active-hint"]
+            self.assertEqual(disconnected_status(item),"unverified")
+            item.pop("pending_turns")
             task.update(agent=item["id"],status="In progress")
             tasks={"tasks":[task]}
             self.assertTrue(restore_failed_delegation(tasks,item))

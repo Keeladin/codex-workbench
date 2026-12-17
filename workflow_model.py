@@ -128,6 +128,18 @@ def link_task(board, task_id, thread):
     task.pop("agent",None)
 
 
+def transfer_replacement_task(board,source,destination):
+    """Move the exact local association, never carry a pending turn to a new identity."""
+    if not source or not destination or source==destination:
+        raise ValueError("Invalid replacement session identity.")
+    linked=[t for t in board["tasks"] if t["thread"]==source]
+    if not linked:return False
+    if len(linked)!=1 or linked[0].get("pending") or any(t["thread"]==destination for t in board["tasks"]):
+        raise ValueError("Task linkage cannot safely be transferred; review task board.")
+    linked[0]["thread"]=destination
+    return True
+
+
 def review_target(workspace, kind, value):
     value = value.strip()
     if kind == "custom":

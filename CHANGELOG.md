@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.2 — 2026-12-17
+
+Linux reliability maintenance:
+- Reconcile conflicting runtime status, turn history and lifecycle events while retaining agent supervision and workspace locks; bound repeated verification.
+- Transfer the exact linked task when replacing a verified unsent or rejected-first-prompt session; abort if the association cannot be safely saved.
+- Recover in-memory drafts from the compact workspace-scoped Drafts menu, including attachment and skill-only drafts; never persist private draft contents.
+- Distinguish definite first-prompt rejection from uncertain delivery; do not replay prompts.
+- Generate accurate Debian changelog entries from this version's release notes.
+- Add lifecycle interleaving, draft recovery, task linkage and package regression tests.
+
 ## 1.0.1 — 2026-12-17
 
 Reliability maintenance release:

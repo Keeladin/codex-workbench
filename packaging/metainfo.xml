@@ -13,6 +13,9 @@
   <launchable type="desktop-id">za.co.jacomvp.CodexWorkbench.desktop</launchable>
   <url type="homepage">https://github.com/Keeladin/codex-workbench</url>
   <releases>
+    <release version="1.0.2" date="2026-12-17" type="stable">
+      <description><p>Reliability fixes for agent reconciliation races, replacement task linkage, unsent draft recovery, first-prompt rejection and package changelog metadata.</p></description>
+    </release>
     <release version="1.0.1" date="2026-12-17" type="stable">
       <description><p>Reliability fixes for unsent conversation recovery, reconnection requests, task delegation, session filtering and final workspace checkpoints.</p></description>
     </release>

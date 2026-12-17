@@ -243,6 +243,7 @@ class Workbench(Adw.ApplicationWindow):
     def save_draft(self):
         if self.workspace_selected:
             self.drafts.save(self.draft_key(),self.prompt_text())
+            self.drafts.remember_recovery(self.draft_key(),self.session.local_recovery_state())
             if self.attachments:self.attachment_drafts[self.draft_key()]=self.attachments
             else:self.attachment_drafts.pop(self.draft_key(),None)
             if self.selected_skills:self.skill_drafts[self.draft_key()]=self.selected_skills
@@ -267,6 +268,7 @@ class Workbench(Adw.ApplicationWindow):
         self.save_draft()
         self.pending_steer=None
         self.session.select(ident)
+        self.session.restore_local_recovery(self.drafts.recovery.get(self.draft_key()))
         self.foreground_usage=None
         self.reset_agent_activity()
         self.reset_transcript()
@@ -276,6 +278,7 @@ class Workbench(Adw.ApplicationWindow):
             if old in self.attachment_drafts:self.attachment_drafts[self.draft_key()]=self.attachment_drafts.pop(old)
             if old in self.skill_drafts:self.skill_drafts[self.draft_key()]=self.skill_drafts.pop(old)
             if old in self.draft_models:self.draft_models[self.draft_key()]=self.draft_models.pop(old)
+            self.draft_permissions.pop(old,None)
         self.restore_draft(permissions)
         if hasattr(self,"integrations"):self.integrations.context_changed()
         if hasattr(self,"workflow"):self.workflow.context_changed()
@@ -350,6 +353,11 @@ class Workbench(Adw.ApplicationWindow):
         self.session_menu.set_popover(popover);session_tools.append(self.session_menu)
         self.session_more=button("",lambda *_:self.refresh_sessions(more=True),"Load more matching sessions","go-down-symbolic")
         self.session_more.add_css_class("flat");session_tools.append(self.session_more)
+        self.unsent_menu=Gtk.MenuButton(label="Drafts",tooltip_text="Unsent drafts in this workspace")
+        self.unsent_menu.add_css_class("flat");self.unsent_menu.set_visible(False)
+        self.unsent_popover=Gtk.Popover()
+        self.unsent_popover.connect("notify::visible",lambda pop,*_:self.populate_unsent_drafts() if pop.get_visible() else None)
+        self.unsent_menu.set_popover(self.unsent_popover);session_tools.append(self.unsent_menu)
         self.session_hint=label("","dim-label");self.session_hint.set_hexpand(True);self.session_hint.set_ellipsize(3)
         session_tools.append(self.session_hint);side.append(session_tools)
         self.right_drawer=Adw.OverlaySplitView()
@@ -938,6 +946,54 @@ class Workbench(Adw.ApplicationWindow):
         self.tabs.set_visible_child_name("reference")
         self.ref_search.grab_focus()
 
+    def unsent_draft_keys(self):
+        if not self.workspace_selected:return []
+        keys=set(self.drafts.keys(self.project,self.attachment_drafts,self.skill_drafts))
+        key=self.draft_key()
+        if self.prompt_text().strip() or self.attachments or self.selected_skills:keys.add(key)
+        else:keys.discard(key)
+        return sorted(keys,key=lambda k:(k[1] is not None,k[1] or ""))
+
+    def update_unsent_menu(self):
+        if not hasattr(self,"unsent_menu") or not hasattr(self,"prompt"):return
+        count=len(self.unsent_draft_keys())
+        self.unsent_menu.set_visible(bool(count))
+        self.unsent_menu.set_sensitive(bool(count and not self.busy and not (getattr(self,"git_inspector",None) and self.git_inspector.operation)))
+        self.unsent_menu.set_tooltip_text(f"{count} unsent draft(s) in this workspace · held in memory")
+        accessible(self.unsent_menu,"Unsent drafts",f"{count} local draft(s)")
+
+    def populate_unsent_drafts(self):
+        self.save_draft()
+        content=box(spacing=4,margin=6)
+        content.append(label("Unsent drafts · this workspace","dim-label"))
+        rows=box(spacing=2)
+        for key in self.unsent_draft_keys():
+            preview=" ".join(self.drafts.load(key).split())[:80] or "Attachments / skills"
+            state=self.drafts.recovery.get(key)
+            detail="New session" if key[1] is None else "Replacement needed" if state=="replacement" else "Empty session" if state in ("unsent","rejected") else "Session "+key[1][-8:]
+            attachments=len(self.attachment_drafts.get(key,()))
+            if attachments:detail+=f" · {attachments} attachment(s)"
+            btn=Gtk.Button();btn.add_css_class("flat")
+            fields=box(spacing=2,margin=3)
+            title=label(preview);title.set_ellipsize(3);title.set_max_width_chars(34);fields.append(title)
+            subtitle=label(detail,"dim-label");subtitle.set_ellipsize(3);fields.append(subtitle)
+            btn.set_child(fields);btn.connect("clicked",lambda _,k=key:self.open_unsent_draft(k))
+            rows.append(btn)
+        sc=Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,max_content_height=260,propagate_natural_height=True)
+        sc.set_child(rows);content.append(sc);self.unsent_popover.set_child(content)
+
+    def open_unsent_draft(self,key):
+        if self.busy or self.git_inspector.operation or key not in self.unsent_draft_keys():return
+        self.unsent_popover.popdown()
+        if key==self.draft_key():self.prompt.grab_focus();return
+        if key[1] is None:
+            self.switch_thread(None);self.say("Unsent draft","Review this draft before sending.");self.update_controls()
+        elif self.drafts.recovery.get(key)=="replacement":
+            self.switch_thread(key[1]);self.say("Recovered draft","Send or New session will create a verified replacement. Nothing has been replayed.");self.update_controls()
+        elif self.ready:self.open_thread(key[1])
+        else:self.set_status("Connect to Codex to reopen this draft. It is retained locally.")
+        self.prompt.grab_focus()
+
     def update_controls(self):
         git_busy=bool(getattr(self,"git_inspector",None) and self.git_inspector.operation)
         available=self.ready and self.workspace_selected and not self.busy and not git_busy
@@ -973,7 +1029,7 @@ class Workbench(Adw.ApplicationWindow):
         self.settings_btn.set_sensitive(not self.busy)
         self.project_list.set_sensitive((not self.busy or not self.workspace_selected) and not git_busy)
         self.session_list.set_sensitive(not self.busy and not git_busy)
-        self.update_session_actions()
+        self.update_session_actions();self.update_unsent_menu()
         if getattr(self,"git_inspector",None):self.git_inspector.update_actions()
         self.model_dropdown.set_sensitive(self.ready and not self.busy and bool(self.models))
         self.effort_dropdown.set_sensitive(self.ready and not self.busy and bool(self.efforts))
@@ -2215,6 +2271,7 @@ class Workbench(Adw.ApplicationWindow):
             if method=="thread/delete":
                 key=self.drafts.key(self.project,params["threadId"])
                 self.drafts.forget(key);self.draft_permissions.pop(key,None)
+                self.attachment_drafts.pop(key,None);self.skill_drafts.pop(key,None);self.draft_models.pop(key,None)
             self.session.end_operation();self.update_controls();self.refresh_sessions()
         self.request(method,params,done,lambda _:self.session.end_operation())
 
@@ -2261,7 +2318,7 @@ class Workbench(Adw.ApplicationWindow):
 
     def new_session(self,*_,after=None):
         if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
-        replacing=self.session.replacement_required
+        replacing=self.session.replacement_required;source=self.draft_key()
         choice=self.model_choice() if not self.thread_id or after or replacing else resolve_model(self.preferences,self.models)[:2]
         self.session.begin_operation("start");self.update_controls()
         sandbox,approval=self.permission_selection()
@@ -2269,7 +2326,16 @@ class Workbench(Adw.ApplicationWindow):
             thread=result["thread"];ident=thread["id"]
             if Path(thread.get("cwd") or self.project).resolve()!=Path(self.project).resolve():
                 raise RuntimeError("Server returned a different workspace")
-            if ident==self.thread_id:raise ValueError("Fresh session identity was reused")
+            if not isinstance(ident,str) or not ident or ident==self.thread_id or self.draft_key()!=source:raise ValueError("Fresh session identity was reused or source changed")
+            destination=(source[0],ident)
+            if self.drafts.load(destination) or self.attachment_drafts.get(destination) or self.skill_drafts.get(destination) or destination in self.drafts.recovery:
+                raise ValueError("Destination has an existing local draft or session identity. Nothing was overwritten.")
+            if replacing:
+                if (not self.session.replacement_required or self.session.phase!="idle" or not thread.get("cwd")
+                        or (thread.get("status") or {}).get("type")!="idle" or thread.get("turns")):
+                    raise ValueError("Replacement is not a verified fresh session. No prompt sent.")
+                if not self.workflow.replace_session_task(source[1],ident):
+                    raise ValueError("Task linkage could not be transferred. Original draft and task retained; no prompt sent.")
             self.switch_thread(ident,migrate=after is not None or replacing,permissions=(sandbox,approval))
             if thread.get("cwd") and (thread.get("status") or {}).get("type")=="idle" and not thread.get("turns"):self.session.mark_fresh()
             self.apply_model(*choice,inherit_effort=choice[1] is None)
@@ -2367,13 +2433,20 @@ class Workbench(Adw.ApplicationWindow):
 
     def open_thread(self,ident,recover=False):
         if self.session.operation:return
+        key=self.drafts.key(self.project,ident)
+        if ident!=self.thread_id and self.drafts.recovery.get(key):
+            self.switch_thread(ident);recover=True
+            if self.session.replacement_required:
+                self.say("Recovered draft","Send or New session will create a replacement. No prompt was replayed.")
+                self.update_controls();return
         self.save_draft()
         self.session.begin_operation("reconcile" if recover else "resume",ident)
         self.deferred_events.clear()
         self.update_controls()
         def failed(kind):
             if recover and kind=="rpc" and not self.deferred_events and ident==self.thread_id and self.session.abandon_unsent():
-                self.say("Workbench","The empty session could not be resumed. Your unsent draft and attachments are retained; Send or New session will create a replacement. Nothing was replayed.")
+                self.save_draft()
+                self.say("Workbench","The empty or rejected-first-prompt session could not be resumed. Your draft and attachments are retained; Send or New session will create a replacement. Nothing was replayed.")
                 return
             if recover or kind!="rpc" or self.deferred_events:
                 self.switch_thread(ident)
@@ -2617,6 +2690,11 @@ class Workbench(Adw.ApplicationWindow):
     def handle_message(self,m):
         if hasattr(self,"agents") and self.agents.message(m):return False
         p=m.get("params") or {}
+        if p.get("threadId") and p.get("threadId")!=self.thread_id and (
+                p.get("turnId") or m.get("method") in ("turn/started","turn/completed") or
+                (m.get("method")=="thread/status/changed" and (p.get("status") or {}).get("type")=="active")):
+            for key in tuple(self.drafts.recovery):
+                if key[1]==p["threadId"]:self.drafts.remember_recovery(key,None)
         if self.session.operation in ("resume","reconcile") and p.get("threadId")==self.session.target:
             if self.session.target==self.thread_id and (p.get("turnId") or m.get("method") in ("turn/started","turn/completed") or (p.get("status") or {}).get("type")=="active"):
                 self.session.observe_activity()
@@ -2624,6 +2702,7 @@ class Workbench(Adw.ApplicationWindow):
                 self.deferred_events.append(m);return False
             raise ProtocolError("Resume event buffer full")
         if "id" in m and "method" in m:
+            if p.get("threadId")==self.thread_id and p.get("turnId"):self.session.observe_activity()
             try:self.handle_server_request(m)
             except Exception:
                 self.log("Server request handling failed. No approval was granted.")

@@ -81,6 +81,19 @@ class WorkflowTests(unittest.TestCase):
             self.assertFalse(refresh_checkpoint(board,entry,updated))
             self.assertEqual(len(board["checkpoints"]),1)
 
+    def test_replacement_transfers_only_exact_safe_task_link(self):
+        from workflow_model import transfer_replacement_task
+        task=record(title="Fixture",notes="Notes",status="In progress",thread="old")
+        other=record(title="Other",notes="",status="Blocked",thread="other")
+        board={"tasks":[task,other]}
+        self.assertTrue(transfer_replacement_task(board,"old","new"))
+        self.assertEqual((task["thread"],task["status"],task["notes"]),("new","In progress","Notes"))
+        self.assertEqual(other["thread"],"other")
+        with self.assertRaises(ValueError):transfer_replacement_task(board,"new","other")
+        task["pending"]={"turn":"t"}
+        with self.assertRaises(ValueError):transfer_replacement_task(board,"new","later")
+        self.assertFalse(transfer_replacement_task(board,"absent","later"))
+
     def test_git_review_targets_and_scope(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)

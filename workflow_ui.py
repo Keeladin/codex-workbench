@@ -7,7 +7,7 @@ from gi.repository import Adw, Gtk, GLib
 from inspector_views import column, row, label, action, scrolled, clear_list, expanded_preview
 from agent_activity import TurnActivity
 from workflow_model import (WorkflowStore, STATES, TERMINAL, record, active_task, link_task,
-                            review_target, report_text, checkpoint, add_checkpoint, refresh_checkpoint)
+                            review_target, report_text, checkpoint, add_checkpoint, refresh_checkpoint, transfer_replacement_task)
 
 
 class WorkflowPanel(Gtk.Box):
@@ -121,6 +121,15 @@ class WorkflowPanel(Gtk.Box):
         self.board = candidate
         self.render()
         return True
+
+    def replace_session_task(self,source,destination):
+        if self.board is None:return not self.error
+        try:
+            candidate=copy.deepcopy(self.board)
+            if not transfer_replacement_task(candidate,source,destination):return True
+        except ValueError as exc:
+            self.message(str(exc));return False
+        return self.mutate(lambda board:transfer_replacement_task(board,source,destination))
 
     def item(self, key):
         if self.board is None:
