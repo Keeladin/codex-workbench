@@ -1,0 +1,102 @@
+"""Package tests use disposable roots and no live application data."""
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from release_info import VERSION,APP_ID
+ROOT=Path(__file__).resolve().parent
+spec=importlib.util.spec_from_file_location("workbench_packager",ROOT/"packaging/build_release.py")
+builder=importlib.util.module_from_spec(spec);spec.loader.exec_module(builder)
+
+@unittest.skipUnless(shutil.which("dpkg-deb"),"dpkg-deb unavailable")
+class DistributionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp=tempfile.TemporaryDirectory(prefix="workbench-distribution-")
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.root=Path(cls.temp.name)
+        cls.first=builder.build(cls.root/"first");cls.second=builder.build(cls.root/"second")
+        cls.deb=cls.first/f"codex-workbench_{VERSION}_all.deb"
+        cls.source=cls.first/f"codex-workbench-{VERSION}.tar.gz"
+        cls.extracted=cls.root/"extracted";cls.control=cls.root/"control"
+        subprocess.run(["dpkg-deb","-x",str(cls.deb),str(cls.extracted)],check=True)
+        subprocess.run(["dpkg-deb","-e",str(cls.deb),str(cls.control)],check=True)
+    def test_reproducible_assets(self):
+        for name in (self.deb.name,self.source.name,"SHA256SUMS"):
+            self.assertEqual((self.first/name).read_bytes(),(self.second/name).read_bytes(),name)
+        lines=(self.first/"SHA256SUMS").read_text().splitlines()
+        self.assertEqual(len(lines),2)
+        for line in lines:
+            expected,name=line.split("  ")
+            self.assertEqual(hashlib.sha256((self.first/name).read_bytes()).hexdigest(),expected)
+    def test_package_payload(self):
+        info=(self.control/"control").read_text()
+        self.assertIn("Version: "+VERSION,info);self.assertIn("Architecture: all",info)
+        for dep in ("python3-gi","gir1.2-gtk-4.0","gir1.2-adw-1","gir1.2-vte-3.91","python3-markdown-it","python3-pygments","git"):
+            self.assertIn(dep,info)
+        self.assertEqual({p.name for p in self.control.iterdir()},{"control","md5sums"})
+        installed=self.extracted/"usr/lib/codex-workbench"
+        self.assertEqual({p.name for p in installed.glob("*.py")},set(builder.MODULES))
+        for relative in ("usr/share/applications/"+APP_ID+".desktop","usr/share/metainfo/"+APP_ID+".metainfo.xml","usr/share/icons/hicolor/scalable/apps/codex-workbench.svg","usr/share/doc/codex-workbench/LICENSE"):
+            self.assertTrue((self.extracted/relative).is_file())
+        self.assertFalse((self.extracted/"home").exists())
+        self.assertFalse(any(p.name.startswith(".") for p in self.extracted.rglob("*")))
+    def test_source_allowlist(self):
+        with tarfile.open(self.source,"r:gz") as archive:
+            members=archive.getmembers()
+            self.assertTrue(all(m.isfile() and m.uid==0 and m.gid==0 for m in members))
+            names={m.name.split("/",1)[1] for m in members};self.assertEqual(names,set(builder.SOURCE))
+            self.assertTrue(all("__pycache__" not in name and not name.endswith(".key") and ".git/" not in name for name in names))
+    def test_launcher_without_display_or_state(self):
+        home=self.root/"fresh-home";home.mkdir()
+        env={**os.environ,"HOME":str(home),"XDG_DATA_HOME":str(home/"data"),"DISPLAY":"","WAYLAND_DISPLAY":"","PYTHONPATH":str(self.root/"not-trusted")}
+        launcher=self.extracted/"usr/bin/codex-workbench"
+        result=subprocess.run([str(launcher),"--version"],env=env,check=True,text=True,capture_output=True)
+        self.assertEqual(result.stdout.strip(),"Codex Workbench "+VERSION);self.assertEqual(list(home.iterdir()),[])
+        bad=subprocess.run([str(launcher),"--unknown"],env=env,text=True,capture_output=True)
+        self.assertEqual(bad.returncode,2);self.assertEqual(list(home.iterdir()),[])
+    def test_rebuild_from_source_archive(self):
+        destination=self.root/"source-tree";destination.mkdir()
+        with tarfile.open(self.source,"r:gz") as archive:
+            archive.extractall(destination,filter="data")
+        source=destination/("codex-workbench-"+VERSION)
+        output=self.root/"source-rebuild"
+        subprocess.run([sys.executable,str(source/"packaging/build_release.py"),"--output",str(output)],check=True,capture_output=True)
+        for name in (self.deb.name,self.source.name,"SHA256SUMS"):
+            self.assertEqual((output/name).read_bytes(),(self.first/name).read_bytes())
+    @unittest.skipUnless(shutil.which("dpkg"),"dpkg unavailable")
+    def test_isolated_dpkg_reinstall_remove(self):
+        root=self.root/"dpkg-root";root.mkdir()
+        database=root/"var/lib/dpkg";database.mkdir(parents=True);(database/"status").touch()
+        data=root/"home/fixture/.local/share/codex-workbench";data.mkdir(parents=True)
+        (data/"sentinel").write_text("preserve")
+        command=["dpkg","--force-not-root","--root="+str(root),"--admindir="+str(database),"--log="+str(self.root/"dpkg.log")]
+        for _ in range(2):
+            subprocess.run(command+["--unpack",str(self.deb)],check=True,capture_output=True,timeout=15)
+            self.assertTrue((root/"usr/bin/codex-workbench").is_file())
+            self.assertEqual((data/"sentinel").read_text(),"preserve")
+        subprocess.run(command+["--remove","codex-workbench"],check=True,capture_output=True,timeout=15)
+        self.assertFalse((root/"usr/bin/codex-workbench").exists())
+        self.assertEqual((data/"sentinel").read_text(),"preserve")
+    def test_source_launcher_migration(self):
+        home=self.root/"migration-home";home.mkdir()
+        data=home/"data";state=data/"codex-workbench";state.mkdir(parents=True)
+        (state/"sentinel").write_text("preserve")
+        env={**os.environ,"HOME":str(home),"XDG_DATA_HOME":str(data)}
+        command=[sys.executable,str(ROOT/"install_launcher.py")]
+        subprocess.run(command,env=env,check=True,capture_output=True)
+        entry=data/"applications"/(APP_ID+".desktop")
+        self.assertIn(str(ROOT/"workbench.py"),entry.read_text())
+        subprocess.run(command+["--remove"],env=env,check=True,capture_output=True)
+        self.assertFalse(entry.exists());self.assertEqual((state/"sentinel").read_text(),"preserve")
+        entry.write_text("[Desktop Entry]\nExec=/usr/bin/other\n")
+        refused=subprocess.run(command+["--remove"],env=env,capture_output=True)
+        self.assertNotEqual(refused.returncode,0);self.assertTrue(entry.exists())
+
+if __name__=="__main__":unittest.main()

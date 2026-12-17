@@ -1102,7 +1102,7 @@ def main():
         result("thread/list",{"data":[{"id":"private-fixture-session","preview":"private-fixture-message"}]})
         assert "Responded" in settings.probe_result
         report=settings.report_text()
-        assert str(project) not in report and "private-fixture" not in report and "Workbench: 0.9.0" in report
+        assert str(project) not in report and "private-fixture" not in report and "Workbench: 1.0.0" in report
         # Closing invalidates diagnostic callbacks and leaves the parent's conversation intact.
         settings.close_window();settings.destroy()
         assert win.settings_window is None and not settings.timer

@@ -1,4 +1,4 @@
-# Codex Workbench 0.9.0 — Release candidate 1
+# Codex Workbench 0.9.0 — Release candidate 1 (historical)
 
 The 0.9.0 milestone prioritizes security and stability rather than new feature panels. The version displayed in the application remains 0.9.0; the local Git release-candidate tag identifies the exact candidate build.
 

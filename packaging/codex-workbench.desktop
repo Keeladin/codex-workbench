@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Codex Workbench
+Comment=Local engineering workspace for the Codex CLI
+Exec=codex-workbench
+Icon=codex-workbench
+Categories=Development;IDE;
+Keywords=Codex;Git;Terminal;Coding;AI;
+Terminal=false
+StartupNotify=true

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Resolve relative to the installed executable: supports a disposable extracted package as well.
+set -eu
+bindir=$(dirname -- "$(readlink -f -- "$0")")
+exec /usr/bin/python3 -E -s -B "$bindir/../lib/codex-workbench/workbench.py" "$@"

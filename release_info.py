@@ -1,0 +1,7 @@
+"""Single source of truth for the application and release artifacts."""
+VERSION = "1.0.0"
+APP_ID = "za.co.jacomvp.CodexWorkbench"
+ICON_NAME = "codex-workbench"
+TESTED_CODEX_VERSION = "0.178.0"
+HOMEPAGE = "https://github.com/Keeladin/codex-workbench"
+RELEASE_DATE = "2026-12-17"

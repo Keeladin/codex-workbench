@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>za.co.jacomvp.CodexWorkbench</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Codex Workbench</name>
+  <summary>Native local engineering workspace for the Codex CLI</summary>
+  <description>
+    <p>Manage local development workspaces, Codex conversations, and Git repositories from a compact GTK desktop application.</p>
+    <p>Inspect changes, supervise independent agents, manage worktrees, consult command help, and use an integrated terminal. The separately installed Codex CLI provides account access and agent execution.</p>
+  </description>
+  <developer id="io.github.keeladin"><name>Codex Workbench</name></developer>
+  <launchable type="desktop-id">za.co.jacomvp.CodexWorkbench.desktop</launchable>
+  <url type="homepage">https://github.com/Keeladin/codex-workbench</url>
+  <releases>
+    <release version="1.0.0" date="2026-12-17" type="stable">
+      <description><p>First packaged desktop release, including the setup wizard, conversation management, agent supervision, Git worktrees, diagnostics and accessibility settings.</p></description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

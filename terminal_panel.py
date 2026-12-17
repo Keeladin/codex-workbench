@@ -8,17 +8,20 @@ from backend import DATA
 from qol_ui import accessible
 Vte=None
 try:
-    gi.require_version("GIRepository","3.0")
-    from gi.repository import GIRepository
-    local=DATA/"typelibs"
-    if local.is_dir():GIRepository.Repository.dup_default().prepend_search_path(str(local))
-except (ImportError,ValueError):
-    pass
-try:
     gi.require_version("Vte","3.91")
     from gi.repository import Vte
 except (ImportError,ValueError):
-    pass
+    # Prefer the distribution-provided typelib; retain the pre-package source
+    # launcher's compatibility fallback for users with an older local setup.
+    try:
+        gi.require_version("GIRepository","3.0")
+        from gi.repository import GIRepository
+        local=DATA/"typelibs"
+        if local.is_dir():GIRepository.Repository.dup_default().prepend_search_path(str(local))
+        gi.require_version("Vte","3.91")
+        from gi.repository import Vte
+    except (ImportError,ValueError,AttributeError):
+        pass
 
 class TerminalPanel(Gtk.Box):
     def __init__(self,owner):

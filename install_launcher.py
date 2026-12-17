@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Install Workbench's desktop launcher and scalable icon for the current user."""
+import argparse
 import os
 import shutil
 import subprocess
@@ -7,8 +8,7 @@ from pathlib import Path
 
 from gi.repository import GLib
 
-APP_ID = "za.co.jacomvp.CodexWorkbench"
-ICON_NAME = "codex-workbench"
+from release_info import APP_ID, ICON_NAME
 ROOT = Path(__file__).resolve().parent
 
 
@@ -21,10 +21,27 @@ def exec_quote(value):
 
 
 def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--remove",action="store_true",help="Remove only the source launcher/icon belonging to this checkout; never remove app data")
+    args=parser.parse_args()
     data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
     icons = data / "icons/hicolor"
     icon = icons / "scalable/apps" / (ICON_NAME + ".svg")
     launcher = data / "applications" / (APP_ID + ".desktop")
+    if args.remove:
+        if launcher.is_symlink() or icon.is_symlink():
+            raise SystemExit("Refusing to remove symlink launcher/icon; inspect manually.")
+        if launcher.exists():
+            entry=GLib.KeyFile()
+            entry.load_from_file(str(launcher),GLib.KeyFileFlags.NONE)
+            expected="/usr/bin/python3 "+exec_quote(ROOT/"workbench.py")
+            if entry.get_string("Desktop Entry","Exec")!=expected:
+                raise SystemExit("Existing launcher differs from this checkout; inspect manually.")
+            launcher.unlink()
+        if icon.is_file() and icon.read_bytes()==(ROOT/"assets"/icon.name).read_bytes():
+            icon.unlink()
+        print("Source launcher removed if present; application data preserved.")
+        return
     icon.parent.mkdir(parents=True, exist_ok=True)
     launcher.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(ROOT / "assets" / icon.name, icon)

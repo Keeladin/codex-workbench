@@ -1,8 +1,12 @@
-# Codex Workbench 0.9.0
+# Codex Workbench 1.0.0
 
 A native Ubuntu desktop client using Python 3, GTK4, Libadwaita, VTE and Codex app-server.
 
-Run: `/usr/bin/python3 workbench.py`
+**Install the native Ubuntu 26.04 LTS package:** see [Installation and distribution](INSTALL.md). Build the .deb, source archive and SHA-256 checksums using `/usr/bin/python3 packaging/build_release.py`.
+
+Workbench is an independent, MIT-licensed desktop client, not an official OpenAI product. The separately installed Codex CLI provides authentication and agent execution.
+
+Run from source: `/usr/bin/python3 workbench.py`
 
 Install or refresh the custom GNOME application icon and user-local launcher with
 `/usr/bin/python3 install_launcher.py` (no administrator privileges required).
@@ -70,7 +74,7 @@ The integrated terminal uses GTK4 VTE (`gir1.2-vte-3.91` and `libvte-2.91-gtk4-0
 
 ## Tests
 
-`/usr/bin/python3 -m unittest -v test_core test_workflow test_agents_worktrees test_preferences_diagnostics test_security_stability` runs offline tests, including Git lifecycle, stage/unstage/commit, clone, branches, merge/abort, discard and sync against isolated temporary **local bare repositories** only. GitHub repository creation is mocked; publishing orchestration is tested against a local bare repository, not a real GitHub account.
+`/usr/bin/python3 -m unittest -v test_core test_workflow test_agents_worktrees test_preferences_diagnostics test_security_stability test_distribution` runs offline tests, including Git lifecycle, stage/unstage/commit, clone, branches, merge/abort, discard and sync against isolated temporary **local bare repositories** only. GitHub repository creation is mocked; publishing orchestration is tested against a local bare repository, not a real GitHub account.
 
 `/usr/bin/python3 smoke_ui.py` runs opt-in GTK/VTE smoke checks in a desktop session. It uses temporary workspaces and fake session RPC responses, not the user's live sessions or model usage.
 

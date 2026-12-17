@@ -1,5 +1,27 @@
 #!/usr/bin/python3
 """Codex Workbench — native GTK4 desktop client."""
+import os
+import sys
+from release_info import VERSION, APP_ID, ICON_NAME, TESTED_CODEX_VERSION
+
+# Version and dependency queries work from a terminal without a display.
+if __name__=="__main__":
+    if sys.argv[1:]==["--version"]:
+        print("Codex Workbench "+VERSION);raise SystemExit(0)
+    if sys.argv[1:]==["--check-dependencies"]:
+        from runtime_check import check_dependencies
+        raise SystemExit(check_dependencies())
+    if sys.argv[1:]==["--smoke-test"]:
+        import tempfile
+        from pathlib import Path
+        _smoke_home=tempfile.TemporaryDirectory(prefix="workbench-smoke-")
+        root=Path(_smoke_home.name)
+        os.environ.update(HOME=str(root),XDG_DATA_HOME=str(root/"data"),XDG_CONFIG_HOME=str(root/"config"),
+                          XDG_CACHE_HOME=str(root/"cache"),XDG_STATE_HOME=str(root/"state"),
+                          CODEX_HOME=str(root/"codex"),GH_CONFIG_DIR=str(root/"gh"),GSETTINGS_BACKEND="memory")
+    elif sys.argv[1:]:
+        print("Usage: codex-workbench [--version | --check-dependencies | --smoke-test]",file=sys.stderr)
+        raise SystemExit(2)
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -41,9 +63,6 @@ from diagnostics_model import token_usage
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview, verified_resume_policy)
 
-VERSION = "0.9.0"
-APP_ID = "za.co.jacomvp.CodexWorkbench"
-ICON_NAME = "codex-workbench"
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
 MIN_SIDE_WIDTHS = {"workspaces":245,"inspector":300}
 MAX_SIDE_WIDTHS = {"workspaces":720,"inspector":850}
@@ -1729,6 +1748,8 @@ class Workbench(Adw.ApplicationWindow):
             self.status.announce(text,Gtk.AccessibleAnnouncementPriority.LOW)
 
     def check_cli(self, connect_after=False):
+        if getattr(self.get_application(),"smoke",False):
+            self.auth_state="missing";self.executable=None;self.update_controls();return
         self.executable=locate_codex()
         self.auth_generation+=1
         generation=self.auth_generation
@@ -2730,8 +2751,8 @@ class Workbench(Adw.ApplicationWindow):
         wizard.connect("close-request",closed)
         def update():
             if self.setup_window is not wizard:return
-            exe=locate_codex()
-            has_node=bool(shutil.which("npm") and shutil.which("node"))
+            exe=None if getattr(self.get_application(),"smoke",False) else locate_codex()
+            has_node=not getattr(self.get_application(),"smoke",False) and bool(shutil.which("npm") and shutil.which("node"))
             folder.set_subtitle(str(self.project) if self.workspace_selected else "Choose or create a local project folder.")
             choose.set_sensitive(not self.busy and not self.git_inspector.operation)
             node.set_subtitle("Available" if has_node else "Required for user-local npm installation.")
@@ -2757,11 +2778,11 @@ class Workbench(Adw.ApplicationWindow):
         def install_cli():
             nonlocal installing
             if installing or locate_codex():return
-            installing=True;details.set_text("Installing official Codex into your user-local app-data directory…");update()
+            installing=True;details.set_text("Installing tested Codex CLI "+TESTED_CODEX_VERSION+" into your user-local app-data directory…");update()
             def work():
                 try:
                     CLI_PREFIX.mkdir(parents=True,exist_ok=True)
-                    r=subprocess.run(["npm","install","--prefix",str(CLI_PREFIX),"--no-audit","--no-fund","@openai/codex"],capture_output=True,text=True,timeout=180)
+                    r=subprocess.run(["npm","install","--prefix",str(CLI_PREFIX),"--no-audit","--no-fund","@openai/codex@"+TESTED_CODEX_VERSION],capture_output=True,text=True,timeout=180)
                     message="Installation complete." if r.returncode==0 else "Installation failed. "+r.stderr[-1000:]
                 except Exception as e:message=str(e)
                 def done():

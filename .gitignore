@@ -11,3 +11,6 @@ venv/
 *.key
 node_modules/
 .DS_Store
+
+# Generated distribution artifacts
+/dist/
