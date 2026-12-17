@@ -1,5 +1,6 @@
 """Human-supervised parallel Codex conversations with exact session/turn routing."""
 from rpc_protocol import ProtocolError
+from execution_evidence import ExecutionEvidence,unresolved_events
 import copy
 from pathlib import Path
 import threading
@@ -160,7 +161,7 @@ class AgentPool(Gtk.Box):
         self.buttons["recheck"].set_sensitive(bool(job and job.needs_recheck and job.data["thread"] and self.connected() and not job.reconciling and not job.launch_pending))
         running=bool(job and job.assignment_verified and self.connected())
         self.buttons["steer"].set_sensitive(running and not job.steering and not job.requests if job else False)
-        self.buttons["stop"].set_sensitive(bool(job and job.data["status"] in ("running","unverified") and job.data["turn"] and self.connected() and not job.reconciling and not job.unresolved and not job.launch_pending and job.live))
+        self.buttons["stop"].set_sensitive(bool(job and self.connected() and job.execution.can_stop))
         self.activity_btn.set_sensitive(bool(job and job.activity))
         self.output_btn.set_sensitive(bool(job and job.output))
         if job:
@@ -297,6 +298,7 @@ class AgentPool(Gtk.Box):
         def ready(result):
             ident=verify_thread(result,data,[j.data["thread"] for j in self.jobs.values() if j is not job]+[self.owner.thread_id])
             data.update(thread=ident,status="starting",runtime_status="idle")
+            job.evidence=ExecutionEvidence(ident)
             if not self.save():
                 data["status"]="not-started";self.changed();return
             self.changed()
@@ -446,8 +448,9 @@ class AgentPool(Gtk.Box):
     def task_checkpoint(self,job,turn,refresh=False):
         d=job.data
         wf=self.owner.workflow
-        if (d.get("outcome_conflict") or not d["task"] or not d["assignment_turn"] or d["assignment_turn"]!=turn.get("id")
-                or d["turn"]!=turn.get("id") or d.get("untracked_turn") or job.unresolved or not job.activity
+        execution=job.execution
+        if (not execution.can_checkpoint or not d["task"] or execution.status!=turn.get("status")
+                or execution.turn_id!=turn.get("id") or not job.activity
                 or job.activity.turn_id!=turn.get("id")):return
         local=wf.board is not None and wf.store.workspace==d["origin"]
         try:
@@ -489,6 +492,9 @@ class AgentPool(Gtk.Box):
         completed=(p.get("turn") or {}).get("id") if method=="turn/completed" else None
         active_notice=method=="thread/status/changed" and (p.get("status") or {}).get("type")=="active"
         active_evidence=execution_identity(m)
+        if active_evidence and active_evidence in job.evidence.outcomes:
+            if "id" in m:self.server_request(job,m)
+            return True
         changed=False
         was_active=job.active
         if method=="thread/status/changed":
@@ -520,6 +526,7 @@ class AgentPool(Gtk.Box):
             if terminal_conflict([evidence],[],job.data.get("observed_terminal")):
                 job.data["outcome_conflict"]=True
             else:job.data["observed_terminal"]=evidence
+            job.evidence.remember(completed,evidence["status"])
             changed=True
         if changed:
             job.data["pending_turns"]=pending;self.save()
@@ -707,7 +714,7 @@ class AgentPool(Gtk.Box):
         if not job or not self.buttons["stop"].get_sensitive():return
         turn=job.data["turn"]
         def stop():
-            if not job.live or job.unresolved or job.reconciling or job.launch_pending or job.data["turn"]!=turn or job.data["status"] not in ("running","unverified") or not self.connected():return
+            if not job.execution.can_stop or job.data["turn"]!=turn or not self.connected():return
             job.data["status"]="interrupting";self.changed(True)
             def done(_):
                 if job.data["status"]=="interrupting":job.data["status"]="running" if job.policy_verified else "unverified";self.changed(True)
@@ -719,14 +726,9 @@ class AgentPool(Gtk.Box):
     def drain_reconciliation(self,job,verified):
         # A resolution may have arrived in the same batch; never answer it again.
         buffer,job.buffer=job.buffer,[]
-        resolved={(e.get("params") or {}).get("requestId"): (e.get("params") or {}).get("turnId")
-                  for e in buffer if e.get("method")=="serverRequest/resolved"}
         job.reconciling=False
-        for event in buffer:
+        for event in unresolved_events(buffer,job.reviewed):
             if "id" in event and "method" in event:
-                turn=(event.get("params") or {}).get("turnId")
-                if event["id"] in resolved and resolved[event["id"]] in (None,turn):
-                    job.reviewed.add(event["id"]);continue
                 self.server_request(job,event)
             elif verified and event.get("method") not in ("turn/started","turn/completed","thread/status/changed"):self.message(event)
         self.changed()
@@ -802,6 +804,7 @@ class AgentPool(Gtk.Box):
                     if not current():return
                     if not d.get("outcome_conflict") and state=="terminal":
                         d["observed_terminal"]={"id":turn["id"],"status":turn["status"]}
+                    job.evidence.history(thread_id,history.turns)
                     d["pending_turns"]=[];job.confirm_runtime(status)
                     # A later clean observation can establish quiescence without
                     # establishing which disputed outcome belongs in a handover.

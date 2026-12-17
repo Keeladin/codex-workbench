@@ -6,6 +6,7 @@ from pathlib import Path
 from workflow_model import WorkflowStore, record, STATES
 from session_controller import TERMINAL,new_runtime_activity,disputed_outcomes
 from agent_activity import TurnActivity
+from execution_evidence import ExecutionEvidence,validated_page
 
 ROLES=("Planner","Implementer","Reviewer","Tester","Custom")
 ACTIVE={"creating","starting","running","interrupting","unverified"}
@@ -126,22 +127,12 @@ def disconnected_status(entry,active_hint=False):
 
 class RecheckHistory:
     """Bounded, newest-first turn history for one reconciliation round."""
-    def __init__(self):
+    def __init__(self,thread_id=None):
+        self.thread_id=thread_id
         self.turns=[];self.ids=set();self.cursors=set();self.pages=0;self.cursor=None;self.first=None
 
-    @staticmethod
-    def page(result):
-        data=result.get("data");cursor=result.get("nextCursor")
-        if (not isinstance(data,list) or len(data)>RECHECK_PAGE_SIZE
-                or (cursor is not None and (not isinstance(cursor,str) or not cursor or len(cursor)>4096))
-                or (not data and cursor is not None)):raise ValueError("Invalid turn history page")
-        ids=set()
-        for t in data:
-            if (not isinstance(t,dict) or not isinstance(t.get("id"),str) or not t["id"] or len(t["id"])>256
-                    or t["id"] in ids or t.get("status") not in TERMINAL|{"inProgress"}):
-                raise ValueError("Invalid turn history identity or status")
-            ids.add(t["id"])
-        return data,cursor,ids
+    def page(self,result):
+        return validated_page(result,self.thread_id,RECHECK_PAGE_SIZE)
 
     @staticmethod
     def signature(data,cursor):
@@ -165,7 +156,7 @@ class RecheckHistory:
 
 def inspect_turn_history(thread_id,request_page,current,classify,commit,retry,failed,progress):
     """One bounded verification round, shared by both supervision paths."""
-    history=RecheckHistory()
+    history=RecheckHistory(thread_id)
     deadline=time.monotonic()+35
     def list_page(cursor=None,verify=False):
         if not current():return
@@ -201,7 +192,7 @@ def terminal_conflict(turns,events,prior=None,*,fresh=True,withheld=False):
                                   withheld=retained.keys() if withheld else ()))
 
 
-def reconcile_agent(status,turns,cursor,buffer,round_start,known,pending=()):
+def reconcile_agent(status,turns,cursor,buffer,round_start,known,pending=(),retired=()):
     """Classify two runtime observations and intervening lifecycle evidence.
 
     Earlier rounds can be superseded by a later explicit turn state, but an
@@ -220,6 +211,7 @@ def reconcile_agent(status,turns,cursor,buffer,round_start,known,pending=()):
     if (not turns and cursor) or len(running)>1 or (status=="active")!=bool(running):
         return "retry",None
     latest={}
+    requests=set()
     runtime_hint=None
     missing=False
     for index,event in enumerate(buffer):
@@ -227,6 +219,7 @@ def reconcile_agent(status,turns,cursor,buffer,round_start,known,pending=()):
         if method in ("turn/started","turn/completed"):
             turn=p.get("turn") or {};ident=turn.get("id")
             if not isinstance(ident,str) or not ident:return "retry",None
+            if method=="turn/started" and ident in retired:continue
             state="inProgress" if method=="turn/started" else turn.get("status")
             if state not in TERMINAL|{"inProgress"}:return "retry",None
             latest[ident]=(state,index,turn)
@@ -236,15 +229,10 @@ def reconcile_agent(status,turns,cursor,buffer,round_start,known,pending=()):
             kind=(p.get("status") or {}).get("type")
             if kind in ("active","idle","systemError"):runtime_hint=kind
         elif "id" in event and method and p.get("turnId"):
-            # A pending request implies observed work even if turn/started has
-            # not arrived yet. Only an explicit later terminal observation can
-            # account for it; never unlock on an uncorrelated idle list.
-            ident=p["turnId"]
-            if not isinstance(ident,str):return "retry",None
-            prior=latest.get(ident)
-            if not prior or prior[0]=="inProgress":
-                latest[ident]=("inProgress",index,{"id":ident,"status":"inProgress"})
-                # Exact active evidence is reconciled against the listing below.
+            # A request is a reason to look up its ID, never a start event.
+            # History can establish that it belongs to an already retired turn.
+            if not isinstance(p["turnId"],str):return "retry",None
+            if p["turnId"] not in retired:requests.add(p["turnId"])
     # A recent lifecycle notification must agree with the later observation.
     if runtime_hint is not None and (runtime_hint=="active")!=bool(running):
         return "retry",None
@@ -257,7 +245,7 @@ def reconcile_agent(status,turns,cursor,buffer,round_start,known,pending=()):
             elif observed["status"]!="inProgress" and index>=round_start:return "retry",None
         elif (observed and observed["status"]=="inProgress") or (not observed and index>=round_start and running):
             return "retry",None
-    for ident in pending:
+    for ident in requests.union(pending):
         if ident not in by_id and not (ident in latest and latest[ident][0] in TERMINAL):
             if cursor:missing=True
             else:return "retry",None
@@ -279,6 +267,10 @@ def reconcile_agent(status,turns,cursor,buffer,round_start,known,pending=()):
 class AgentJob:
     def __init__(self,entry):
         self.data=entry
+        self.evidence=ExecutionEvidence(entry.get("thread"))
+        observed=entry.get("observed_terminal")
+        if observed:self.evidence.remember(observed["id"],observed["status"])
+        if entry.get("status") in TERMINAL:self.evidence.remember(entry.get("turn"),entry["status"])
         # Legacy records never persisted proof of the original launch. Their
         # current turn may have been adopted during Recheck, so retain it for
         # exact Stop but do not retroactively grant assignment permissions.
@@ -311,13 +303,18 @@ class AgentJob:
     def needs_recheck(self):return self.unresolved or self.data["status"]=="unverified"
 
     @property
-    def assignment_verified(self):
-        return bool(self.data["turn"] and self.data["turn"]==self.data["assignment_turn"]
-                    and not self.data.get("outcome_conflict")
-                    and self.data["turn"]!=(self.data.get("observed_terminal") or {}).get("id")
-                    and not self.unresolved and not self.data.get("untracked_turn")
-                    and self.live and self.policy_verified and not self.reconciling and not self.launch_pending
-                    and self.data["status"]=="running")
+    def execution(self):
+        d=self.data
+        terminal=d["status"] in TERMINAL
+        verified=not self.unresolved and (terminal or (self.live and not self.reconciling
+                  and not self.launch_pending and d["status"] in ("running","unverified")))
+        assigned=(d["turn"]==d["assignment_turn"] and not d.get("outcome_conflict")
+                  and not d.get("untracked_turn") and (terminal or (self.policy_verified and d["status"]=="running")))
+        return self.evidence.record(d["turn"],d["status"] if terminal else "inProgress",
+                                    verified=verified,assigned=assigned)
+
+    @property
+    def assignment_verified(self):return self.execution.can_interact
 
     def observe_runtime(self,status):
         """Keep an idle-to-active transition independent of any old turn ID."""
@@ -354,7 +351,7 @@ class AgentJob:
         ident=turn.get("id")
         if not self.active or not ident or self.data["turn"] not in ("",ident) or turn.get("status") in TERMINAL:
             return False
-        if ident==(self.data.get("observed_terminal") or {}).get("id"):
+        if ident in self.evidence.outcomes or ident==(self.data.get("observed_terminal") or {}).get("id"):
             self.data.update(outcome_conflict=True,status="unverified")
             self.live=self.policy_verified=False
             return False
@@ -383,7 +380,9 @@ class AgentJob:
         # Recheck is only evidence about this identity, not thread quiescence.
         safe_terminal=(self.live or self.reconciling) and not self.unresolved
         self.data.update(turn=ident,status=turn["status"] if safe_terminal else "unverified",submission="attempted")
-        if safe_terminal:self.data["runtime_status"]="idle"
+        if safe_terminal:
+            self.data["runtime_status"]="idle"
+            self.evidence.remember(ident,turn["status"])
         if self.activity is None:self.activity=TurnActivity((self.data["cwd"],self.data["thread"]),observed=False)
         self.activity.bind(turn,turn["status"]);self.activity.hydrate_items(turn)
         return True

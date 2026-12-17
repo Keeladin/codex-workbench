@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-TERMINAL = {"completed", "interrupted", "failed"}
+from execution_evidence import ExecutionEvidence, TERMINAL
 
 def execution_identity(event):
     """Requests and starts both identify work. Telemetry and RPC replies do not."""
@@ -73,12 +73,10 @@ class SessionController:
         self.operation = None
         self.target = None
         self.generation = 0
-        self.finished = set()
-        self.terminal_outcomes = {}
+        self.evidence = ExecutionEvidence(None)
         self.awaiting_history = set()
         self.runtime_epoch = 0
         self.pending_turns = set()
-        self.excluded_turns = set()
         self.unbound_activity = False
         self.runtime_status = "unknown"
         self.fresh_unsent = False
@@ -88,8 +86,35 @@ class SessionController:
         self.recovery_was_idle = False
 
     @property
+    def finished(self):return self.evidence.outcomes.keys()
+
+    @property
+    def terminal_outcomes(self):return self.evidence.outcomes
+
+    @property
+    def excluded_turns(self):return self.evidence.excluded
+
+    @property
+    def execution(self):
+        verified=(self.operation is None and self.phase in ("running","uncertain")
+                  and not self.unbound_activity and not self.awaiting_history and not self.evidence.requests)
+        return self.evidence.record(self.turn_id,"inProgress",verified=verified,
+                                    assigned=self.phase=="running")
+
+    def remember_page(self,thread_id,turns):
+        protected=self.pending_turns | self.awaiting_history | self.evidence.requests | {self.turn_id}
+        return self.evidence.history(thread_id,turns,protected)
+
+    def defer_requests(self,events):
+        for event in events:
+            p=event.get("params") or {}
+            if "id" in event and event.get("method") and p.get("threadId")==self.thread_id:
+                ident=p.get("turnId")
+                if ident and ident not in self.finished:self.evidence.requests.add(ident)
+
+    @property
     def busy(self):
-        return bool(self.awaiting_history) or self.unbound_activity or self.operation is not None or self.phase in {
+        return bool(self.awaiting_history or self.evidence.requests) or self.unbound_activity or self.operation is not None or self.phase in {
             "starting", "running", "interrupting", "uncertain", "archived"}
 
     def select(self, thread_id):
@@ -99,11 +124,9 @@ class SessionController:
         self.active_hint = False
         self.operation = self.target = None
         self.generation += 1
-        self.finished.clear()
-        self.terminal_outcomes.clear()
+        self.evidence = ExecutionEvidence(thread_id)
         self.awaiting_history.clear()
         self.pending_turns.clear()
-        self.excluded_turns.clear()
         self.unbound_activity = False
         self.runtime_status = "unknown"
         self.fresh_unsent = False
@@ -191,7 +214,7 @@ class SessionController:
         """Keep only identity and outcome while a resume can still be interrupted."""
         if not ident or status not in TERMINAL:return
         self.observe_activity()
-        self.finished.add(ident)
+        self.evidence.requests.discard(ident)
         self.awaiting_history.add(ident)
         if self.unbound_activity:self.excluded_turns.add(ident)
         self.pending_turns.discard(ident)
@@ -203,11 +226,11 @@ class SessionController:
         self.excluded_turns.update(identities)
         self.require_recheck()
 
-    def can_checkpoint(self,turn):
+    def can_checkpoint(self,turn,*,assigned=False):
         ident=turn["id"]
-        return (not self.unbound_activity and ident not in self.excluded_turns
-                and ident not in self.awaiting_history
-                and self.terminal_outcomes.get(ident,turn["status"])==turn["status"])
+        verified=(not self.unbound_activity and ident not in self.awaiting_history
+                  and not self.evidence.requests and ident!=self.turn_id and self.operation not in ("resume","reconcile"))
+        return self.evidence.record(ident,turn["status"],verified=verified,assigned=assigned).can_checkpoint
 
     def observe_runtime(self,status):
         if status not in ("idle","systemError","active"):return
@@ -222,7 +245,7 @@ class SessionController:
 
     def confirm_runtime(self,turns):
         """Called only after fresh runtime and paginated history agree."""
-        self.finished.update(t["id"] for t in turns if t["status"] in TERMINAL)
+        self.evidence.history(self.thread_id,turns)
         self.excluded_turns.update(t["id"] for t in turns if t["status"]=="inProgress")
         self.pending_turns.clear()
         self.unbound_activity=False
@@ -254,15 +277,15 @@ class SessionController:
             self.require_recheck()
         if self.unbound_activity:
             self.pending_turns.discard(ident)
-            self.finished.add(ident)
+            self.evidence.remember(ident,turn["status"])
             self.excluded_turns.add(ident)
             return False
         if self.turn_id and ident != self.turn_id:
             return False
-        if not self.turn_id and self.phase not in ("starting", "uncertain"):
-            return False
+        # Completion alone cannot identify a submission awaiting acknowledgement.
+        if not self.turn_id:return False
         self.observe_activity()
-        self.finished.add(ident)
+        self.evidence.remember(ident,turn["status"])
         self.runtime_status="idle"
         self.phase = "failed" if turn["status"] == "failed" else "idle"
         self.turn_id = None
@@ -317,7 +340,7 @@ class SessionController:
             self.phase="uncertain"
             return
         turns = thread.get("turns") or []
-        self.finished.update(t["id"] for t in turns if t.get("id") and t.get("status") in TERMINAL)
+        self.evidence.history(ident,turns)
         active = [t["id"] for t in turns if t.get("id") and t.get("status") == "inProgress"
                   and t["id"] not in self.finished]
         status = thread.get("status") or {}

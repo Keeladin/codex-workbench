@@ -13,6 +13,9 @@
   <launchable type="desktop-id">za.co.jacomvp.CodexWorkbench.desktop</launchable>
   <url type="homepage">https://github.com/Keeladin/codex-workbench</url>
   <releases>
+    <release version="1.0.7" date="2026-12-17" type="stable">
+      <description><p>Verify the active turn before enabling Stop or presenting approvals after reconnecting. Ignore delayed events from finished turns and keep task checkpoints tied to the correct execution.</p></description>
+    </release>
     <release version="1.0.6" date="2026-12-17" type="stable">
       <description><p>Keep active workspaces locked on early interactive requests, retain outcomes across disconnections and prevent disputed turns from regaining controls or generating misleading checkpoints.</p></description>
     </release>

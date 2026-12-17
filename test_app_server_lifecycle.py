@@ -226,6 +226,22 @@ stream_max_retries = 0
                         active_observation=request("thread/resume",{"threadId":ident,"excludeTurns":True})["thread"]
                         state,live_turn=reconcile_agent(active_observation["status"]["type"],race_list["data"],race_list.get("nextCursor"),[],0,turn["id"])
                         assert state=="active" and live_turn["id"]==new_turn["id"]
+                        # Load the real interrupted ID from a separate CLI page,
+                        # then replay its original delayed completion before B binds.
+                        from execution_evidence import validated_page
+                        saved,_,_=validated_page(race_list,ident,10)
+                        paged=SessionController();paged.hydrate(resumed)
+                        assert paged.remember_page(ident,saved) and turn["id"] in paged.finished
+                        paged.begin_turn()
+                        assert not paged.observe_completed(delayed_completion)
+                        assert paged.busy and not paged.execution.can_stop
+                        buffered={"id":850,"method":"item/commandExecution/requestApproval",
+                                  "params":{"threadId":ident,"turnId":turn["id"]}}
+                        assert reconcile_agent("active",saved,race_list.get("nextCursor"),[buffered],0,None)==("active",live_turn)
+                        assert paged.observe_started(live_turn) and paged.execution.can_interact
+                        assert not paged.observe_identity(turn["id"],request=True)
+                        assert paged.execution.turn_id==new_turn["id"]
+                        print("PASS real CLI paginated retirement and delayed completion with a synthetic stale approval",flush=True)
                         # Real execution identities, deliberately injected requests.
                         from session_controller import execution_identity
                         from agent_pool_model import terminal_conflict

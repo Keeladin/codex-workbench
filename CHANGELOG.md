@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.7 — 2026-12-17
+
+- Share execution identity, outcome and assignment checks across foreground sessions and background agents. Validate history pages against the selected conversation before recording finished turns.
+- Keep a new launch locked when an old completion arrives before acknowledgement. Save automatic checkpoints only for the task linked to that execution.
+- Verify the running turn during resume before enabling Stop or showing a buffered request. Decline stale requests and skip requests already resolved by the server.
+- Test metadata-only resume, delayed notifications, mixed approvals and conflicting launch results with offline, native GTK and installed CLI checks.
+
 ## 1.0.6 — 2026-12-17
 
 - Treat early approval and question requests as execution evidence before dispatch. Keep the workspace locked when an older completion arrives and verify the new identity before enabling Stop.

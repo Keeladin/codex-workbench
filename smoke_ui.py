@@ -588,6 +588,88 @@ def main():
         notification("turn/completed",{"turn":{**live,"status":"completed"}})
         wait_for(lambda:any(c["turn"]==live["id"] and "Post-turn Git observation" in c["text"] for c in wf.board["checkpoints"]))
         print("PASS repeated foreground disconnect, consistent failure, disputed history and persisted checkpoint evidence",flush=True)
+        # Paginated identities must protect both sides of a new launch. Load
+        # history before linking the task, as a user would when resuming a chat.
+        from workflow_model import link_task
+        def set_fixture_thread(board,thread):
+            next(t for t in board["tasks"] if t["id"]==task["id"])["thread"]=thread
+        assert wf.mutate(lambda board:set_fixture_thread(board,""))
+        retired={"id":"older-interrupted","status":"interrupted","items":[]}
+        win.recover_session();result("thread/resume",{"thread":idle_payload})
+        result("thread/turns/list",{"data":[{"id":"newer-saved","status":"completed"}],"nextCursor":"page-two"})
+        win.load_history()
+        result("thread/turns/list",{"data":[retired],"nextCursor":"page-three"})
+        assert retired["id"] in win.session.finished
+        win.load_history()
+        result("thread/turns/list",{"data":[{"id":"invalid-batch","status":"completed"},{"id":"bad","status":"invalid"}]})
+        assert "invalid-batch" not in win.session.finished and win.history.error
+        assert wf.mutate(lambda board:link_task(board,task["id"],win.thread_id))
+        for i,method in enumerate(("item/commandExecution/requestApproval","item/fileChange/requestApproval",
+                                   "item/permissions/requestApproval","item/tool/requestUserInput")):
+            ident=f"current-after-page-{i}"
+            prompt.set_text("After page "+str(i));send_prompt()
+            assert win.session.phase=="starting" and win.pending_submission
+            stale={"id":8200+i,"method":method,"params":{"threadId":win.thread_id,
+                   "turnId":retired["id"],"itemId":"old","command":"echo stale","cwd":str(project)}}
+            win.handle_message(stale)
+            notification("turn/completed",{"turn":retired})
+            notification("turn/started",{"turn":{**retired,"status":"inProgress"}})
+            assert win.busy and not win.turn_id and not win.stop_btn.get_sensitive()
+            assert not win.project_list.get_sensitive() and not win.session_list.get_sensitive()
+            assert not win.agents.can_launch() and win.pending_submission and win.prompt_text()=="After page "+str(i)
+            assert not win.approvals and not win.questions and not wf.pending_task(retired["id"])
+            result("turn/start",{"turn":{"id":ident,"status":"inProgress"}})
+            win.handle_message({**stale,"id":8300+i})
+            notification("turn/completed",{"turn":retired})
+            assert win.turn_id==ident and win.stop_btn.get_sensitive() and win.can_steer()
+            assert not win.approvals and not win.questions and wf.pending_task(ident)
+            notification("turn/completed",{"turn":{"id":ident,"status":"completed"}})
+            assert not win.busy
+            wait_for(lambda:sum(c["turn"]==ident and "Post-turn Git observation" in c["text"] for c in wf.board["checkpoints"])==1)
+            assert len([c for c in wf.board["checkpoints"] if c["turn"]==ident])==1
+            assert not any(c["turn"]==retired["id"] for c in wf.board["checkpoints"])
+        # Neither a completion of unknown origin nor an interactive request
+        # may claim a submission before a start or an exact RPC reply.
+        prompt.set_text("Unconfirmed submission");send_prompt()
+        notification("turn/completed",{"turn":{"id":"not-loaded","status":"completed"}})
+        win.active_sandbox_mode="read-only";win.active_approval_policy="on-request"
+        live_request={"id":8500,"method":"item/commandExecution/requestApproval","params":{
+            "threadId":win.thread_id,"turnId":"genuine","itemId":"live","command":"echo live","cwd":str(project)}}
+        win.handle_message(live_request)
+        assert not win.turn_id and not win.approvals and not win.stop_btn.get_sensitive() and win.busy
+        result("turn/start",{"turn":{"id":"genuine","status":"inProgress"}})
+        assert win.turn_id=="genuine" and 8500 in win.approvals
+        win.decide_approval(8500,"decline")
+        notification("turn/completed",{"turn":{"id":"genuine","status":"completed"}})
+        assert not any(c["turn"]=="not-loaded" for c in wf.board["checkpoints"])
+        wait_for(lambda:any(c["turn"]=="genuine" and "Post-turn Git observation" in c["text"] for c in wf.board["checkpoints"]))
+        # A stale start and request for a known finished ID must not even
+        # require it to appear in a later, independently verified live page.
+        prompt.set_text("Resume known task");send_prompt()
+        current={"id":"known-on-resume","status":"inProgress"}
+        result("turn/start",{"turn":current})
+        win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session()
+        notification("turn/started",{"turn":{**retired,"status":"inProgress"}})
+        win.handle_message({**live_request,"id":8501,"params":{**live_request["params"],"turnId":retired["id"]}})
+        result("thread/resume",{"thread":payload,"sandbox":{"type":"readOnly","networkAccess":False},
+                                "approvalPolicy":"on-request","approvalsReviewer":"user"})
+        result("thread/turns/list",{"data":[current],"nextCursor":"another-page"})
+        assert win.turn_id==current["id"] and win.can_steer() and not win.approvals
+        assert rpc.responses.count((8501,{"decision":"decline"}))==1
+        notification("turn/completed",{"turn":{**current,"status":"completed"}})
+        wait_for(lambda:any(c["turn"]==current["id"] and "Post-turn Git observation" in c["text"] for c in wf.board["checkpoints"]))
+        # Conflicting terminal acknowledgement and buffered completion.
+        prompt.set_text("Ambiguous result");send_prompt()
+        disputed={"id":"launch-dispute","status":"failed"}
+        notification("turn/completed",{"turn":disputed})
+        result("turn/start",{"turn":{**disputed,"status":"completed"}})
+        assert win.busy and not win.turn_id and win.reconnect_btn.get_visible()
+        win.recover_session();result("thread/resume",{"thread":idle_payload})
+        result("thread/turns/list",{"data":[disputed]})
+        assert not win.busy and not any(c["turn"]==disputed["id"] for c in wf.board["checkpoints"])
+        assert win.prompt_text()=="Ambiguous result"
+        prompt.set_text("")
+        print("PASS history evidence across late completions, all request types, start acknowledgements and task ownership",flush=True)
         def remove_recovery_fixture(board):
             board["tasks"]=[t for t in board["tasks"] if t["id"]!=task["id"]]
             board["checkpoints"]=[c for c in board["checkpoints"] if c["task"]!=task["id"]]
@@ -744,6 +826,48 @@ def main():
         win.switch_thread("different-history");win.say("Workbench","Different conversation")
         win.handle_message({"id":stale,"result":{"data":[history_turn("stale","stale")],"nextCursor":None}})
         assert "Question stale" not in names(win.buffer)
+        assert "stale" not in win.session.finished
+        # An unanswered request is never the source of a resume identity.
+        for index in range(3):
+            thread_id=f"buffered-resume-{index}"
+            old={"id":"old-execution","status":"interrupted"}
+            live={"id":"actual-execution","status":"inProgress"}
+            active_meta={"id":thread_id,"cwd":str(project),"status":{"type":"active"},"turns":[]}
+            win.open_thread(thread_id)
+            old_request={**live_request,"id":9000+index,"params":{**live_request["params"],"threadId":thread_id,"turnId":old["id"]}}
+            valid_request={**live_request,"id":9100+index,"params":{**live_request["params"],"threadId":thread_id,"turnId":live["id"]}}
+            if index!=1:win.handle_message(old_request)
+            if index:win.handle_message(valid_request)
+            result("thread/resume",{"thread":active_meta,"approvalPolicy":"on-request",
+                                     "sandbox":{"type":"readOnly","networkAccess":False},"approvalsReviewer":"user"})
+            if index==1:win.handle_message(old_request)
+            if index==2:notification("serverRequest/resolved",{"requestId":valid_request["id"],"turnId":live["id"]})
+            assert not win.turn_id and not win.approvals and win.busy and not win.stop_btn.get_sensitive()
+            if index==1:
+                head={"data":[live]+[{"id":f"older-{n}","status":"completed"} for n in range(11)],"nextCursor":"deep"}
+                reply_page("notLoaded",head)
+                assert not win.turn_id and not win.approvals and rpc.calls[-1][2]["cursor"]=="deep"
+                reply_page("notLoaded",{"data":[old]})
+                assert not win.turn_id and not win.approvals and "cursor" not in rpc.calls[-1][2]
+                reply_page("notLoaded",head)
+            else:reply_page("notLoaded",{"data":[live,old]})
+            assert win.turn_id==live["id"] and win.stop_btn.get_sensitive()
+            assert old["id"] in win.session.finished and old_request["id"] not in win.approvals
+            assert rpc.responses.count((old_request["id"],{"decision":"decline"}))==1
+            if index==1:
+                assert set(win.approvals)=={valid_request["id"]}
+                win.decide_approval(valid_request["id"],"decline")
+            else:
+                if index==2:
+                    win.handle_message(valid_request)  # A duplicate after server-side resolution stays retired.
+                assert not win.approvals and not any(r[0]==valid_request["id"] for r in rpc.responses)
+            assert win.can_steer()
+            win.stop_turn();assert rpc.calls[-1][1:]==("turn/interrupt",{"threadId":thread_id,"turnId":live["id"]})
+            result("turn/interrupt",{})
+            notification("turn/completed",{"turn":{**live,"status":"interrupted"}})
+            assert not win.busy
+            win.cancel_pending()
+        print("PASS buffered stale, valid and resolved approvals, deep verification, exact Stop and release",flush=True)
         # Active metadata has no turns; obtain its exact identity independently of history pages.
         win.open_thread("history-fixture")
         active_meta=dict(metadata,status={"type":"active"})
@@ -1281,6 +1405,7 @@ def main():
             notification("serverRequest/resolved",{"threadId":a.data["thread"],"turnId":"agent-turn-a","requestId":2205})
             assert len(rpc.responses)==before and not a.requests
             pool_result("thread/turns/list",{"data":[{"id":"agent-turn-a","status":"inProgress","items":[]}],"nextCursor":None})
+            assert 2205 in a.reviewed
             assert set(a.requests)=={2203,2204} and len(rpc.responses)==before and pool.can_answer_questions(2204)
             pool.decide(a,2203,"decline");pool.answer_questions(2204,{},skip=True)
             assert not a.requests and rpc.responses[-2:]==[(2203,{"decision":"decline"}),(2204,{"answers":{}})]

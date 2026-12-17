@@ -10,10 +10,10 @@ import fcntl
 from datetime import datetime, timezone
 from pathlib import Path
 
+from execution_evidence import TERMINAL
 from workspace_data import git_status, _git
 
 STATES = ("To do", "In progress", "Blocked", "Done")
-TERMINAL = {"completed", "failed", "interrupted"}
 LIMIT = 4 * 1024 * 1024
 MAX_RECORDS = 100
 

@@ -452,6 +452,72 @@ class GitHubAuthStatusTests(unittest.TestCase):
 
 
 class SessionControllerTests(unittest.TestCase):
+    def test_inline_and_paginated_identities_are_equivalent(self):
+        from session_controller import SessionController,TERMINAL
+        for outcome in TERMINAL:
+            old={"id":"old","status":outcome}
+            for inline in (True,False):
+                with self.subTest(outcome=outcome,inline=inline):
+                    c=SessionController()
+                    c.hydrate({"id":"thread","status":{"type":"idle"},"turns":[old] if inline else []})
+                    if not inline:self.assertTrue(c.remember_page("thread",[old]))
+                    c.begin_turn()
+                    self.assertFalse(c.observe_completed(old))
+                    self.assertFalse(c.observe_identity("old",request=True))
+                    self.assertFalse(c.observe_started(dict(old,status="inProgress")))
+                    self.assertTrue(c.busy and not c.execution.can_stop)
+                    self.assertFalse(c.can_checkpoint(old))
+                    c.observe_started({"id":"current","status":"inProgress"})
+                    self.assertTrue(c.execution.can_interact)
+                    self.assertFalse(c.observe_completed(old))
+                    self.assertEqual(c.turn_id,"current")
+                    self.assertTrue(c.observe_completed({"id":"current","status":"completed"}))
+                    c.select("elsewhere");self.assertNotIn("old",c.finished)
+
+    def test_history_page_is_atomic_scoped_and_passive(self):
+        from session_controller import SessionController
+        from execution_evidence import validated_page
+        c=SessionController();c.select("a")
+        old={"id":"old","status":"completed"}
+        self.assertFalse(c.remember_page("b",[old]))
+        for invalid in (dict(old,threadId="b"),dict(old,status="unknown"),dict(old,id=""),
+                        {"id":"bad","status":[]},dict(old)):
+            with self.assertRaises(ValueError):c.remember_page("a",[old,invalid])
+            self.assertNotIn("old",c.finished)
+        for result in ({"data":[old],"threadId":"b"},{"data":[old],"nextCursor":7},
+                       {"data":[old]*13},{"data":[old],"nextCursor":""}):
+            with self.assertRaises(ValueError):validated_page(result,"a",12)
+        c.begin_turn();c.observe_started({"id":"live","status":"inProgress"})
+        c.remember_page("a",[old,{"id":"live","status":"completed"},{"id":"phantom","status":"inProgress"}])
+        self.assertEqual(set(c.finished),{"old"})
+        self.assertTrue(c.execution.can_interact and c.turn_id=="live")
+        self.assertTrue(c.observe_completed({"id":"live","status":"interrupted"}))
+
+    def test_anonymous_completion_never_establishes_submission_identity(self):
+        from session_controller import SessionController
+        c=SessionController();c.select("t");c.begin_turn()
+        self.assertFalse(c.observe_completed({"id":"different","status":"completed"}))
+        self.assertTrue(c.busy and not c.execution.can_stop)
+        self.assertTrue(c.observe_started({"id":"actual","status":"inProgress"}))
+        self.assertTrue(c.execution.can_interact)
+        c.require_recheck("next")
+        self.assertFalse(c.execution.can_stop)
+        self.assertFalse(c.can_checkpoint({"id":"different","status":"completed"},assigned=True))
+
+    def test_request_evidence_survives_disconnect_without_ownership(self):
+        from session_controller import SessionController
+        from execution_evidence import unresolved_events
+        c=SessionController();c.select("t")
+        request={"id":81,"method":"item/tool/requestUserInput","params":{"threadId":"t","turnId":"a"}}
+        resolved={"method":"serverRequest/resolved","params":{"threadId":"t","turnId":"a","requestId":81}}
+        self.assertEqual(list(unresolved_events([request,resolved])),[resolved])
+        c.defer_requests([request,{**request,"params":{"threadId":"other","turnId":"b"}}])
+        c.disconnected()
+        self.assertTrue(c.busy and not c.execution.can_stop)
+        self.assertEqual(c.evidence.requests,{"a"})
+        c.select("elsewhere")
+        self.assertFalse(c.busy)
+
     def test_active_turn_and_stale_events(self):
         from session_controller import SessionController
         c=SessionController();c.select("thread");g=c.begin_turn()
@@ -523,7 +589,7 @@ class SessionControllerTests(unittest.TestCase):
                 c.disconnected();c.hydrate({"id":"thread","status":{"type":"idle"}})
                 self.assertTrue(c.busy)
                 self.assertEqual(c.terminal_outcomes,{"A":outcome})
-                self.assertFalse(c.can_checkpoint({"id":"A","status":outcome}))
+                self.assertFalse(c.can_checkpoint({"id":"A","status":outcome},assigned=True))
                 self.assertFalse(c.observe_started({"id":"A","status":"inProgress"}))
             c.retain_terminal("A","failed" if outcome!="failed" else "completed")
             self.assertEqual(c.terminal_outcomes["A"],outcome)

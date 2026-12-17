@@ -502,13 +502,14 @@ class WorkflowPanel(Gtk.Box):
 
     def save_task_checkpoint(self,turn,model,recovery=False):
         ident=turn["id"]
-        if not self.owner.session.can_checkpoint(turn):return
+        # Only the task captured at a verified start or its exact persisted
+        # association can own the result. A newer task link proves nothing.
+        key=(self.owner.thread_id,ident)
+        task=self.capture.get(key) or self.pending_task(ident)
+        if not self.owner.session.can_checkpoint(turn,assigned=bool(task)):return
         expected=self.pending_outcomes(self.owner.thread_id).get(ident)
         if expected and expected!=turn["status"]:return
-        task=self.capture.pop((self.owner.thread_id,ident),None) or self.pending_task(ident)
-        if task is None and not recovery:
-            task=active_task(self.board,self.owner.thread_id)
-        if not task:return
+        self.capture.pop(key,None)
         entry=checkpoint(task,self.store.workspace,self.owner.thread_id,ident,turn["status"],model)
         def change(board):
             added=add_checkpoint(board,entry)

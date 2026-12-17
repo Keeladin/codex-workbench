@@ -184,6 +184,38 @@ class AgentTests(unittest.TestCase):
             self.assertTrue(restarted.completed({"id":"old","status":"completed"}))
             self.assertFalse(restarted.active)
 
+    def test_request_identity_never_selects_a_resumed_turn(self):
+        from agent_pool_model import reconcile_agent
+        from itertools import permutations
+        active={"id":"B","status":"inProgress"}
+        old={"id":"A","status":"interrupted"}
+        for method in ("item/commandExecution/requestApproval","item/fileChange/requestApproval",
+                       "item/permissions/requestApproval","item/tool/requestUserInput"):
+            events=[{"id":n,"method":method,"params":{"threadId":"t","turnId":ident}}
+                    for n,ident in enumerate(("A","B"))]
+            for pair in permutations(events):
+                for start in (0,1,2):
+                    self.assertEqual(reconcile_agent("active",[active,old],None,pair,start,None),("active",active))
+                    self.assertEqual(reconcile_agent("active",[active],"next",pair,start,None),("scan",None))
+                    self.assertEqual(reconcile_agent("active",[active],None,pair,start,None),("retry",None))
+                    self.assertEqual(reconcile_agent("active",[active],None,pair,start,None,retired={"A"}),("active",active))
+                    self.assertEqual(reconcile_agent("active",[],None,pair,start,None),("retry",None))
+
+    def test_shared_control_and_checkpoint_permissions(self):
+        from execution_evidence import ExecutionEvidence
+        evidence=ExecutionEvidence("thread")
+        self.assertFalse(evidence.record("t","inProgress",verified=False,assigned=True).can_stop)
+        only_stop=evidence.record("t","inProgress",verified=True,assigned=False)
+        self.assertTrue(only_stop.can_stop)
+        self.assertFalse(only_stop.can_interact or only_stop.can_checkpoint)
+        evidence.remember("t","failed")
+        self.assertFalse(evidence.record("t","inProgress",verified=True,assigned=True).can_interact)
+        self.assertFalse(evidence.record("t","completed",verified=True,assigned=True).can_checkpoint)
+        self.assertTrue(evidence.record("t","failed",verified=True,assigned=True).can_checkpoint)
+        evidence.remember("t","completed")
+        self.assertFalse(evidence.record("t","failed",verified=True,assigned=True).can_checkpoint)
+        self.assertTrue(evidence.record("other","inProgress",verified=True,assigned=True).can_interact)
+
     def test_terminal_history_cannot_revive_an_execution(self):
         from agent_pool_model import terminal_conflict,reconcile_agent
         from session_controller import TERMINAL
