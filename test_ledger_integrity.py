@@ -109,6 +109,7 @@ class LedgerIntegrityTests(unittest.TestCase):
 
     def test_single_accounting_bit_is_detected(self):
         self.start("agents")
+        self.db.status("start")  # Warm the verified snapshot before the bit changes.
         # Derive the byte offset from a second copy, without depending on page layout.
         before = self.path.read_bytes()
         with closing(sqlite3.connect(":memory:")) as image:
@@ -123,6 +124,8 @@ class LedgerIntegrityTests(unittest.TestCase):
             target.write(bytes([before[position] ^ 4]))
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+        with self.assertRaises(InconsistentLedger):
+            self.db.status("start")
         self.assert_quarantined()
 
     def legacy(self):

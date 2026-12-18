@@ -30,9 +30,9 @@ This is the original intake for each issue. Use `list` for the current dispositi
 | D28 | Phase 3.2 | G02, G03 | Replay rejected valid Chat checkpoints after interaction was restricted during recovery | Medium · failed acceptance |
 | D29 | Phase 4.1 | G01 | A definitive refusal prevented a fresh Stop on the same running turn | High · hold |
 | D30 | Phase 4.1 | G02 | A queued approval prevented a replacement refusal before dispatch | Medium · exploratory |
-| D31 | Phase 4.1 | Ledger integrity | Contradictory rows permitted duplicate steering or excess reservations | High · failed acceptance |
+| D31 | Phase 4.1 | Ledger integrity | Contradictory rows permitted duplicate steering, excess reservations or impossible assignment histories | High · failed acceptance |
 
-The [Phase 4.1 correction matrix](RECOVERY_GUARANTEES.md#phase-41-action-lifetime-and-record-consistency) distinguishes the new ledger cases from established desktop behaviour. Keep desktop routing on hold pending independent retest.
+The [Phase 4.1 correction matrix](RECOVERY_GUARANTEES.md#phase-41-action-lifetime-and-record-consistency) distinguishes the new ledger cases from established desktop behaviour. Independent review of `2cd1756` closed D29 and D30 and reopened D31. The [historical admission checks](RECOVERY_GUARANTEES.md#phase-41-historical-admission) cover the remaining failures. Keep desktop routing on hold pending independent retest.
 
 The [Phase 3.1 developer comparison](RECOVERY_GUARANTEES.md#phase-31-decision-evidence) records the matched tests for D22–D26. Independent review of `0aa55fb` closed D22, D24, D25 and D26. It reopened D23 for completion before a Stop reply and added D27. See the [Phase 3.2 comparison](RECOVERY_GUARANTEES.md#phase-32-decision-verification) for paired controls. Independent review of `cdfae94` closed D27 and confirmed the D23 corrections. The developer has recorded the formal D23 investigation and fix on the original commits for reviewer verification.
 

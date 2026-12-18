@@ -5,6 +5,7 @@ This detects contradictions. It cannot authenticate a consistently replaced prof
 import json
 from types import SimpleNamespace
 
+from ledger_admission import Admission, FINAL, STARTS, identifier, require_target
 from objective_contract import ObjectiveContract
 
 
@@ -36,25 +37,11 @@ _TRANSITIONS = {
     "dispatched": ("confirmed", "rejected"),
     "uncertain": ("confirmed", "rejected"),
 }
-_FINAL = ("completed", "interrupted", "failed")
-
-
-def _target(action, execution):
-    phase, thread, turn = execution
-    if action.kind == "create_session":
-        return phase == "created"
-    if action.kind == "launch":
-        return phase == "created" or phase == "ready" and action.thread == thread
-    if action.kind == "checkpoint":
-        return phase in _FINAL and (thread, turn) == (action.thread, action.turn)
-    return phase == "running" and (thread, turn) == (action.thread, action.turn)
 
 
 def _advance(action, event, row, execution):
     """Derive occupied slots and exact receipt targets from the operation history."""
-    starts = action.kind in ("create_session", "launch")
-    if event in ("queued", "reserved"):
-        _check(_target(action, execution))
+    starts = action.kind in STARTS
     if event == "reserved" and starts:
         return ("starting", action.thread, "")
     if event not in ("confirmed", "rejected"):
@@ -76,7 +63,7 @@ def _advance(action, event, row, execution):
 
 def verify_records(db, action_type):
     try:
-        _verify(db, action_type)
+        return _verify(db, action_type)
     except InconsistentLedger:
         raise
     except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
@@ -111,7 +98,9 @@ def _verify(db, action_type):
             _check(run["task"])
         actions[r["id"]] = (intent, r)
 
-    versions, modes, phases, states, claims, spent = {}, {}, {}, {}, {}, {}
+    admission = Admission()
+    versions, modes = admission.versions, admission.modes
+    phases, states, claims = {}, {}, {}
     stop_inputs = set()
     replacement = None
     for index, change in enumerate(db.execute("SELECT * FROM changes ORDER BY seq"), 1):
@@ -125,8 +114,8 @@ def _verify(db, action_type):
         if rid is None:
             _check(aid is None and change["actor"] == contract.owner)
             if event == "registered":
-                _check(oid not in versions and version == 1)
-                versions[oid], modes[oid] = 1, "active"
+                _check(version == 1)
+                admission.register(oid, owners[oid]["created"], change["observed"])
             elif event == "amended":
                 _check(version == versions[oid]+1 and modes[oid] != "revoked")
                 versions[oid] = version
@@ -139,22 +128,28 @@ def _verify(db, action_type):
         _check((oid, version, change["actor"]) == (run["objective"], run["version"], run["caller"]))
         if aid is None:
             if event == "assigned":
-                _check(rid not in phases and versions[oid] == version and modes[oid] == "active")
-                parent = run["parent"]
-                if parent is not None:
-                    _check(parent in phases and runs[parent]["objective"] == oid and runs[parent]["version"] == version)
-                _check(run["depth"] == (runs[parent]["depth"]+1 if parent else 0))
+                _check(rid not in phases)
+                for name in (rid, run["assignment"], run["caller"]):
+                    identifier(name)
+                if run["task"]:
+                    identifier(run["task"])
+                depth = admission.assign(contract, rid, run["parent"], run["worktree"], change["observed"])
+                _check(run["depth"] == depth)
                 phases[rid] = ("created", "", "")
             else:
                 phase, thread, turn = phases[rid]
-                _check((event in _FINAL and phase == "running") or (event == "retired" and phase == "ready"))
+                _check((event in FINAL and phase == "running") or (event == "retired" and phase == "ready"))
+                admission.release(rid)
                 phases[rid] = (event, thread, turn)
             continue
 
         action, row = actions[aid]
         _check(action.run_id == rid and event in _TRANSITIONS.get(states.get(aid), ()))
         key = row["effect"]
+        if event in ("queued", "reserved"):
+            require_target(action, *phases[rid], run["task"])
         if event == "queued":
+            admission.require_current(contract, change["observed"], action.kind)
             _check(key not in claims)
             if action.kind == "stop":
                 _check((rid, action.input_ref) not in stop_inputs)
@@ -168,11 +163,18 @@ def _verify(db, action_type):
         if event == "rejected" and action.kind == "stop":
             del claims[key]
         if event == "reserved":
-            if action.kind not in ("stop", "checkpoint"):
-                _check(versions[oid] == version and modes[oid] == "active")
-            if action.units:
-                spent[oid] = spent.get(oid, 0) + action.units
-                _check(spent[oid] <= contract.max_units)
+            # The stored minimum proves an external project ceiling only
+            # when it was tighter than the objective's own limit.
+            capacity = row["capacity"]
+            limit = capacity if capacity is not None and capacity < contract.max_agents else None
+            effective = admission.reserve(contract, action, run["worktree"], change["observed"],
+                                          project_limit=limit)
+            _check(capacity == effective)
+        if action.kind in STARTS:
+            if event == "confirmed":
+                admission.confirm(rid, row["thread"], row["turn"])
+            elif event == "rejected":
+                admission.release(rid)
         phases[rid] = _advance(action, event, row, phases[rid])
         states[aid] = event
 
@@ -187,9 +189,6 @@ def _verify(db, action_type):
         _check(row["state"] == state and row["units"] == (action.units if held else 0))
         if state not in ("confirmed", "rejected"):
             _check(not row["thread"] and not row["turn"])
-        if held and action.kind in ("create_session", "launch"):
-            run = runs[action.run_id]
-            ceiling = contracts[run["objective"], run["version"]].max_agents
-            _check(row["capacity"] is not None and 1 <= row["capacity"] <= ceiling)
-        else:
+        if not held:
             _check(row["capacity"] is None)
+    return admission

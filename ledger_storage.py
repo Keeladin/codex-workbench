@@ -79,11 +79,31 @@ def _private(path, directory=False):
         raise ValueError("Unsafe execution storage")
 
 
+class _Connection(sqlite3.Connection):
+    """The admission state belongs only to the current verified writer snapshot."""
+    admission = None
+
+
+def _snapshot_digest(db):
+    """An exact image check for repeated reads, including changes outside SQLite."""
+    if not hasattr(db, "serialize"):
+        return None
+    pages = db.execute("PRAGMA page_count").fetchone()[0]
+    size = db.execute("PRAGMA page_size").fetchone()[0]
+    if pages * size > 8 * 1024 * 1024:
+        return None
+    try:
+        return hashlib.sha256(db.serialize()).digest()
+    except (sqlite3.NotSupportedError, NotImplementedError):
+        return None
+
+
 class LedgerStore:
     """One database per canonical project in an application-owned state directory."""
 
     def __init__(self, directory, workspace, verify):
         self._verify = verify
+        self._verified_read = None
         self.workspace = workspace
         name = hashlib.sha256(workspace.encode()).hexdigest()
         root = Path(directory).absolute()
@@ -132,7 +152,8 @@ class LedgerStore:
                 pass
         # Never silently recreate a missing database in the dispatch path.
         uri = self.path.as_uri() + "?mode=rw"
-        with closing(sqlite3.connect(uri, uri=True, timeout=3, isolation_level=None)) as db:
+        with closing(sqlite3.connect(uri, uri=True, timeout=3, isolation_level=None,
+                                     factory=_Connection)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA foreign_keys=ON")
@@ -151,7 +172,15 @@ class LedgerStore:
                         raise ValueError("Wrong execution database, project or schema")
                     # Validate on the same snapshot used by the caller, before any
                     # migration, budget calculation, policy callback or dispatch.
-                    self._verify(db)
+                    if write:
+                        db.admission = self._verify(db)
+                    else:
+                        # Never trust sequence numbers or mtimes to detect bit faults.
+                        # Cache no records, authority or live admission state.
+                        digest = _snapshot_digest(db)
+                        if digest is None or digest != self._verified_read:
+                            self._verify(db)
+                            self._verified_read = digest
                     if version == 1 and write:
                         _upgrade(db)
                 yield db

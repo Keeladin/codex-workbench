@@ -50,7 +50,7 @@ The first observed version is evidence of a failure by that version. A regressio
 | D28 | G02, G03 | The entry check conflated interactive assignment with ownership of a recovered result. | Require exact persisted task, thread and turn evidence for a resumed Chat turn without a live assignment. Verify terminal eligibility separately. Never grant interaction from task ownership. |
 | D29 | G01 | A Stop attempt occupied the run's only slot after a definitive refusal. | Retain the refused receipt. Require a new attempt and fresh supervision of the exact running turn, including after revocation. |
 | D30 | G02 | The queued intention and the irreversible reply reservation shared a lifetime. | Atomically supersede only the scoped unsent decision with a refusal. Preserve the original ID and one-shot dispatch. |
-| D31 | Ledger integrity | Storage checks accepted inconsistent dispatch states or understated reservations. | Compare immutable intent, ordered changes, receipt, scope, execution state and units in the transaction before acting. |
+| D31 | Ledger integrity | Storage checks accepted inconsistent dispatch states or understated reservations. | Replay each assignment and reservation against the rules in force at that point. Check scope, identity, lifetime, capacity, worktree and conversation ownership, releases, units and receipts before acting. |
 
 ## Supervision branch
 
@@ -207,6 +207,19 @@ Counts overlap. Retain the independent expectations and prior passing effects. S
 D20 stays with the packaging maintainer for the next documentation pass. Use the source archive for missing references. D21 stays with the Linux desktop maintainer for the next maintenance build. One optional self-test crashed during GTK icon lookup. Ten repeats and five normal starts passed. The cause is unknown. Retest ordinary startup and the mandatory GTK suite if it recurs. Escalate a failure in normal use or a required check.
 
 ## Verification matrix
+
+### Phase 4.1 historical admission
+
+Independent review of `2cd1756` closed D29 and D30. D31 remained open when individually plausible records described an impossible sequence. Run the same checks against both schemas, both callers and both existing and reopened stores. Compare each Git export, packaged source and extracted Debian runtime separately.
+
+| Developer comparison | `2cd1756` | Shared admission |
+| --- | --- | --- |
+| Rejected impossible histories across four injected faults | 0/32 | 32/32 |
+| Matched controls | 44/44 | 44/44 |
+| Legitimate reuse, tighter contracts and protective Stop | 4/4 | 4/4 |
+| Concurrent decisions per build format | 14/14 | 14/14 |
+
+Keep `test_ledger_admission.py` and `test_ledger_integrity.py` in the permanent suite. Test overlapping worktrees and conversations even after the first holder finishes. Compare the registration timestamp with the original start. Check the effective capacity when each launch was reserved and the delegation depth under the contract that authorised it. Reject a reservation that crosses expiry. Confirm a warm read still detects a one-bit change. Require zero new sends, zero policy callbacks and unchanged database bytes on a contradiction. Retain the previous comparison below. Independent retesting decides closure.
 
 ### Phase 4.1 action lifetime and record consistency
 

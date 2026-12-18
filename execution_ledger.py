@@ -10,26 +10,12 @@ from pathlib import Path
 import time
 import uuid
 
+from ledger_admission import Conflict, Restricted, STARTS, identifier as _id, require_target
 from ledger_integrity import can_supersede, verify_records
 from ledger_storage import LedgerStore
 from objective_contract import ObjectiveContract
 from rpc_protocol import valid_id
 from workflow_model import WorkflowStore
-
-
-class Conflict(ValueError):
-    """An identity is already bound to a different intent or observation."""
-
-
-class Restricted(ValueError):
-    """The current state does not authorise this operation."""
-
-
-def _id(value):
-    if (type(value) is not str or not 0 < len(value) <= 512 or not value.isprintable()
-            or any(c.isspace() for c in value)):
-        raise ValueError("Invalid execution identifier")
-    return value
 
 
 def _path(value):
@@ -176,25 +162,16 @@ def _contract(db, oid, version):
     return contract
 
 
-def _log(db, objective, version, actor, event, run=None, action=None):
+def _log(db, objective, version, actor, event, run=None, action=None, *, observed=None):
+    if observed is None:
+        observed = time.time_ns()
     db.execute("""INSERT INTO changes(observed,objective,version,actor,event,run,action)
                   VALUES(?,?,?,?,?,?,?)""",
-               (time.time_ns(), objective, version, actor, event, run, action))
+               (observed, objective, version, actor, event, run, action))
 
 
-def _record(db, run, event, action=None):
-    _log(db, run.objective_id, run.version, run.caller, event, run.run_id, action)
-
-
-def _policy(db, run, *, protective=False):
-    owner = _require(db, "SELECT * FROM objectives WHERE id=?", run.objective_id)
-    policy = _contract(db, run.objective_id, run.version)
-    if not protective:
-        age = time.time_ns() - owner["created"]
-        if (owner["mode"] != "active" or owner["version"] != run.version
-                or not 0 <= age < policy.max_seconds * 1_000_000_000):
-            raise Restricted("Objective inactive, expired or amended")
-    return policy
+def _record(db, run, event, action=None, *, observed=None):
+    _log(db, run.objective_id, run.version, run.caller, event, run.run_id, action, observed=observed)
 
 
 def _units(db, oid):
@@ -231,16 +208,18 @@ class ExecutionLedger:
                 if _contract(db, oid, version) != contract:
                     raise Conflict("Contract versions are immutable")
                 return contract
+            observed = time.time_ns()
             if initial:
+                db.admission.register(oid, observed, observed)
                 db.execute("INSERT INTO objectives VALUES(?,?,?,?, 'active')",
-                           (oid, caller, version, time.time_ns()))
+                           (oid, caller, version, observed))
             else:
                 if row is None or row["mode"] == "revoked":
                     raise Restricted("Unknown or revoked objective")
                 _contract(db, oid, row["version"]).validate_successor(contract)
                 db.execute("UPDATE objectives SET version=? WHERE id=?", (version, oid))
             db.execute("INSERT INTO contracts VALUES(?,?,?)", (oid, version, contract.to_json()))
-            _log(db, oid, version, caller, "registered" if initial else "amended")
+            _log(db, oid, version, caller, "registered" if initial else "amended", observed=observed)
             return contract
 
     def contract(self, objective_id, version=None):
@@ -274,23 +253,16 @@ class ExecutionLedger:
                     raise Conflict("Run identity already assigned")
                 return old
             _path(run.worktree)
-            policy = _policy(db, run)
+            policy = _contract(db, run.objective_id, run.version)
             if db.execute("SELECT 1 FROM runs WHERE assignment=?", (run.assignment_id,)).fetchone():
                 raise Conflict("Assignment already has a run")
-            depth = 0
-            if run.parent:
-                parent = _require(db, "SELECT * FROM runs WHERE id=?", run.parent)
-                if (parent["objective"], parent["version"]) != (run.objective_id, run.version):
-                    raise Conflict("Parent outside contract")
-                depth = parent["depth"] + 1
-            used = db.execute("SELECT count(*) FROM runs WHERE objective=?", (run.objective_id,)).fetchone()[0]
-            if depth > policy.max_depth or used >= policy.max_assignments:
-                raise Restricted("Assignment or delegation limit reached")
+            observed = time.time_ns()
+            depth = db.admission.assign(policy, run.run_id, run.parent, run.worktree, observed)
             db.execute("""INSERT INTO runs(id,objective,version,assignment,caller,worktree,task,parent,depth,phase)
                           VALUES(?,?,?,?,?,?,?,?,?,'created')""",
                        (run.run_id, run.objective_id, run.version, run.assignment_id, run.caller,
                         run.worktree, run.task_id, run.parent, depth))
-            _record(db, run, "assigned")
+            _record(db, run, "assigned", observed=observed)
             return _run(db, run.run_id)
 
     def get_run(self, run_id):
@@ -321,23 +293,13 @@ class ExecutionLedger:
             return _status(_require(db, "SELECT * FROM actions WHERE id=?", _id(action_id)))
 
     @staticmethod
-    def _eligible(db, execution, action):
-        run, phase = execution.run, execution.phase
+    def _eligible(db, execution, action, observed):
+        run = execution.run
         if action.caller != run.caller:
             raise Restricted("Wrong assignment caller")
-        policy = _policy(db, run, protective=action.kind in ("stop", "checkpoint"))
-        if action.kind == "create_session":
-            valid = phase == "created"
-        elif action.kind == "launch":
-            valid = phase == "created" or phase == "ready" and execution.thread == action.thread
-        else:
-            valid = (action.thread, action.turn) == (execution.thread, execution.turn)
-            if action.kind == "checkpoint":
-                valid = valid and bool(run.task_id) and phase in ("completed", "failed", "interrupted")
-            else:
-                valid = valid and phase == "running"
-        if not valid:
-            raise Restricted("Action outside current execution")
+        policy = _contract(db, run.objective_id, run.version)
+        db.admission.require_current(policy, observed, action.kind)
+        require_target(action, execution.phase, execution.thread, execution.turn, run.task_id)
         return policy
 
     def queue(self, action):
@@ -363,27 +325,12 @@ class ExecutionLedger:
                     raise Conflict("Effect already bound to another action")
                 db.execute("UPDATE actions SET state='superseded' WHERE id=?", (row["id"],))
                 _record(db, execution.run, "superseded", row["id"])
-            self._eligible(db, execution, action)
+            observed = time.time_ns()
+            self._eligible(db, execution, action, observed)
             db.execute("INSERT INTO actions(id,run,intent,effect,state) VALUES(?,?,?,?,'queued')",
                        (action.action_id, action.run_id, _json(asdict(action)), key))
-            _record(db, execution.run, "queued", action.action_id)
+            _record(db, execution.run, "queued", action.action_id, observed=observed)
             return _action(db, action)
-
-    @staticmethod
-    def _admit(db, execution, action, capacity, external_limit):
-        run = execution.run
-        _path(run.worktree)
-        active = db.execute("""SELECT id,objective,worktree,thread FROM runs
-                               WHERE phase IN ('starting','ready','running') AND id!=?""",
-                            (run.run_id,)).fetchall()
-        if any(r["worktree"] == run.worktree or action.thread and r["thread"] == action.thread
-               for r in active):
-            raise Restricted("Worktree or conversation already occupied")
-        if external_limit is not None and len(active) >= external_limit:
-            raise Restricted("Project concurrency limit reached")
-        if sum(r["objective"] == run.objective_id for r in active) >= capacity:
-            raise Restricted("Objective concurrency limit reached")
-        db.execute("UPDATE runs SET phase='starting',thread=? WHERE id=?", (action.thread, run.run_id))
 
     def dispatch(self, action, *, authorise, send, capacity=None, connection=None):
         """Claim once under the writer lock. Call external code only after commit.
@@ -399,22 +346,23 @@ class ExecutionLedger:
             if previous.state != "queued":
                 return previous
             execution = _run(db, action.run_id)
-            policy = self._eligible(db, execution, action)
+            policy = self._eligible(db, execution, action, time.time_ns())
             if action.kind == "reply" and action.connection != connection:
                 raise Restricted("The original connection is required")
             if authorise(execution.run, action, policy) is not True:
                 raise Restricted("Current supervisor declined dispatch")
-            effective = None
-            if action.kind in ("create_session", "launch"):
-                if capacity is not None and (type(capacity) is not int or not 0 <= capacity <= 100):
-                    raise ValueError("Invalid available capacity")
-                effective = policy.max_agents if capacity is None else min(capacity, policy.max_agents)
-                self._admit(db, execution, action, effective, capacity)
-            if action.units and _units(db, execution.run.objective_id) + action.units > policy.max_units:
-                raise Restricted("Insufficient objective usage budget")
+            if action.kind in STARTS:
+                _path(execution.run.worktree)
+            # Supervision can straddle the deadline. Bind the admission and its
+            # historical evidence to exactly the same post-check instant.
+            observed = time.time_ns()
+            effective = db.admission.reserve(policy, action, execution.run.worktree, observed,
+                                             project_limit=capacity)
+            if action.kind in STARTS:
+                db.execute("UPDATE runs SET phase='starting',thread=? WHERE id=?", (action.thread, action.run_id))
             db.execute("UPDATE actions SET state='reserved',capacity=?,units=? WHERE id=?",
                        (effective, action.units, action.action_id))
-            _record(db, execution.run, "reserved", action.action_id)
+            _record(db, execution.run, "reserved", action.action_id, observed=observed)
         try:
             send(action)
         except Exception:
@@ -461,17 +409,15 @@ class ExecutionLedger:
                     return status
                 raise Conflict("Missing reservation or conflicting receipt")
             execution = _run(db, action.run_id)
-            if action.kind in ("create_session", "launch"):
+            if action.kind in STARTS:
                 if execution.phase != "starting":
                     raise Conflict("Execution no longer pending")
                 if result == "rejected":
+                    db.admission.release(action.run_id)
                     phase = "rejected"
                 else:
                     phase = "ready" if action.kind == "create_session" else "running"
-                    if db.execute("""SELECT 1 FROM runs WHERE id!=? AND thread=? AND
-                                     (phase IN ('starting','ready','running') OR (turn=? AND turn!=''))""",
-                                  (action.run_id, thread, turn)).fetchone():
-                        raise Conflict("Execution already claimed")
+                    db.admission.confirm(action.run_id, thread, turn)
                 db.execute("UPDATE runs SET phase=?,thread=?,turn=? WHERE id=?",
                            (phase, thread, turn, action.run_id))
             db.execute("UPDATE actions SET state=?,thread=?,turn=? WHERE id=?",
@@ -488,6 +434,7 @@ class ExecutionLedger:
             if execution.phase == "ready":
                 if verify_idle(execution.run, thread) is not True:
                     raise Restricted("Fresh idle evidence required")
+                db.admission.release(run_id)
                 db.execute("UPDATE runs SET phase='retired' WHERE id=?", (run_id,))
                 _record(db, execution.run, "retired")
             return _run(db, run_id)
@@ -503,6 +450,7 @@ class ExecutionLedger:
             if execution.phase != outcome:
                 if execution.phase != "running":
                     raise Conflict("Missing execution or conflicting terminal outcome")
+                db.admission.release(run_id)
                 db.execute("UPDATE runs SET phase=? WHERE id=?", (outcome, run_id))
                 _record(db, execution.run, outcome)
             return _run(db, run_id)

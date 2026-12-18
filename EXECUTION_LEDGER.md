@@ -42,14 +42,24 @@ Supply a trusted application data root outside any checkout. The database lives 
 
 Schema 2 preserves existing action IDs and receipts. Reading a schema 1 database leaves it untouched. Its first successful write upgrades the action tables within the same transaction. Treat an upgraded profile as incompatible with the earlier engineering build.
 
-Before reading state or reserving dispatch, Workbench checks the ordered changes against contract versions, execution identities, action transitions, targets, slot ownership and usage. Contradictory records raise `InconsistentLedger` before supervision or transport. Preserve the affected database for reconciliation. Never repair it by clearing reservations. The check detects internal disagreement and cannot authenticate a consistently replaced history. The current implementation scans the project ledger per transaction. Measure this cost before desktop integration and keep validation off the GTK event loop.
+Before reading state or reserving dispatch, Workbench checks the ordered changes against contract versions, execution identities, action transitions, targets, slot ownership and usage. Contradictory records raise `InconsistentLedger` before supervision or transport. Preserve the affected database for reconciliation. Never repair it by clearing reservations. The check detects internal disagreement and cannot authenticate a consistently replaced history. A previously accepted entry that records a reservation at or after expiry requires reconciliation, including when an older writer sampled its clock after a slow callback.
+
+### Historical admission
+
+Each writer replays the ordered changes under the same lock used to admit the next action. Live and historical decisions share the rules in `ledger_admission.py`. Replay reconstructs the contract in force at each assignment, the parent chain, lifetime assignment count and reserved units. Every version uses the original start time. A tighter amendment governs subsequent work. An exact Stop or a verified checkpoint remains possible after expiry. A grant that crosses the deadline during supervision cannot reserve new work.
+
+Reserve a worktree and any known conversation before sending. Carry the same slot from session creation through launch. A correlated refusal, verified retirement or verified terminal observation releases the slot. The original thread and turn pair remains claimed. Historical worktrees need no filesystem access.
+
+Schemas 1 and 2 record the lower of the objective and supplied project ceilings. Replay always enforces the objective limit. A recorded ceiling below that limit also proves a project-wide limit at that reservation. When the two values match, the historical record cannot distinguish a higher external ceiling from an equal one or an omitted one. Live admission always enforces any supplied project limit.
+
+For repeated reads only, each store may retain a SHA-256 digest of a successfully checked SQLite image up to 8 MiB. Schema, project and file checks still run. A changed image, a larger store or unavailable serialisation triggers full validation. No digest persists on disk. Every write replays the history regardless of earlier reads. Reading and hashing still scales with image size. Keep validation off the GTK event loop during desktop integration.
 
 ## Verification
 
 Run the focused suites with system Python from the source tree.
 
 ```sh
-/usr/bin/python3 -B -m unittest -v test_objective_contract test_execution_ledger test_ledger_storage test_ledger_crash test_ledger_lifetime test_ledger_integrity
+/usr/bin/python3 -B -m unittest -v test_objective_contract test_execution_ledger test_ledger_storage test_ledger_crash test_ledger_lifetime test_ledger_integrity test_ledger_admission
 ```
 
 The crash suite ends disposable child processes abruptly and reads an independent transport witness or the real task store. Repeat with two processes claiming one action and two competing for the final slot. Run the comparisons in the [acceptance checklist](RELEASE_ACCEPTANCE.md) separately. Passing these tests establishes the storage and adapter contract. UI equivalence, provider limits and cross-project admission belong to Phase 4.2. Dependency cycles, correction and retry accounting and repeated remedies belong to Phase 4.3.
