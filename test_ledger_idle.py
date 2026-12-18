@@ -191,6 +191,28 @@ class IdleRecoveryTests(unittest.TestCase):
         return Action("old", "run", caller, "reply", "revision-a", "thread", "turn",
                       str(uuid4()), 0, "accept")
 
+    def test_retired_reply_status_keeps_the_last_event_after_reopen(self):
+        for caller in ("chat", "agents"):
+            for event in ("withheld", "withdrawn", "superseded"):
+                with self.subTest(caller=caller, event=event):
+                    old = self._reply(caller)
+                    self.db.queue(old)
+                    if event == "withheld":
+                        self.db.withhold_queued_reply(old, connection=old.connection)
+                    elif event == "withdrawn":
+                        self.db.dispatch(old, authorise=_allow, connection=old.connection,
+                                         send=lambda _: WITHDRAW_REPLY)
+                    # The replacement is now the newest event on this request.
+                    new = replace(old, action_id="new", input_ref="revision-b", decision="decline")
+                    self.send(new, connection=new.connection)
+                    history = self.db.changes_since()
+                    for db in (self.db, self.reopen()):
+                        status = db.status(old.action_id)
+                        self.assertEqual((status.state, status.last_event), ("superseded", event))
+                        self.assertEqual(db.status(new.action_id).last_event, "dispatched")
+                        self.assertEqual(db.changes_since(), history)
+                    self.assertEqual(self.sent, [new])
+
     def test_preflight_withholding_requires_exact_queued_identity(self):
         for caller in ("chat", "agents"):
             with self.subTest(caller=caller):

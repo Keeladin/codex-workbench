@@ -154,9 +154,11 @@ def _status(db, row, expected=None):
     # Neither a durable reservation nor a local write proves delivery.
     last = row["state"]
     state = "uncertain" if last in ("reserved", "dispatched") else last
-    if action.kind == "checkpoint" and state == "confirmed" and db.execute(
-            "SELECT 1 FROM changes WHERE action=? AND event='observed'", (action.action_id,)).fetchone():
-        last = "observed"
+    # These states collapse several events. Keep the exact reason for this
+    # action even after a replacement has claimed the same request.
+    if state == "superseded" or (action.kind == "checkpoint" and state == "confirmed"):
+        last = _require(db, "SELECT event FROM changes WHERE action=? ORDER BY seq DESC LIMIT 1",
+                        action.action_id)["event"]
     return Status(action, state, last, row["thread"], row["turn"], row["capacity"])
 
 
