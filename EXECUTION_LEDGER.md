@@ -19,11 +19,16 @@ The caller queues an immutable action, then requests dispatch explicitly. The ad
 | Last durable observation | Recovery |
 | --- | --- |
 | Queued | No send was reserved. Require the original input and a new supervision check. |
+| Superseded | An unsent decision was replaced atomically. Its original ID stays retired and a stale callback cannot send. |
 | Reserved | Delivery is uncertain, including a crash immediately before I/O. |
 | Dispatched | The local call returned. Remote delivery remains uncertain. |
 | Uncertain | An exception interrupted delivery. Never infer refusal from elapsed time. |
 | Confirmed | Return the already observed effect without executing again. |
 | Rejected | Preserve a definitive correlated refusal. A transport exception alone is insufficient. |
+
+A definitively rejected Stop allows a new Stop with a different action ID and input revision on the same running turn. The adapter must freshly verify the target when authorising it, even if delegation has been revoked. Every earlier receipt remains available. A pending or confirmed Stop prevents another attempt.
+
+A queued Accept can yield to Decline, Cancel, Deny or automatic rejection. An unsent answer can yield to Skip or rejection. The replacement must target the same caller, run, thread, turn, connection and typed request ID. It requires its own current authorisation. A reservation wins against a later replacement even if delivery times out or the server ultimately refuses the reply.
 
 Inspect `status` for the action and its last event, `get_run` for the execution, `usage` for objective-wide reservations and `changes_since` for ordered recovery. The cursor is project-local. Resolve an outstanding action only with its exact correlated receipt or definitive refusal. Running work in the same conversation alone cannot establish attribution. When correlation is unavailable, leave the action uncertain. At-most-once dispatch can sacrifice progress if the process died before the write.
 
@@ -35,12 +40,16 @@ The contract sets an objective ceiling of 1–100 concurrent runs, default four.
 
 Supply a trusted application data root outside any checkout. The database lives under `executions/<project hash>/ledger.sqlite3` with owner-only directories and file permissions. SQLite transactions use full synchronisation. Missing databases in known project directories, schema drift, wrong project scope and unsafe storage fail closed. Keep this state private and back it up with the profile. Losing the whole profile also loses deduplication evidence. Linux file permissions provide isolation, without encryption or protection against other code running as the owner.
 
+Schema 2 preserves existing action IDs and receipts. Reading a schema 1 database leaves it untouched. Its first successful write upgrades the action tables within the same transaction. Treat an upgraded profile as incompatible with the earlier engineering build.
+
+Before reading state or reserving dispatch, Workbench checks the ordered changes against contract versions, execution identities, action transitions, targets, slot ownership and usage. Contradictory records raise `InconsistentLedger` before supervision or transport. Preserve the affected database for reconciliation. Never repair it by clearing reservations. The check detects internal disagreement and cannot authenticate a consistently replaced history. The current implementation scans the project ledger per transaction. Measure this cost before desktop integration and keep validation off the GTK event loop.
+
 ## Verification
 
 Run the focused suites with system Python from the source tree.
 
 ```sh
-/usr/bin/python3 -B -m unittest -v test_objective_contract test_execution_ledger test_ledger_storage test_ledger_crash
+/usr/bin/python3 -B -m unittest -v test_objective_contract test_execution_ledger test_ledger_storage test_ledger_crash test_ledger_lifetime test_ledger_integrity
 ```
 
 The crash suite ends disposable child processes abruptly and reads an independent transport witness or the real task store. Repeat with two processes claiming one action and two competing for the final slot. Run the comparisons in the [acceptance checklist](RELEASE_ACCEPTANCE.md) separately. Passing these tests establishes the storage and adapter contract. UI equivalence, provider limits and cross-project admission belong to Phase 4.2. Dependency cycles, correction and retry accounting and repeated remedies belong to Phase 4.3.

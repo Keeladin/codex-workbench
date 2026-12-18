@@ -8,8 +8,8 @@ import sqlite3
 import stat
 
 _APP_ID = 0x43574C47  # CWLG
-_VERSION = 1
-_SCHEMA = (
+_VERSION = 2
+_SCHEMA_V1 = (
     "CREATE TABLE scope(workspace TEXT PRIMARY KEY) STRICT",
     """CREATE TABLE objectives(
        id TEXT PRIMARY KEY, owner TEXT NOT NULL, version INTEGER NOT NULL,
@@ -41,6 +41,36 @@ _SCHEMA = (
 )
 
 
+_BY_RUN, _CHANGES = _SCHEMA_V1[-2:]
+_ACTION = """CREATE TABLE actions(
+       id TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id),
+       intent TEXT NOT NULL, effect TEXT NOT NULL, state TEXT NOT NULL,
+       thread TEXT NOT NULL DEFAULT '', turn TEXT NOT NULL DEFAULT '',
+       capacity INTEGER, units INTEGER NOT NULL DEFAULT 0 CHECK(units>=0), CHECK(state IN
+       ('queued','reserved','dispatched','uncertain','confirmed','rejected','superseded'))) STRICT"""
+# Preserve all attempts. A new owner of a slot must also pass the transition
+# policy, including the prohibition on retrying even a rejected reply.
+_V2_ACTIONS = (_ACTION, _BY_RUN, _CHANGES,
+               "CREATE INDEX by_effect ON actions(effect)",
+               """CREATE UNIQUE INDEX live_effect ON actions(effect)
+                  WHERE state NOT IN ('superseded','rejected')""")
+_SCHEMA = _SCHEMA_V1[:-3] + _V2_ACTIONS
+
+
+def _upgrade(db):
+    """Called only on a validated v1 write. Rename both sides of the foreign key."""
+    db.execute("DROP INDEX by_run")
+    db.execute("ALTER TABLE changes RENAME TO previous_changes")
+    db.execute("ALTER TABLE actions RENAME TO previous_actions")
+    for statement in _V2_ACTIONS:
+        db.execute(statement)
+    db.execute("INSERT INTO actions SELECT * FROM previous_actions")
+    db.execute("INSERT INTO changes SELECT * FROM previous_changes")
+    db.execute("DROP TABLE previous_changes")
+    db.execute("DROP TABLE previous_actions")
+    db.execute(f"PRAGMA user_version={_VERSION}")
+
+
 def _private(path, directory=False):
     info = path.lstat()
     expected = stat.S_ISDIR(info.st_mode) if directory else (
@@ -52,7 +82,8 @@ def _private(path, directory=False):
 class LedgerStore:
     """One database per canonical project in an application-owned state directory."""
 
-    def __init__(self, directory, workspace):
+    def __init__(self, directory, workspace, verify):
+        self._verify = verify
         self.workspace = workspace
         name = hashlib.sha256(workspace.encode()).hexdigest()
         root = Path(directory).absolute()
@@ -109,13 +140,20 @@ class LedgerStore:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             try:
                 if not initial:
+                    version = db.execute("PRAGMA user_version").fetchone()[0]
+                    expected = _SCHEMA_V1 if version == 1 else _SCHEMA
                     if (db.execute("PRAGMA application_id").fetchone()[0] != _APP_ID
-                            or db.execute("PRAGMA user_version").fetchone()[0] != _VERSION
+                            or version not in (1, _VERSION)
                             or {r[0] for r in db.execute(
                                 "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
-                            )} != set(_SCHEMA)
+                            )} != set(expected)
                             or [r[0] for r in db.execute("SELECT workspace FROM scope")] != [self.workspace]):
                         raise ValueError("Wrong execution database, project or schema")
+                    # Validate on the same snapshot used by the caller, before any
+                    # migration, budget calculation, policy callback or dispatch.
+                    self._verify(db)
+                    if version == 1 and write:
+                        _upgrade(db)
                 yield db
                 db.commit()
             except BaseException:

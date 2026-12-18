@@ -48,6 +48,9 @@ The first observed version is evidence of a failure by that version. A regressio
 | D26 | G02 | A queued callback lost its originating job after request retirement. | Use the original question card and job. Never apply a stale callback to a replacement. |
 | D27 | G02 | A response could agree with an available action while contradicting the actual click. | Check every user choice against the selected request, permission, ledger reservation and matching attempt. Check automatic refusals separately. |
 | D28 | G02, G03 | The entry check conflated interactive assignment with ownership of a recovered result. | Require exact persisted task, thread and turn evidence for a resumed Chat turn without a live assignment. Verify terminal eligibility separately. Never grant interaction from task ownership. |
+| D29 | G01 | A Stop attempt occupied the run's only slot after a definitive refusal. | Retain the refused receipt. Require a new attempt and fresh supervision of the exact running turn, including after revocation. |
+| D30 | G02 | The queued intention and the irreversible reply reservation shared a lifetime. | Atomically supersede only the scoped unsent decision with a refusal. Preserve the original ID and one-shot dispatch. |
+| D31 | Ledger integrity | Storage checks accepted inconsistent dispatch states or understated reservations. | Compare immutable intent, ordered changes, receipt, scope, execution state and units in the transaction before acting. |
 
 ## Supervision branch
 
@@ -204,6 +207,20 @@ Counts overlap. Retain the independent expectations and prior passing effects. S
 D20 stays with the packaging maintainer for the next documentation pass. Use the source archive for missing references. D21 stays with the Linux desktop maintainer for the next maintenance build. One optional self-test crashed during GTK icon lookup. Ten repeats and five normal starts passed. The cause is unknown. Retest ordinary startup and the mandatory GTK suite if it recurs. Escalate a failure in normal use or a required check.
 
 ## Verification matrix
+
+### Phase 4.1 action lifetime and record consistency
+
+The original ledger was isolated from the working desktop. The independent fixtures failed on `8d58486` while the corresponding desktop controls passed. These are foundation defects. The storage cases inject damage into a disposable profile. Ordinary process interruption passed.
+
+| Matched check | Original developer reproduction | Required result |
+| --- | ---: | ---: |
+| D29 fresh Stop, definitive rejection and uncertain delivery | 32/48 | 48/48 |
+| D30 new refusal, queued or vetoed approval, possible delivery | 32/64 | 64/64 |
+| D31 accounting, state rollback, single-bit changes and controls | 4/10 | 10/10 |
+| Process interruption across the six action families | 47/47 | 47/47 |
+
+Keep both callers and linkage modes. Race two fresh Stops after rejection, and race the original approval against its replacement. Assert the actual transport count and retained outcomes after reopening. Verify that a late receipt cannot change the winning action. For a contradictory store, require zero additional sends, no change to the original bytes and no permission callback. Repeat the previous schema cases with and without damage. Use `test_ledger_lifetime.py` and `test_ledger_integrity.py` alongside the original crash and storage controls. Independent review determines closure.
+
 
 ### Phase 3.3 recovered task ownership
 

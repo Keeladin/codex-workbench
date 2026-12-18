@@ -10,6 +10,7 @@ from pathlib import Path
 import time
 import uuid
 
+from ledger_integrity import can_supersede, verify_records
 from ledger_storage import LedgerStore
 from objective_contract import ObjectiveContract
 from rpc_protocol import valid_id
@@ -206,7 +207,7 @@ class ExecutionLedger:
 
     def __init__(self, directory, workspace):
         self.workspace = _path(workspace)
-        self._store = LedgerStore(directory, self.workspace)
+        self._store = LedgerStore(directory, self.workspace, lambda db: verify_records(db, Action))
 
     def register(self, contract, *, caller):
         return self._save_contract(contract, caller, initial=True)
@@ -349,8 +350,19 @@ class ExecutionLedger:
                 return _status(existing, action)
             execution = _run(db, action.run_id)
             key = action.effect_key(execution.run)
-            if db.execute("SELECT 1 FROM actions WHERE effect=?", (key,)).fetchone():
-                raise Conflict("Effect already bound to another action")
+            # A claimant cannot displace another caller or execution. Validate
+            # replacements in the same writer transaction as the original slot.
+            prior = db.execute("SELECT * FROM actions WHERE effect=? AND state!='superseded'",
+                               (key,)).fetchall()
+            for row in prior:
+                previous = _status(row)
+                if (action.kind == "stop" and previous.state == "rejected"
+                        and previous.action.input_ref != action.input_ref):
+                    continue
+                if previous.state != "queued" or not can_supersede(previous.action, action):
+                    raise Conflict("Effect already bound to another action")
+                db.execute("UPDATE actions SET state='superseded' WHERE id=?", (row["id"],))
+                _record(db, execution.run, "superseded", row["id"])
             self._eligible(db, execution, action)
             db.execute("INSERT INTO actions(id,run,intent,effect,state) VALUES(?,?,?,?,'queued')",
                        (action.action_id, action.run_id, _json(asdict(action)), key))
