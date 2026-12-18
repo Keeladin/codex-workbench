@@ -14,6 +14,31 @@ ROOT=Path(__file__).resolve().parent
 spec=importlib.util.spec_from_file_location("workbench_packager",ROOT/"packaging/build_release.py")
 builder=importlib.util.module_from_spec(spec);spec.loader.exec_module(builder)
 
+class RecoveryCoverageTests(unittest.TestCase):
+    def test_recovery_register_and_required_comparison_cases(self):
+        spec=importlib.util.spec_from_file_location("recovery_comparison",ROOT/"packaging/compare_releases.py")
+        runner=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        register=(ROOT/"RECOVERY_GUARANTEES.md").read_text()
+        rules,rest=register.split("## Defect register",1)
+        defects,matrix=rest.split("## Verification matrix",1)
+        cases={}
+        for key,(_,names) in runner.GUARANTEES.items():
+            self.assertIn(f"| {key} |",rules)
+            self.assertIn(f"| {key} |",defects)
+            self.assertIn(f"| {key} | {len(names)} |",matrix)
+            for name in names:
+                cases[name]=dict(baseline_passed=False,candidate_passed=True)
+        report=runner.verification_matrix(cases)
+        self.assertGreaterEqual(len(report),7)
+        self.assertGreaterEqual(len(cases),48)
+        self.assertEqual(sum(row["candidate"] for row in report.values()),len(cases))
+        case=cases.pop("Foreground Stop 2049 unlinked lost reply")
+        with self.assertRaises(ValueError):runner.verification_matrix(cases)
+        cases["Foreground Stop replacement"]=case
+        with self.assertRaises(ValueError):runner.verification_matrix(cases)
+
+
 @unittest.skipUnless(shutil.which("dpkg-deb"),"dpkg-deb unavailable")
 class DistributionTests(unittest.TestCase):
     @classmethod
@@ -64,7 +89,8 @@ class DistributionTests(unittest.TestCase):
             members=archive.getmembers()
             self.assertTrue(all(m.isfile() and m.uid==0 and m.gid==0 for m in members))
             names={m.name.split("/",1)[1] for m in members};self.assertEqual(names,set(builder.SOURCE))
-            self.assertTrue({"RECOVERY_GUARANTEES.md","packaging/compare_releases.py"}<=names)
+            self.assertTrue({"AGENTS.md","RECOVERY_GUARANTEES.md","packaging/compare_releases.py",
+                             "packaging/compare_agent_recovery.py"}<=names)
             self.assertTrue(all("__pycache__" not in name and not name.endswith(".key") and ".git/" not in name for name in names))
     def test_launcher_without_display_or_state(self):
         home=self.root/"fresh-home";home.mkdir()

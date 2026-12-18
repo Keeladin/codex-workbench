@@ -4,6 +4,7 @@ from pathlib import Path
 import os
 import re
 import shlex
+from execution_evidence import validate_activity,validate_item
 import time
 
 MAX_ITEMS = 200
@@ -332,7 +333,11 @@ class TurnActivity:
     def event(self,method,params):
         if params.get("threadId")!=self.context[1] or params.get("turnId")!=self.turn_id or not self.turn_id:return False
         if method in ("item/started","item/completed"):
-            self.item(params.get("item") or {},method=="item/completed",True,
+            try:validate_item(params.get("item"),self.context[1],self.turn_id,set())
+            except ValueError:
+                self.checkpoint_details_pending=True
+                return False
+            self.item(params["item"],method=="item/completed",True,
                       params.get("completedAtMs") if method=="item/completed" else params.get("startedAtMs"))
         elif method=="item/commandExecution/outputDelta":
             op=self._operation(params.get("itemId"),"commandExecution")
@@ -370,7 +375,11 @@ class TurnActivity:
 
     def hydrate_items(self,turn):
         """Use persisted operations only as supplemental evidence for this turn."""
-        if turn.get("id")!=self.turn_id:return
+        if not self.turn_id or turn.get("id")!=self.turn_id:return
+        try:validate_activity(turn,self.context[1])
+        except ValueError:
+            self.checkpoint_details_pending=True
+            return
         finished=turn.get("status") in TERMINAL
         for item in turn.get("items") or []:
             if isinstance(item,dict):

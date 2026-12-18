@@ -6,6 +6,40 @@ TERMINAL = {"completed", "interrupted", "failed"}
 TURN_STATES = TERMINAL | {"inProgress"}
 
 
+def validate_item(item, thread_id, turn_id, seen):
+    """Accept the same activity identity from a turn or an item page."""
+    if (not isinstance(item, dict) or not isinstance(item.get("type"), str)
+            or not item["type"] or not isinstance(item.get("id"), str)
+            or not valid_id(item["id"]) or item["id"] in seen
+            or item.get("turnId", turn_id) != turn_id
+            or (thread_id is not None and item.get("threadId", thread_id) != thread_id)):
+        raise ValueError("Invalid activity identity or scope")
+    seen.add(item["id"])
+
+
+def validate_activity(turn, thread_id):
+    """Validate the whole inline batch before the first item reaches an inspector."""
+    items = turn.get("items", [])
+    if (not isinstance(items, list) or turn.get("itemsView") not in (None, "full", "notLoaded", "summary")
+            or (turn.get("itemsView") == "notLoaded" and items)
+            or (thread_id and turn.get("threadId", thread_id) != thread_id)):
+        raise ValueError("Invalid activity list")
+    seen = set()
+    for item in items:
+        validate_item(item, thread_id or turn.get("threadId"), turn["id"], seen)
+
+
+def complete_activity(turn, thread_id):
+    """Missing details cannot attest to zero commands. An explicit empty list can."""
+    if turn.get("itemsView", "full") != "full" or not isinstance(turn.get("items"), list):
+        return False
+    try:
+        validate_turns([turn], thread_id)
+    except ValueError:
+        return False
+    return True
+
+
 def validate_turns(turns, thread_id=None):
     """Validate the whole batch before consuming any of its identities."""
     if not isinstance(turns, list):
@@ -19,6 +53,7 @@ def validate_turns(turns, thread_id=None):
                 or ident in ids or not isinstance(status, str) or status not in TURN_STATES
                 or (thread_id and turn.get("threadId", thread_id) != thread_id)):
             raise ValueError("Invalid turn identity, scope or status")
+        validate_activity(turn, thread_id)
         ids.add(ident)
     return ids
 

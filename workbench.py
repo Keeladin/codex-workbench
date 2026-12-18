@@ -37,7 +37,7 @@ import time
 import uuid
 from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
 from rpc_protocol import ProtocolError,HistoryOverflow
-from execution_evidence import ResolvedRequests,validated_page,validate_turns,unresolved_events
+from execution_evidence import ResolvedRequests,validated_page,validate_turns,unresolved_events,complete_activity
 from private_state import read_json, write_json, private_directory
 from session_controller import (SessionController, DraftStore, PendingRequest, is_reference_slash_command,
                                 archived_resume_error, writer_resume_error, disputed_outcomes, execution_identity, TERMINAL)
@@ -1097,7 +1097,7 @@ class Workbench(Adw.ApplicationWindow):
         if hasattr(self,"reconnect_btn"):
             incomplete=bool(self.thread_id and not self.session.busy and hasattr(self,"workflow")
                             and self.workflow.pending_outcomes(self.thread_id))
-            uncertain=(incomplete or self.session.phase in ("uncertain","archived") or self.session.required_policy is not None
+            uncertain=(incomplete or self.session.activity_incomplete or self.session.phase in ("uncertain","archived") or self.session.required_policy is not None
                        or any(r["method"]==FILE_APPROVAL and not self.file_previews.available(r["params"])
                               for r in self.approvals.values()))
             self.reconnect_btn.set_label(("Retry checkpoint" if incomplete else "Recheck session") if self.ready else "Reconnect")
@@ -1337,12 +1337,20 @@ class Workbench(Adw.ApplicationWindow):
                     and self.session.execution.can_interact and self.active_sandbox_mode!="unknown" and record["threadId"]==self.thread_id
                     and record["turnId"]==self.turn_id)
 
+    def can_queue_request(self,params):
+        # A confirmed Stop-only turn can retain a decision during a detail
+        # outage. The decision buttons still require full execution authority.
+        session=self.session
+        execution=session.execution
+        held=(session.activity_incomplete and execution.can_stop and session.phase=="running"
+              and session.required_policy is None and self.turn_id not in session.excluded_turns)
+        return bool(self.ready and self.thread_id and self.turn_id and self.active_sandbox_mode!="unknown"
+                    and params.get("threadId")==self.thread_id and params.get("turnId")==self.turn_id
+                    and (execution.can_interact or held))
+
     def receive_questions(self,ident,params):
         if self.resolved_requests.matches(ident,params) or ident in self.questions or ident in self.approvals:return
-        active=bool(self.ready and self.thread_id and self.turn_id and self.session.operation is None
-                    and self.session.execution.can_interact and self.active_sandbox_mode!="unknown" and params.get("threadId")==self.thread_id
-                    and params.get("turnId")==self.turn_id)
-        if not active or len(self.questions)>=8:
+        if not self.can_queue_request(params) or len(self.questions)>=8:
             self.resolved_requests.reply_once(self.rpc,ident,params)
             return
         try:questions=parse_questions(params)
@@ -1489,9 +1497,7 @@ class Workbench(Adw.ApplicationWindow):
             self.log("Additional permission profile declined: no automatic or broad grants")
         elif method in REVIEWABLE:
             if ident in self.questions:return
-            active=(self.ready and self.session.execution.can_interact and
-                    params.get("threadId")==self.thread_id and params.get("turnId")==self.turn_id)
-            if not active or self.active_approval_policy=="never" or self.active_sandbox_mode=="unknown" or (ident not in self.approvals and len(self.approvals)>=8):
+            if not self.can_queue_request(params) or self.active_approval_policy=="never" or (ident not in self.approvals and len(self.approvals)>=8):
                 self.resolved_requests.reply_once(self.rpc,ident,params,{"decision":"decline"})
                 self.log("Approval declined by policy or inactive turn")
             elif ident not in self.approvals:
@@ -2768,8 +2774,9 @@ class Workbench(Adw.ApplicationWindow):
                         if self.session.guard_assignment(observed):self.hold_foreground()
                 mixed=((same and self.session.unbound_activity) or terminal_conflict(inline,events)
                        or (len(active)>1 and not (same and self.session.provisional_turn)))
-                needs_history=(mixed or requests or need_file_history() or (same and (self.session.awaiting_history or self.session.evidence.requests
-                                                             or self.session.pending_turns))
+                needs_history=(mixed or requests or need_file_history()
+                               or (same and (self.session.activity_incomplete or self.session.awaiting_history
+                                             or self.session.evidence.requests or self.session.pending_turns))
                                or any(e.get("method") in ("turn/started","turn/completed") for e in events)
                                or (status=="active" and not any(t["status"]=="inProgress" for t in inline))
                                or (known and any(e.get("method")=="thread/status/changed" for e in events)))
@@ -2847,24 +2854,28 @@ class Workbench(Adw.ApplicationWindow):
                     # here would replay the stale transition we just ruled out.
                     self.deferred_events=[e for e in events if e.get("method") not in
                                           ("turn/started","turn/completed","thread/status/changed")]
-                    finish(result,{**thread,"turns":[turn] if state=="active" else []})
+                    finish(result,{**thread,"turns":[turn] if state=="active" else []},
+                           limited=state=="active" and history.details_unavailable)
                     if verified and state!="active":
                         self.workflow.observe_history(verified,verified=True)
                         self.update_controls()
                 capture=bool(guards and status in ("active","idle"))
                 def completion_during_read():
-                    return capture and any(e.get("method")=="turn/completed"
-                            and ((e.get("params") or {}).get("turn") or {}).get("id") in guards
+                    outstanding=set(guards)|self.session.awaiting_history
+                    return any(e.get("method")=="turn/completed"
+                            and ((e.get("params") or {}).get("turn") or {}).get("id") in outstanding
                             for e in events[round_start:])
                 inspect_execution_history(ident,self.request,current,classify,commit,retry,incomplete,self.set_status,
                     limits=getattr(self,"history_limits",None),
-                    details=bool(capture or mixed or self.session.awaiting_history or need_file_history()),
-                    fallback=capture,retry_on_change=completion_during_read)
+                    details=bool(capture or mixed or self.session.awaiting_history or need_file_history()
+                                 or self.session.activity_incomplete),
+                    retry_on_change=completion_during_read)
             self.request("thread/resume",{"threadId":ident,"excludeTurns":True},resumed,failed)
-        def finish(result,thread):
+        def finish(result,thread,*,limited=False):
             self.archived_draft_keys.discard(key)
             self.switch_thread(ident)
             self.session.hydrate(thread)
+            self.session.activity_incomplete=limited
             actual=verified_resume_policy(result,self.project)
             self.session.verify_policy(actual)
             self.active_sandbox_mode,self.active_approval_policy=actual
@@ -2901,11 +2912,12 @@ class Workbench(Adw.ApplicationWindow):
                 if self.turn_id and self.workflow.pending_task(self.turn_id):
                     model=self.agent_activity
                     if model and model.turn_id==self.turn_id:
-                        model.checkpoint_details_pending=(current or {}).get("itemsView") in ("notLoaded","summary")
+                        model.checkpoint_details_pending=not complete_activity(current or {},ident)
             if recover and self.pending_submission:
                 self.say("Workbench","A previous prompt had uncertain delivery. Its draft was preserved; check this conversation before sending it again. Workbench did not retry.")
                 self.pending_submission=None
-            self.set_status("Permissions changed · Stop only · Recheck session" if self.session.required_policy else
+            self.set_status("Activity incomplete · Stop only · Recheck session" if limited else
+                            "Permissions changed · Stop only · Recheck session" if self.session.required_policy else
                             "Active turn recovered · Stop is available" if self.session.execution.can_stop else
                             "Turn identity unconfirmed · recheck session before sending" if self.session.phase=="uncertain" else
                             "Connected · conversation ready")

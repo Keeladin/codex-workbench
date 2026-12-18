@@ -4,9 +4,8 @@ import hashlib
 import json
 from private_state import read_json, write_json
 import time
-from execution_evidence import validated_page
+from execution_evidence import validated_page, validate_item
 from interaction import display_input
-from rpc_protocol import valid_id
 
 PAGE_SIZE = 12
 ITEM_PAGE_SIZE = 8
@@ -46,7 +45,7 @@ class HistoryLimits:
             except (OSError,ValueError):self.path=None
 
 
-def request_turn_page(request,params,current,done,failed,*,transcript=False,limits=None,detail=None):
+def request_turn_page(request,params,current,done,failed,*,transcript=False,limits=None,detail=None,checkpoint=None):
     """Load a logical turn page without one unbounded reply of saved tool output.
 
     For supervision, only the head and any running turn need item details.
@@ -54,6 +53,8 @@ def request_turn_page(request,params,current,done,failed,*,transcript=False,limi
     handing the assembled page to the execution controller.
     """
     if not current():return
+    if checkpoint and (transcript or detail or params.get("cursor") or params.get("itemsView")!="full"):
+        raise ValueError("A checkpoint requires an exact first-page read")
     if params.get("itemsView")!="full":
         request("thread/turns/list",params,done,failed)
         return
@@ -79,6 +80,10 @@ def request_turn_page(request,params,current,done,failed,*,transcript=False,limi
         if not valid():return
         try:turns,cursor=checked_headers(result,params["limit"])
         except ValueError:failed("history");return
+        # A delegated assignment owns exactly one turn. Establish that
+        # before requesting any details, including after a process restart.
+        if checkpoint and (len(turns)!=1 or cursor or (turns[0]["id"],turns[0]["status"])!=checkpoint):
+            failed("ownership" if len(turns)>1 or cursor else "history");return
         # Inline items from servers that already supplied them need no fetch.
         page=[dict(t) for t in turns]
         targets=[t for i,t in enumerate(page) if t.get("itemsView")=="notLoaded"
@@ -89,8 +94,10 @@ def request_turn_page(request,params,current,done,failed,*,transcript=False,limi
 
         def finish(latest):
             if not valid():return
-            try:check,next_cursor,_=validated_page(latest,thread,params["limit"])
+            try:check,next_cursor=checked_headers(latest,params["limit"])
             except ValueError:failed("history");return
+            if checkpoint and (len(check)!=1 or next_cursor):
+                failed("ownership");return
             if ([(t["id"],t["status"]) for t in check]!=[(t["id"],t["status"]) for t in turns]
                     or cursor!=next_cursor or latest.get("itemsRevision")!=result.get("itemsRevision")):
                 failed("history");return
@@ -194,12 +201,8 @@ def request_turn_page(request,params,current,done,failed,*,transcript=False,limi
                             or row.get("threadId",thread)!=thread):
                         failed("history");return
                     item=row.get("item")
-                    if (not isinstance(item,dict) or not isinstance(item.get("type"),str)
-                            or not isinstance(item.get("id"),str) or not valid_id(item["id"])
-                            or item["id"] in seen or item.get("turnId",turn["id"])!=turn["id"]
-                            or item.get("threadId",thread)!=thread):
-                        failed("history");return
-                    seen.add(item["id"])
+                    try:validate_item(item,thread,turn["id"],seen)
+                    except ValueError:failed("history");return
                     size=len(json.dumps(item,ensure_ascii=False).encode("utf-8"))
                     largest=max(largest,size)
                     if messages_only and item["type"] not in MESSAGE_TYPES:continue

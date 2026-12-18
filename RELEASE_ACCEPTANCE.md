@@ -2,15 +2,24 @@
 
 Use this checklist for every release candidate. Record the exact Git commit, target OS, CLI version, package version, test environment and results. Mark each gate PASS, FAIL, BLOCKED or NOT RUN. Never count a blocked check as passing; repeat it on a supported unrestricted desktop. Test with disposable workspaces, accounts/fixtures and package roots wherever possible. Never change production work or send actual prompts merely to run an automated test.
 
+## Review and release procedure
+
+Use the [architectural guarantees, defect register and verification matrix](RECOVERY_GUARANTEES.md) together. For every finding, record the rule ID, affected paths, last passing and first failing builds when known, reproduction and control, and the test that protects the correction. Report changes in passing cases by rule. Keep the original cases when broadening the matrix.
+
+Run the candidate's comparison tool on the previous and candidate source archives. Capture the `--json` result for the handover. Missing or unclassified cases make the comparison incomplete. Repeat all other acceptance checks separately.
+
 ## Gates
 
 | Gate | Required evidence |
 | --- | --- |
 | Build and source integrity | Clean intended branch, Python compilation, whitespace check, allowlisted package/source payload, matching version metadata, checksum verification and byte-identical rebuild from the source archive. |
 | Cross-version recovery | Run the [same fixtures](RECOVERY_GUARANTEES.md) against the previous and candidate source archives. Record the two versions and every result. Resolve all candidate failures before sign-off. |
+| G01 • Foreground recovery | Lose the Stop reply after completion with and without a linked task. Repeat at 2,048 and 2,049 items and 9 MiB. Test acknowledged controls too. Keep the lock through uncertain or changed evidence and verify a fresh matching idle result before release. |
+| G02 • Evidence integrity | Run equivalent inline and paged responses through both supervisors. Reject wrong item ownership and duplicates. Distinguish missing activity from an explicit empty full list. Confirm no partial handover or interactive authority on invalid evidence. |
+| G03 • Passive retry | Confirm the original assignment before reading details and after the read. On a later turn, record the requested turn IDs. Require zero unrelated reads and no automatic checkpoint. Confirm manual review across reload, including page two. |
+| G04 • Writer scope | Use exact and foreign writer errors for each supervisor. Retry manually after release. Check retained drafts, a single request on double click and no accidental unlock. |
 | Background activity limits | Exercise 2,048 and 2,049 small items and a 9 MiB item through the CLI. Confirm exact Stop for active work and release only on verified idle. Restart, fail a passive retry and recover the exact assigned handover once. Reject changed or foreign evidence. |
 | Activity replay and previews | Replay 200 MCP operations and the last failed command. Expect stable rows, one omission and one failure. Verify the latest failed command at 101 and visible partial coverage at 81 paths. |
-| Concurrent writer | Preserve the draft and execution lock when another client owns the thread. Retry manually after that writer exits and reject stale targets. |
 | Offline tests | All tests in `python3 -m unittest discover -q` pass, including isolated dpkg unpack/reinstall/remove and preservation of user data. |
 | Native desktop | Run the real GTK smoke suite using an isolated temporary profile; verify compact controls, resize/collapse, Markdown, keyboard focus, accessibility, terminal, Git, workflows, reference, attachments and skills. |
 | Normal execution | Exact session/turn IDs for start, resume, completion, interrupt, steering, approval and questions; no implicit sends or approvals. |
@@ -61,14 +70,14 @@ git status --short --branch
 git diff --check
 /usr/bin/python3 -m compileall -q -x '/dist/|/\.git/' .
 /usr/bin/python3 -m unittest discover -q
-/usr/bin/python3 smoke_ui.py
+WORKBENCH_TEST_REAL_TIMEOUT=1 /usr/bin/python3 smoke_ui.py
 /usr/bin/python3 test_app_server_lifecycle.py
 version=$(/usr/bin/python3 -c 'from release_info import VERSION; print(VERSION)')
 /usr/bin/python3 packaging/build_release.py --output "dist/v$version"
 (cd "dist/v$version" && sha256sum --check SHA256SUMS)
 ```
 
-The GTK suite requires a functioning desktop display (for example the logged-in session's Wayland display). The app-server suite requires a local loopback listener and the installed Codex CLI. Do not use the real user's project or configuration for test fixtures.
+The release command enables a real 45-second GLib timeout with a deliberately unanswered fixture request. Omit the variable for faster local iterations with simulated deadlines. The GTK suite requires a functioning desktop display (for example the logged-in session's Wayland display). The app-server suite requires a local loopback listener and the installed Codex CLI. Do not use the real user's project or configuration for test fixtures.
 
 The isolated dpkg test may be BLOCKED in a restricted sandbox that disallows file ownership changes; it must pass on the unrestricted supported Linux desktop. Do not weaken the test or use privileged bypasses simply to obtain a green suite.
 

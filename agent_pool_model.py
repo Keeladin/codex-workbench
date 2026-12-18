@@ -50,7 +50,7 @@ class AgentStore(WorkflowStore):
             if item.get("submission","unknown") not in ("unknown","not-sent","attempted","rejected"):
                 raise ValueError("Invalid agent submission state.")
             if not isinstance(item.get("untracked_turn",False),bool):raise ValueError("Invalid turn provenance.")
-            if any(not isinstance(item.get(k,False),bool) for k in ("archived","outcome_conflict","activity_incomplete")):
+            if any(not isinstance(item.get(k,False),bool) for k in ("archived","outcome_conflict","activity_incomplete","checkpoint_superseded")):
                 raise ValueError("Invalid agent recovery flags.")
             evidence=item.get("observed_terminal")
             if evidence is not None and (not isinstance(evidence,dict) or set(evidence)!={"id","status"}
@@ -190,7 +190,7 @@ def inspect_turn_history(thread_id,request_page,current,classify,commit,retry,fa
 
 
 def inspect_execution_history(thread_id,request,current,classify,commit,retry,failed,progress,
-                              *,limits=None,details=True,fallback=True,retry_on_change=None):
+                              *,limits=None,details=True,retry_on_change=None):
     """Verify the same execution even when saved activity cannot be read.
 
     Only an item read can trigger a second, independently bounded round.
@@ -239,7 +239,8 @@ def inspect_execution_history(thread_id,request,current,classify,commit,retry,fa
             if not current():return
             if kind=="history" and retry_on_change and retry_on_change():
                 retry();return
-            if (not fallback or not reading_items or not head
+            # Eligibility depends on the failed read, never on task linkage.
+            if (not reading_items or not head
                     or kind not in ("rpc","timeout","oversized","limit","delivery")):
                 error(kind);return
             inspect_turn_history(thread_id,metadata_page,current,classify_metadata,commit,retry,failed,progress)
@@ -351,6 +352,7 @@ class AgentJob:
         self.steering=False
         self.reconciling=False
         self.checkpoint_read=None
+        self.writer_blocked=False
         self.buffer=[]
         self.live=False
         self.active_hint=False
@@ -371,7 +373,7 @@ class AgentJob:
         d=self.data
         return bool(d.get("activity_incomplete") and d["task"] and d["status"] in TERMINAL
                     and d["turn"] and d["turn"]==d["assignment_turn"] and not self.active
-                    and not d.get("untracked_turn") and not d.get("outcome_conflict"))
+                    and not d.get("checkpoint_superseded") and not d.get("untracked_turn") and not d.get("outcome_conflict"))
 
     @property
     def execution(self):
@@ -380,7 +382,7 @@ class AgentJob:
         verified=not self.unresolved and (terminal or (self.live and not self.reconciling
                   and not self.launch_pending and d["status"] in ("running","unverified")))
         assigned=(d["turn"]==d["assignment_turn"] and not d.get("outcome_conflict")
-                  and not d.get("activity_incomplete")
+                  and not d.get("activity_incomplete") and not d.get("checkpoint_superseded")
                   and not d.get("untracked_turn") and (terminal or (self.policy_verified and d["status"]=="running")))
         return self.evidence.record(d["turn"],d["status"] if terminal else "inProgress",
                                     verified=verified,assigned=assigned)

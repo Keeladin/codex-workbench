@@ -136,6 +136,57 @@ class ItemHistoryTests(unittest.TestCase):
                 request_turn_page(request,self.params,lambda:True,self.fail,errors.append,transcript=True)
                 self.assertEqual(errors,["history"])
 
+    def test_inline_and_paged_activity_share_identity_checks(self):
+        from execution_evidence import complete_activity,validate_turns
+        from session_history import request_turn_page
+        good=dict(self.row["item"],threadId="thread",turnId="turn")
+        full=dict(self.header,itemsView="full",items=[good])
+        self.assertTrue(complete_activity(full,"thread"))
+        self.assertTrue(complete_activity(dict(full,items=[]),"thread"))
+        for missing in (self.header,dict(id="turn",status="completed"),
+                        dict(id="turn",status="completed",itemsView="full")):
+            self.assertFalse(complete_activity(missing,"thread"))
+        invalid=([good,good],[dict(good,turnId="foreign")],[dict(good,threadId="foreign")],
+                 [dict(good,id="")],[dict(good,type="")],[dict(good,id="bad\n")],
+                 [None],[dict(good,id=42)],[dict(good,type=None)])
+        for items in invalid:
+            row=dict(full,items=items)
+            self.assertFalse(complete_activity(row,"thread"))
+            with self.assertRaises(ValueError):validate_turns([row],"thread")
+            for paged in (True,False):
+                with self.subTest(items=items,paged=paged):
+                    responses=iter([{"data":[self.header]},{"data":[dict(turnId="turn",item=item) for item in items]}]
+                                   if paged else [{"data":[row]}])
+                    errors=[]
+                    request_turn_page(lambda m,p,done,fail:done(next(responses)),self.params,
+                                      lambda:True,self.fail,errors.append)
+                    self.assertEqual(errors,["history"])
+
+    def test_checkpoint_read_verifies_ownership_before_and_after_items(self):
+        from session_history import request_turn_page
+        initial=dict(data=[self.header])
+        newer=dict(self.header,id="newer")
+        for first in (dict(data=[newer,self.header]),dict(data=[newer]),
+                      dict(data=[self.header],nextCursor="old"),
+                      dict(data=[dict(self.header,status="failed")])):
+            calls=[];errors=[]
+            def serve(method,params,done,fail):
+                calls.append(method)
+                self.assertEqual(method,"thread/turns/list")
+                done(first)
+            request_turn_page(serve,self.params,lambda:True,self.fail,errors.append,checkpoint=("turn","completed"))
+            self.assertEqual(calls,["thread/turns/list"])
+            self.assertEqual(len(errors),1)
+        # New work between the item read and the confirming head prevents publication.
+        responses=iter([initial,{"data":[self.row]},{"data":[newer,self.header]}])
+        errors=[]
+        request_turn_page(lambda m,p,done,fail:done(next(responses)),self.params,lambda:True,
+                          self.fail,errors.append,checkpoint=("turn","completed"))
+        self.assertEqual(errors,["ownership"])
+        with self.assertRaises(ValueError):
+            request_turn_page(self.fail,self.params,lambda:True,self.fail,self.fail,
+                              checkpoint=("turn","completed"),transcript=True)
+
     def test_disputed_execution_or_revision_during_read_cannot_restore_controls(self):
         from session_history import request_turn_page
         head={"data":[self.header],"itemsRevision":"original"}
@@ -1224,6 +1275,14 @@ class AgentActivityTests(unittest.TestCase):
 
     def event(self,method,**params):
         return self.m.event(method,{"threadId":"thread","turnId":"turn",**params})
+
+    def test_reject_foreign_activity_before_mutating_the_inspector(self):
+        item=dict(id="cmd",type="commandExecution",exitCode=1,status="failed")
+        self.m.hydrate_items(dict(id="turn",items=[item,dict(item,id="other",threadId="wrong")]))
+        self.assertFalse(self.m.operations)
+        self.assertTrue(self.m.checkpoint_details_pending)
+        self.assertFalse(self.event("item/completed",item=dict(item,turnId="other")))
+        self.assertFalse(self.m.operations)
 
     def test_scoping_and_terminal_output(self):
         from agent_activity import MAX_OUTPUT

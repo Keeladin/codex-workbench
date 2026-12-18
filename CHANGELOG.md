@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.16 — 2026-12-18
+
+- Recover a stopped foreground turn after a lost Stop reply even without a linked task. Require a fresh matching lifecycle check when activity exceeds a read limit.
+- Validate the ownership of inline and paginated activity before using it. Keep incomplete checkpoints pending when details are missing.
+- Check delegated assignment ownership before reading activity. When newer work supersedes a checkpoint, offer manual review instead of repeating the retry.
+- Identify the exact agent conversation held by another writer and explain how to retry without taking over that conversation.
+- Link review findings to architectural guarantees and compare 48 cases across seven groups, with machine-readable results and coverage checks.
+
 ## 1.0.15 — 2026-12-18
 
 - Verify execution independently of oversized or unavailable activity for both foreground sessions and background agents. Keep delegated checkpoints pending until the saved items can be verified.

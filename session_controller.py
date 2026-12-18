@@ -95,6 +95,7 @@ class SessionController:
         self.assignment_turn = None
         self.provisional_turn = None
         self.required_policy = None
+        self.activity_incomplete = False
         self.bound_policy = None
         self.lost_launch = False
         self.runtime_status = "unknown"
@@ -119,7 +120,7 @@ class SessionController:
                   and self.operation is None and self.phase in ("running","uncertain")
                   and not self.unbound_activity and not self.awaiting_history and not self.evidence.requests)
         return self.evidence.record(self.turn_id,"inProgress",verified=verified,
-                                    assigned=self.phase=="running" and self.required_policy is None)
+                                    assigned=self.phase=="running" and self.required_policy is None and not self.activity_incomplete)
 
     def remember_page(self,thread_id,turns):
         protected=self.pending_turns | self.awaiting_history | self.evidence.requests | {self.turn_id}
@@ -155,6 +156,7 @@ class SessionController:
         self.assignment_turn = None
         self.provisional_turn = None
         self.required_policy = None
+        self.activity_incomplete = False
         self.bound_policy = None
         self.lost_launch = False
         self.runtime_status = "unknown"
@@ -214,6 +216,7 @@ class SessionController:
         self.assignment_turn = self.provisional_turn = None
         self.writer_target = None
         self.required_policy = None
+        self.activity_incomplete = False
         self.bound_policy = None
         self.runtime_status = "unknown"
         first=self.fresh_unsent or self.rejected_first
@@ -442,6 +445,7 @@ class SessionController:
         self.phase = "failed" if turn["status"] == "failed" else "idle"
         self.turn_id = self.assignment_turn = None
         self.required_policy = None
+        self.activity_incomplete = False
         self.bound_policy = None
         self.active_hint = False
         return True

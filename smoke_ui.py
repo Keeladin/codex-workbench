@@ -609,7 +609,7 @@ def main():
             else:assert not saved
         # A disputed terminal label on A cannot deny B its verified controls.
         win.session.begin_turn()
-        live={"id":"valid-after-dispute","status":"inProgress"}
+        live={"id":"valid-after-dispute","status":"inProgress","items":[]}
         notification("turn/started",{"turn":live})
         win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session()
         result("thread/resume",{"thread":payload,"sandbox":{"type":"readOnly","networkAccess":False},
@@ -677,7 +677,7 @@ def main():
         # A stale start and request for a known finished ID must not even
         # require it to appear in a later, independently verified live page.
         prompt.set_text("Resume known task");send_prompt()
-        current={"id":"known-on-resume","status":"inProgress"}
+        current={"id":"known-on-resume","status":"inProgress","items":[]}
         result("turn/start",{"turn":current})
         win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True;win.recover_session()
         notification("turn/started",{"turn":{**retired,"status":"inProgress"}})
@@ -939,7 +939,7 @@ def main():
         prompt.set_text("");win.cancel_pending()
         print("PASS interrupted launch verification preserves draft and withholds unowned execution controls",flush=True)
         def recovery_request_pair(tag,rid):
-            active={"id":tag,"status":"inProgress"}
+            active={"id":tag,"status":"inProgress","items":[]}
             win.sandbox_dropdown.set_selected(0);win.approval_dropdown.set_selected(1)
             prompt.set_text("Recovery fixture "+tag);send_prompt()
             result("turn/start",{"turn":active})
@@ -1080,7 +1080,7 @@ def main():
             win.cancel_pending()
         print("PASS held foreground ownership across workflow reload with no stored answers",flush=True)
         def approval_turn(tag):
-            active={"id":"approval-"+tag,"status":"inProgress"}
+            active={"id":"approval-"+tag,"status":"inProgress","items":[]}
             win.sandbox_dropdown.set_selected(0);win.approval_dropdown.set_selected(1)
             prompt.set_text("Review "+tag);send_prompt();result("turn/start",{"turn":active})
             assert win.can_steer() and win.session.bound_policy==(active["id"],("read-only","on-request"))
@@ -1214,6 +1214,19 @@ def main():
             result("thread/turns/list",headers)
             assert rpc.calls[-1][1]=="thread/items/list" and rpc.calls[-1][2]["turnId"]==active["id"]
         from unittest.mock import Mock
+        if os.environ.get("WORKBENCH_TEST_REAL_TIMEOUT")=="1":
+            started=time.monotonic()
+            resume_capture()
+            item_request=rpc.calls[-1][0]
+            wait_for(lambda:item_request not in win.pending,seconds=55)
+            elapsed=time.monotonic()-started
+            assert elapsed>=44 and win.busy and not win.session.execution.can_interact
+            assert rpc.calls[-1][1]=="thread/turns/list" and rpc.calls[-1][2]["itemsView"]=="notLoaded"
+            result("thread/turns/list",headers)
+            assert not win.busy and win.reconnect_btn.get_visible() and win.reconnect_btn.get_label()=="Retry checkpoint"
+            assert wf.pending_task(active["id"]) and not any(c["turn"]==active["id"] for c in wf.board["checkpoints"])
+            win.cancel_pending()
+            print(f"PASS real GTK timer after {elapsed:.1f}s, idle verified before retry",flush=True)
         clock=Mock()
         with patch("agent_pool_model.time",clock),patch("session_history.time",clock):
             for delay in (2,34,36,45):
@@ -1261,6 +1274,34 @@ def main():
         win.cancel_pending()
         print("PASS missed completion waits for verified commands and changed files across item failure and retry",flush=True)
 
+        # Exercise the foreground control path as well as the shared reader.
+        # The distinction between absent activity and explicitly empty activity
+        # persists across failed verification, a board reload and a clean retry.
+        for case in ("missing","foreign-thread","foreign-turn"):
+            active=approval_turn("scope-"+case)
+            win.disconnected();win.session.select(win.thread_id);wf.board=wf.store.load()
+            rpc=Transport();win.rpc=rpc;win.ready=True
+            end=dict(id=active["id"],status="completed",itemsView="full")
+            if case!="missing":
+                bad=dict(records[0],threadId=win.thread_id,turnId=active["id"])
+                bad["threadId" if case=="foreign-thread" else "turnId"]="foreign"
+                end["items"]=[records[1],bad]
+            def inline_capture(turn):
+                win.recover_session()
+                result("thread/resume",{"thread":{"id":win.thread_id,"cwd":str(project),"status":{"type":"idle"}}})
+                result("thread/turns/list",{"data":[turn]})
+            inline_capture(end)
+            wf.board=wf.store.load()
+            assert wf.pending_task(active["id"]) and not win.session.execution.can_interact
+            assert win.reconnect_btn.get_visible() and not any(c["turn"]==active["id"] for c in wf.board["checkpoints"])
+            win.cancel_pending()
+            inline_capture(dict(end,items=[]))
+            saved=[c for c in wf.store.load()["checkpoints"] if c["turn"]==active["id"]]
+            assert len(saved)==1 and "Commands observed: 0" in saved[0]["text"] and "captured.py" not in saved[0]["text"]
+            assert not wf.pending_task(active["id"]) and not win.busy
+            win.cancel_pending()
+        print("PASS missing and foreign inline activity cannot create foreground handovers, exact empty retry succeeds once",flush=True)
+
         # Metadata-only completion may reach the UI before the transcript or
         # even during verification. Never race the final Git snapshot.
         for timing in ("early","during","unavailable"):
@@ -1290,6 +1331,8 @@ def main():
                 else:result("thread/items/list",details)
                 result("thread/turns/list",active_headers)
                 assert win.turn_id==active["id"] and win.stop_btn.get_sensitive()
+                if timing=="unavailable":
+                    assert win.reconnect_btn.get_visible() and not win.can_steer() and not win.session.execution.can_interact
                 notification("turn/completed",{"turn":completed})
                 wait_for(lambda:win.agent_activity.final_snapshot_done)
                 if timing=="unavailable":
@@ -1306,6 +1349,30 @@ def main():
             assert not win.busy and not wf.pending_task(active["id"])
             win.cancel_pending()
         print("PASS active capture before transcript, completion during verification and unavailable details",flush=True)
+
+        # The fallback only establishes an exact Stop target. Keep this
+        # decision inactive and unanswered until the same turn is verified.
+        active=approval_turn("held-decision")
+        win.disconnected();win.session.select(win.thread_id);win.reset_agent_activity()
+        wf.board=wf.store.load()
+        rpc=Transport();win.rpc=rpc;win.ready=True
+        running=dict(active,itemsView="notLoaded",items=[])
+        head={"data":[running]}
+        win.recover_session();resume_active()
+        result("thread/turns/list",head);error("thread/items/list");result("thread/turns/list",head)
+        assert win.session.activity_incomplete and win.stop_btn.get_sensitive()
+        scope={"threadId":win.thread_id,"turnId":active["id"]}
+        win.handle_message({**live_request,"id":19980,"params":{**live_request["params"],**scope}})
+        assert 19980 in win.approvals and not win.approval_rows.get_sensitive() and not rpc.responses
+        win.decide_approval(19980,"accept",win.approvals[19980]["token"])
+        assert 19980 in win.approvals and not rpc.responses
+        win.cancel_pending();win.recover_session();resume_active()
+        result("thread/turns/list",{"data":[active]})
+        assert win.session.execution.can_interact and 19980 in win.approvals and not rpc.responses
+        win.decide_approval(19980,"decline")
+        assert 19980 not in win.approvals and len(rpc.responses)==1 and win.can_steer()
+        close_approval_turn(active)
+        print("PASS metadata fallback holds decisions until full turn verification",flush=True)
 
         def remove_recovery_fixture(board):
             board["tasks"]=[t for t in board["tasks"] if t["id"]!=task["id"]]
@@ -2767,6 +2834,52 @@ def main():
             notification("turn/completed",{"threadId":"limited-agent","turn":{"id":limited.data["turn"],"status":"interrupted"}})
             wait_for(lambda:not pool.blocking)
             print("PASS active agent metadata fallback permits exact Stop and withholds authority until full Recheck",flush=True)
+
+            # The exact rejection is per conversation. A mismatched UUID must
+            # never be shown as ownership evidence for the selected job.
+            writer_id="da943222-c152-41f2-9357-63d292f405f1"
+            contended=unverified_agent(writer_id)
+            for target in (writer_id[:-1]+"2",writer_id):
+                count=len(rpc.calls)
+                pool.recheck();pool.recheck()
+                assert len(rpc.calls)==count+1 and rpc.calls[-1][1]=="thread/resume"
+                pool_error("thread/resume",f"thread {target} already has an active writer")
+                assert contended.writer_blocked==(target==writer_id)
+                assert ("another Codex client" in pool.detail.get_text())==contended.writer_blocked
+                assert pool.blocking and pool.buttons["recheck"].get_sensitive()
+                assert not pool.buttons["stop"].get_sensitive() and not pool.can_launch()
+            pool.recheck();pool_result("thread/resume",thread_payload(writer_id,current_a,"read-only","never"))
+            pool_result("thread/turns/list",dict(data=[dict(id=contended.data["turn"],status="interrupted",items=[])]))
+            wait_for(lambda:not pool.blocking)
+            assert not contended.writer_blocked and "another Codex client" not in pool.detail.get_text()
+            print("PASS agent writer conflict scoped to exact conversation, single manual Recheck and release",flush=True)
+
+            prior_task=record(title="Superseded retry",notes="",status="In progress",thread="")
+            earlier=unverified_agent("earlier-agent",prior_task)
+            prior_task["agent"]=earlier.data["id"]
+            assert wf.mutate(lambda board:board["tasks"].insert(0,prior_task))
+            prior_turn=dict(id=earlier.data["turn"],status="interrupted",itemsView="notLoaded",items=[])
+            missing_details(earlier,thread_payload("earlier-agent",current_a,"read-only","never"),dict(data=[prior_turn]))
+            pool_result("thread/turns/list",dict(data=[prior_turn]))
+            assert earlier.checkpoint_pending and not pool.blocking
+            count=len(rpc.calls)
+            head=dict(data=[dict(prior_turn,id=f"newer-{i}",status="completed") for i in range(12)],nextCursor="more")
+            for changed in (True,False):
+                pool.recheck();pool_result("thread/turns/list",head)
+                pool_result("thread/turns/list",head)
+                assert rpc.calls[-1][2]["cursor"]=="more"
+                pool_result("thread/turns/list",dict(data=[prior_turn]))
+                assert earlier.checkpoint_pending
+                pool_result("thread/turns/list",dict(head,nextCursor="changed") if changed else head)
+                assert earlier.checkpoint_pending==changed and not pool.blocking
+            assert all(m=="thread/turns/list" and p["itemsView"]=="notLoaded" for _,m,p in rpc.calls[count:])
+            stored=next(j for j in pool.store.load()["agents"] if j["id"]==earlier.data["id"])
+            earlier=AgentJob(stored);pool.jobs[stored["id"]]=earlier;select_agent(earlier)
+            assert stored["checkpoint_superseded"] and not earlier.checkpoint_pending
+            assert "manual review" in pool.detail.get_text() and pool.buttons["open"].get_sensitive()
+            assert not pool.buttons["recheck"].get_sensitive() and not earlier.execution.can_checkpoint
+            assert not any(c["turn"]==prior_turn["id"] for c in wf.store.load()["checkpoints"])
+            print("PASS superseded checkpoint verifies paginated headers only, rejects changed head and preserves manual review",flush=True)
 
 
             win.cancel_pending()

@@ -7,6 +7,7 @@ versions run in separate processes with disposable application profiles.
 Requires a working GTK display. No live model, account or Git checkout changes.
 """
 import argparse
+import importlib.util
 import io
 import json
 import os
@@ -47,7 +48,6 @@ def recovery(root, total):
     from agent_pool_model import AgentJob, new_agent
     from agent_pool_ui import AgentPool
     from execution_evidence import ResolvedRequests
-    from rpc_protocol import MAX_FRAME
     import session_history
 
     project = root/str(total)
@@ -68,7 +68,17 @@ def recovery(root, total):
     queue = []
     pool.rpc_request = lambda j, *args: queue.append(args)
     pool.check_job(job)
-    reads = 0
+    reads, _ = deliver_history(project, total, queue)
+    passed = (entry["status"] == "interrupted" and not pool.blocking and pool.can_launch()
+              and not job.execution.can_stop and not job.execution.can_interact)
+    return passed, f"{entry['status']}, {reads} item reads"
+
+
+def deliver_history(project, total, queue, command=None):
+    """Replay the same idle thread and scoped pages for either supervisor."""
+    from rpc_protocol import MAX_FRAME
+
+    reads = headers = 0
     count = 1 if total == "9 MiB" else total
     text = "x"*(9*1024*1024) if total == "9 MiB" else "saved"
     while queue:
@@ -78,6 +88,7 @@ def recovery(root, total):
         if method == "thread/resume":
             done({"thread": {"id": "thread", "cwd": str(project), "status": {"type": "idle"}}})
         elif method == "thread/turns/list":
+            headers += 1
             done({"data": [{"id": "T", "status": "interrupted", "itemsView": "notLoaded", "items": []}]})
         elif method == "thread/items/list" and params["turnId"] == "T":
             reads += 1
@@ -89,12 +100,159 @@ def recovery(root, total):
             end = min(start+params["limit"], count)
             rows = [{"turnId": "T", "item": {"id": str(i), "type": "agentMessage", "text": text}}
                     for i in range(start, end)]
+            if command and start == 0:
+                rows[0]["item"] = command
             done({"data": rows, "nextCursor": str(end) if end < count else None})
         else:
             raise ValueError("Unexpected RPC request "+method)
-    passed = (entry["status"] == "interrupted" and not pool.blocking and pool.can_launch()
-              and not job.execution.can_stop and not job.execution.can_interact)
-    return passed, f"{entry['status']}, {reads} item reads"
+    return reads, headers
+
+
+def deliver_activity(project, queue, command, delivery, variant):
+    """Replay equivalent item evidence, changing only how it was returned."""
+    item = dict(command, turnId="other" if variant=="turn" else "T",
+                threadId="other" if variant=="thread" else "thread")
+    items = [] if variant=="empty" else [item]
+    reads = 0
+    while queue:
+        method, params, done, failed = queue.pop(0)
+        if params["threadId"] != "thread":
+            raise ValueError("Wrong activity scope")
+        if method=="thread/resume":
+            done(dict(thread=dict(id="thread",cwd=str(project),status=dict(type="idle"))))
+        elif method=="thread/turns/list":
+            row = dict(id="T", status="interrupted", itemsView="full")
+            if delivery=="paged":
+                row.update(itemsView="notLoaded", items=[])
+            elif variant!="missing":
+                row["items"] = items
+            done(dict(data=[row]))
+        elif method=="thread/items/list" and params["turnId"]=="T":
+            reads += 1
+            if reads > 1:
+                raise ValueError("Unexpected second read")
+            rows = [dict(turnId="T",item=i) for i in items]
+            done(dict(data=[dict(turnId="T")] if variant=="missing" else rows))
+        else:
+            raise ValueError("Unexpected activity request "+method)
+    return reads
+
+
+def foreground_stop(root, total, linked, acknowledged, activity=None):
+    """Replay completion during Stop, then disconnect before or after the reply."""
+    from agent_activity import TurnActivity
+    from workbench import SessionController, Workbench, WorkflowPanel
+    from workflow_model import WorkflowStore, record
+    import session_history
+
+    # Use the selected release's real checkpoint code and private store. Only
+    # the surrounding widgets, server and final Git observation are simulated.
+    class Panel:
+        closed = False
+        launch_review_id = None
+
+        def __getattr__(self, name):
+            return MethodType(getattr(WorkflowPanel, name), self)
+
+        def render(self):
+            pass
+
+        def message(self, text):
+            pass
+
+    project = root/("-".join(activity) if activity else f"stop-{total}-{linked}-{acknowledged}")
+    project.mkdir()
+    session = SessionController()
+    session.select("thread")
+    turn = dict(id="T", status="inProgress")
+    generation = session.begin_submission()
+    if not session.acknowledge_submission(generation, turn) or not session.observe_started(turn):
+        raise ValueError("Could not establish the foreground fixture")
+    limits = session_history.HistoryLimits() if hasattr(session_history, "HistoryLimits") else None
+    win = Mock(session=session, thread_id="thread", turn_id="T", project=str(project),
+               transport_generation=1, deferred_events=[], approvals={}, server_models={},
+               models=[], ready=True, pending_submission=None, history_limits=limits)
+    win.unresolved_requests.return_value = []
+    win.draft_key.return_value = (str(project), "thread")
+    win.complete_turn = MethodType(Workbench.complete_turn, win)
+    panel = win.workflow = Panel()
+    panel.owner = win
+    panel.capture = {}
+    panel.store = WorkflowStore(project/"state", project)
+    panel.board = panel.store.load()
+    if linked:
+        task = record(title="Fixture", notes="", thread="thread", status="In progress")
+        if not panel.mutate(lambda board: board["tasks"].append(task)):
+            raise ValueError("Could not initialise the linked task")
+    panel.turn_started(turn)
+    if bool(panel.pending_task("T")) != linked:
+        raise ValueError("Unexpected task assignment")
+
+    failed_command = dict(type="commandExecution", id="cmd", command="false", status="failed", exitCode=1)
+    live = TurnActivity(win.draft_key(), observed=True)
+    live.bind(turn, "running")
+    live.item(failed_command, True)
+    win.ensure_agent_turn.return_value = live
+    Workbench.stop_turn(win)
+    method, params, accepted, _ = win.request.call_args.args
+    if method != "turn/interrupt" or params != {"threadId": "thread", "turnId": "T"}:
+        raise ValueError("Wrong Stop target")
+    win.complete_turn(dict(turn, status="interrupted"))
+    if not session.busy or panel.board["checkpoints"]:
+        return False, "released before the interrupt reply"
+    if acknowledged:
+        accepted({})
+    panel.disconnected()
+    session.disconnected()
+    win.turn_id = session.turn_id
+    win.transport_generation += 1
+    queue = []
+    premature = False
+
+    def enqueue(*args):
+        nonlocal premature
+        if not acknowledged and (not session.busy or session.execution.can_stop
+                                 or session.execution.can_interact or panel.board["checkpoints"]):
+            premature = True
+        queue.append(args)
+
+    win.request = enqueue
+    Workbench.open_thread(win, "thread", recover=True)
+    if activity:
+        reads = deliver_activity(project, queue, failed_command, *activity)
+    else:
+        reads, headers = deliver_history(project, total, queue, failed_command)
+    settled = session.phase == "idle" and not session.busy and not session.execution.can_stop
+    saved = panel.store.load()
+    entries = saved["checkpoints"]
+    pending = any(t.get("pending", {}).get("turn") == "T" for t in saved["tasks"])
+    if activity:
+        delivery, variant = activity
+        valid = not premature and reads == int(delivery == "paged") and not session.execution.can_interact
+        if variant in ("valid", "empty"):
+            expected = "failed: 1" if variant == "valid" else "Commands observed: 0"
+            valid = (valid and settled and not pending and len(entries)==1
+                     and entries[0]["task"]==task["id"] and entries[0]["thread"]=="thread"
+                     and entries[0]["turn"]=="T" and expected in entries[0]["text"])
+        else:
+            valid = valid and not entries and pending and not session.execution.can_stop
+        return valid, f"{len(entries)} checkpoints, pending={pending}, reads={reads}"
+    if not linked:
+        valid = not entries and not pending
+    elif entries:
+        valid = (not pending and len(entries) == 1 and entries[0]["turn"] == "T"
+                 and entries[0]["thread"] == "thread" and entries[0]["task"] == task["id"]
+                 and "failed: 1" in entries[0]["text"])
+    else:
+        # A checkpoint may stay pending only when the activity could not be
+        # read. An acknowledgement or complete control page must save it once.
+        valid = not acknowledged and total != 2048 and pending
+    if premature:
+        return False, "authority or checkpoint restored during verification"
+    if not acknowledged and (headers == 0 or (reads and headers < 2)):
+        return False, f"{session.phase}, {reads} item reads, missing fresh lifecycle check"
+    detail = f"{session.phase}, {reads} item reads, {len(entries)} checkpoints, pending={pending}"
+    return settled and valid, detail
 
 
 def replay():
@@ -213,10 +371,31 @@ def probe():
     with tempfile.TemporaryDirectory(prefix="workbench-fixtures-", dir=Path.home()) as directory:
         results = {f"Background recovery {n}": recovery(Path(directory), n)
                    for n in (2048, 2049, 6145, "9 MiB")}
+        for size in (2048, 2049, "9 MiB"):
+            for linked in (False, True):
+                for acknowledged in (False, True):
+                    task = "linked" if linked else "unlinked"
+                    timing = "ack" if acknowledged else "lost reply"
+                    case = f"Foreground Stop {size} {task} {timing}"
+                    results[case] = foreground_stop(Path(directory), size, linked, acknowledged)
+        for delivery in ("inline", "paged"):
+            for variant in ("valid", "empty", "missing", "thread", "turn"):
+                case = f"Foreground {delivery} {variant}"
+                results[case] = foreground_stop(Path(directory), 1, True, False, (delivery,variant))
     results.update(replay())
     results.update(previews())
     results["Transcript order control"] = chronology(False)
     results["Transcript order after retry"] = chronology(True)
+    # Resolve the helper beside the invoking harness, even for archives that
+    # predate it. Keep implementation imports rooted at the tree under test.
+    helper = Path(__file__).resolve().with_name("compare_agent_recovery.py")
+    spec = importlib.util.spec_from_file_location("compare_agent_recovery", helper)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    extra = module.agent_cases()
+    if not extra or results.keys() & extra.keys():
+        raise ValueError("Missing or duplicate agent recovery cases")
+    results.update(extra)
     print(json.dumps([VERSION, results]))
 
 
@@ -236,25 +415,87 @@ def run(value):
         return json.loads(output)
 
 
+# Stable register IDs. A missing fixture must fail the gate, even when both
+# processes omitted the same case. Keep these independent of probe generation.
+# A missing boundary must fail the comparison even if a new test replaces it.
+GUARANTEES = {
+    "G01": ("Lifecycle", {f"Background recovery {size}" for size in (2048, 2049, 6145, "9 MiB")} |
+            {f"Foreground Stop {size} {task} {reply}"
+             for size in (2048, 2049, "9 MiB") for task in ("linked", "unlinked")
+             for reply in ("ack", "lost reply")}),
+    "G02": ("Activity scope", {f"{role} {delivery} {case}" for role in ("Foreground", "Agent")
+            for delivery in ("inline", "paged") for case in ("valid", "empty", "missing", "thread", "turn")}),
+    "G03": ("Assignment ownership", {"Agent retry exact", "Agent retry superseded"}),
+    "G04": ("Writer conflict", {"Agent writer exact", "Agent writer foreign"}),
+    "G05": ("Transcript order", {"Transcript order control", "Transcript order after retry"}),
+    "G06": ("Replay", {"Replay preserves visible rows", "Replay keeps latest failure",
+                       "Replay preserves omissions", "Replay counts failure once"}),
+    "G07": ("Preview limits", {"Command preview at 101", "Path summary at 81"}),
+}
+
+
+def verification_matrix(cases):
+    expected = set().union(*(names for _, names in GUARANTEES.values()))
+    if len(expected) != sum(len(names) for _, names in GUARANTEES.values()):
+        raise ValueError("A comparison case belongs to multiple guarantees")
+    if expected != set(cases):
+        raise ValueError(f"Missing or unclassified comparison cases: {sorted(expected ^ set(cases))}")
+    groups = {}
+    for key, (title, names) in GUARANTEES.items():
+        rows = [cases[name] for name in sorted(names)]
+        groups[key] = dict(title=title, total=len(rows),
+                           baseline=sum(row["baseline_passed"] for row in rows),
+                           candidate=sum(row["candidate_passed"] for row in rows))
+        for row in rows:
+            row["guarantee"] = key
+    return groups
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", required=True, help="Trusted prior Git commit, directory or source archive")
     parser.add_argument("--candidate", default=str(ROOT), help="Trusted candidate source (default: current tree)")
+    parser.add_argument("--json", action="store_true", help="Write machine-readable versions, counts and case results")
     args = parser.parse_args()
     try:
         before, baseline = run(args.baseline)
         after, candidate = run(args.candidate)
+        if baseline.keys() != candidate.keys() or not candidate:
+            raise ValueError("The comparison did not exercise identical nonempty cases")
     except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as exc:
-        print(f"Release comparison incomplete. {exc}", file=sys.stderr)
+        if args.json:
+            print(json.dumps({"complete": False, "passed": False, "error": str(exc)}))
+        else:
+            print(f"Release comparison incomplete. {exc}", file=sys.stderr)
         return 2
-    if baseline.keys() != candidate.keys():
-        raise RuntimeError("The comparison did not exercise identical cases")
-    print(f"Baseline {before} -> candidate {after}")
+    if not args.json:
+        print(f"Baseline {before} -> candidate {after}")
+    cases = {}
+    counts = dict.fromkeys(("PASS", "FIXED", "REGRESSION", "FAIL BOTH"), 0)
     for case, (ok, detail) in candidate.items():
         previous, prior = baseline[case]
         status = ("PASS" if previous else "FIXED") if ok else ("REGRESSION" if previous else "FAIL BOTH")
-        print(f"{status:11} {case:32} {prior} -> {detail}")
-    return int(any(not ok for ok, _ in candidate.values()))
+        counts[status] += 1
+        cases[case] = dict(status=status, baseline_passed=previous, candidate_passed=ok,
+                           baseline_detail=prior, candidate_detail=detail)
+        if not args.json:
+            print(f"{status:11} {case:32} {prior} -> {detail}")
+    try:
+        matrix = verification_matrix(cases)
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"complete": False, "passed": False, "error": str(exc)}))
+        else:
+            print(f"Release comparison incomplete. {exc}", file=sys.stderr)
+        return 2
+    failed = counts["REGRESSION"] + counts["FAIL BOTH"]
+    if not args.json:
+        for key, row in matrix.items():
+            print(f"{key} {row['title']:24} {row['baseline']}/{row['total']} -> {row['candidate']}/{row['total']}")
+    if args.json:
+        print(json.dumps(dict(complete=True, passed=not failed, baseline=before, candidate=after,
+                              total=len(cases), failed=failed, counts=counts, guarantees=matrix, cases=cases)))
+    return int(bool(failed))
 
 
 if __name__ == "__main__":
