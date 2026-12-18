@@ -347,6 +347,12 @@ class ExecutionLedger:
                 return _status(db, existing, action)
             execution = _run(db, action.run_id)
             key = action.effect_key(execution.run)
+            # Retiring a pending answer releases its slot for a new selection
+            # on this same run. It cannot transfer the request to another run.
+            if action.kind == "reply" and db.execute(
+                    "SELECT 1 FROM actions WHERE effect=? AND run!=? LIMIT 1",
+                    (key, action.run_id)).fetchone():
+                raise Conflict("Decision belongs to a different execution")
             # A claimant cannot displace another caller or execution. Validate
             # replacements in the same writer transaction as the original slot.
             prior = db.execute("SELECT * FROM actions WHERE effect=? AND state!='superseded'",
@@ -365,6 +371,23 @@ class ExecutionLedger:
             db.execute("INSERT INTO actions(id,run,intent,effect,state) VALUES(?,?,?,?,'queued')",
                        (action.action_id, action.run_id, _json(asdict(action)), key))
             _record(db, execution.run, "queued", action.action_id, observed=observed)
+            return _action(db, action)
+
+    def withhold_queued_reply(self, action, *, connection):
+        """Retire only this connection's exact, never-reserved reply.
+
+        Check and release under the same writer lock used for dispatch. If
+        reservation or a safer replacement won, return its original evidence
+        without changing the claim. A new selection needs a new action ID.
+        """
+        if type(action) is not Action or action.kind != "reply" or action.connection != connection:
+            raise Restricted("Original reply and connection required")
+        with self._store.transaction() as db:
+            current = _action(db, action)
+            if current.state != "queued":
+                return current
+            db.execute("UPDATE actions SET state='superseded' WHERE id=?", (action.action_id,))
+            _record(db, _run(db, action.run_id).run, "withheld", action.action_id)
             return _action(db, action)
 
     def dispatch(self, action, *, authorise, send, capacity=None, connection=None):
@@ -422,8 +445,7 @@ class ExecutionLedger:
             if event == "withdrawn" and (action.kind != "reply" or status.last_event != "reserved"):
                 raise Conflict("Cannot withdraw a settled or attempted reply")
             if status.last_event == "reserved":
-                # Keep the original ID retired. Only the reserved-to-withdrawn
-                # edge in the change feed releases an unsent reply independently.
+                # Only the original sender can withdraw after reservation.
                 state = "superseded" if event == "withdrawn" else event
                 db.execute("UPDATE actions SET state=? WHERE id=?", (state, action.action_id))
                 _record(db, _run(db, action.run_id).run, event, action.action_id)

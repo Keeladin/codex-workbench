@@ -86,10 +86,15 @@ def _eligible(db, run):
     current = db.execute("SELECT version,mode FROM objectives WHERE id=?", (run.objective_id,)).fetchone()
     if tuple(current) != (run.version, "active"):
         raise Restricted("Artifact contract is inactive or superseded")
+    # A reserved launch may have changed the tree even if recovery later
+    # releases its slot without an outcome. Only a definitive refusal clears
+    # that possibility. Also keep the temporary hold during session startup.
     if db.execute("""SELECT 1 FROM changes c JOIN runs r ON c.run=r.id
+                     JOIN actions a ON c.action=a.id
                      WHERE r.worktree=? AND r.id!=?
                      AND c.seq>(SELECT seq FROM changes WHERE run=? AND event='completed')
-                     AND (r.phase IN ('starting','running') OR c.event IN ('completed','failed','interrupted'))
+                     AND c.event='reserved' AND a.state!='rejected'
+                     AND (json_extract(a.intent,'$.kind')='launch' OR r.phase='starting')
                      LIMIT 1""", (run.worktree, run.run_id, run.run_id)).fetchone():
         raise Restricted("Artifact worktree has since been reused")
 

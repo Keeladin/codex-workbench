@@ -51,6 +51,9 @@ The first observed version is evidence of a failure by that version. A regressio
 | D29 | G01 | A Stop attempt occupied the run's only slot after a definitive refusal. | Retain the refused receipt. Require a new attempt and fresh supervision of the exact running turn, including after revocation. |
 | D30 | G02 | The queued intention and the irreversible reply reservation shared a lifetime. | Atomically supersede only the scoped unsent decision with a refusal. Preserve the original ID and one-shot dispatch. |
 | D31 | Ledger integrity | Storage checks accepted inconsistent dispatch states or understated reservations. | Replay each assignment and reservation against the rules in force at that point. Check scope, identity, lifetime, capacity, worktree and conversation ownership, releases, units and receipts before acting. |
+| D32 | Artifact ownership | Recovery released a later worker's slot and erased the practical effect of its worktree use. | Consult launch reservations before and after hashing. An idle observation without a verified outcome cannot return authorship to a previous worker. |
+| D33 | Decision lifetime | A queued, obsolete reply blocked the next explicit selection. | Retire the exact unreserved intent atomically. Preserve request ownership, reservations, uncertain sends and concurrent winners. |
+| D34 | Worktree eligibility | The approved Git identity could change between worker validation and transport. | Repeat Git validation on the worker and check for intervening changes at the final UI send for session creation and launch. |
 
 ## Supervision branch
 
@@ -433,3 +436,20 @@ Independent review closed D31 at `1e32bc0`. All 32 inconsistent histories were r
 Run the [internal API checks](INTERNAL_API.md#engineering-checks) alongside the fixed comparisons. Inspect intermediate controls and effects on both desktop surfaces.
 
 Two developer controls protect the desktop integration. First, reopen without loading the older turn page, inject an already used turn ID as a launch reply and compare it with a fresh ID. A premature callback used to expose success before the ledger rejected the duplicate. Both supervisors now wait for the durable receipt (`test_orchestration_receipts.py`). Second, close between queueing Stop and reserving transport. A fresh click used to collide with the queued intent. Preserve that identical unsent intent across restart, require another explicit click and leave an already reserved Stop alone (`test_orchestration_recovery.py`). These checks extend the D29 safeguards.
+
+### Phase 4.2 dispatch and ownership
+
+The first confirmed failing build is `b1df1c1`. The original 77 independent cases form a separate comparison from the 544 launch cases. Repeat them against each Git export, unpacked source and Debian runtime. Compare the effects for each named case. The corrective column records the developer retest. Closure requires independent verification.
+
+| Case | b1df1c1 | Corrective build |
+| --- | ---: | ---: |
+| D34 · worktree changes and controls | 4/8 | 8/8 |
+| D32 · producer identity and reuse | 28/36 | 36/36 |
+| D33 · edited answers | 10/12 | 12/12 |
+| D33 · changed evidence and refusals | 14/18 | 18/18 |
+| Exact Stop and capacity controls | 3/3 | 3/3 |
+| Total | 59/77 | 77/77 |
+
+- [Worktree dispatch](test_orchestration_agents.py) covers both UI waits and both Git launch steps. Include temporary locks, replaced parents and packed branches. Unchanged worktrees and unrelated branch updates must remain usable.
+- [Artifact tests](test_orchestration_artifacts.py) include reuse during hashing and an earlier immutable receipt. Check confirmed launches and lost acknowledgements across restart. Contrast them with a queued or definitively rejected launch.
+- [Worker tests](test_orchestration_api.py) and [ledger tests](test_ledger_idle.py) check the new selection, competing claims and replay. Require zero sends for an obsolete reply, one for a valid fresh choice and no release after uncertain delivery.

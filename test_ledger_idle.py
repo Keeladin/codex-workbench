@@ -191,6 +191,72 @@ class IdleRecoveryTests(unittest.TestCase):
         return Action("old", "run", caller, "reply", "revision-a", "thread", "turn",
                       str(uuid4()), 0, "accept")
 
+    def test_preflight_withholding_requires_exact_queued_identity(self):
+        for caller in ("chat", "agents"):
+            with self.subTest(caller=caller):
+                old = self._reply(caller)
+                token = old.connection
+                self.db.queue(old)
+                before = self.db.changes_since()
+                with self.assertRaises(Restricted):
+                    self.db.withhold_queued_reply(self.launch, connection=token)
+                with self.assertRaises(Restricted):
+                    self.db.withhold_queued_reply(old, connection=str(uuid4()))
+                for delta in (dict(input_ref="other"), dict(caller="wrong"), dict(turn="other"),
+                              dict(request_id="0"), dict(thread="foreign"), dict(decision="cancel")):
+                    with self.assertRaises(Conflict):
+                        self.db.withhold_queued_reply(replace(old, **delta), connection=token)
+                self.assertEqual(self.db.changes_since(), before)
+                retired = self.reopen().withhold_queued_reply(old, connection=token)
+                self.assertEqual(retired.state, "superseded")
+                self.assertEqual(self.send(old, connection=token), retired)
+                self.assertEqual(self.sent, [])
+                fresh = replace(old, action_id="new", input_ref="new")
+                self.db.queue(fresh)
+                self.assertEqual(self.db.withhold_queued_reply(old, connection=token), retired)
+                self.assertEqual(self.send(fresh, connection=token).state, "uncertain")
+                self.assertEqual(self.reopen().withhold_queued_reply(fresh, connection=token).last_event,
+                                 "dispatched")
+                self.assertEqual(self.sent, [fresh])
+
+    def test_withheld_reply_cannot_transfer_its_request_to_another_execution(self):
+        old = self._reply("chat")
+        self.db.queue(old)
+        self.db.withhold_queued_reply(old, connection=old.connection)
+        self.db.finish("run", thread="thread", turn="turn", outcome="completed")
+        self.send(self.next)
+        self.db.receipt(self.next, thread="thread", turn="newer")
+        new = replace(old, action_id="replacement", run_id="replacement", turn="newer")
+        with self.assertRaises(Conflict):
+            self.reopen().queue(new)
+        # A textual ID and the original integer ID remain independent.
+        self.send(replace(new, request_id="0"), connection=old.connection)
+        self.assertEqual(self.reopen().status("replacement").state, "uncertain")
+
+    def test_replay_rejects_fabricated_preflight_release(self):
+        for mutation in ("launch", "reserved", "dispatched"):
+            with self.subTest(mutation=mutation):
+                old = self._reply("chat")
+                if mutation == "launch":
+                    self.db.finish("run", thread="thread", turn="turn", outcome="completed")
+                    self.db.queue(self.next)
+                    action = self.next
+                else:
+                    self.send(old, connection=old.connection)
+                    action = old
+                with closing(sqlite3.connect(self.db._store.path)) as db:
+                    db.execute("UPDATE actions SET state='superseded' WHERE id=?", (action.action_id,))
+                    if mutation == "reserved":
+                        db.execute("UPDATE changes SET event='withheld' WHERE action=? AND event='dispatched'",
+                                   (action.action_id,))
+                    else:
+                        db.execute("""INSERT INTO changes(observed,objective,version,actor,event,run,action)
+                                   SELECT observed,objective,version,actor,'withheld',run,action
+                                   FROM changes WHERE action=? AND event='queued'""", (action.action_id,))
+                    db.commit()
+                with self.assertRaises(InconsistentLedger):
+                    self.reopen()
+
     def test_only_the_original_sender_can_withdraw_and_re_evaluate(self):
         for caller in ("chat", "agents"):
             for decision in ("decline", "accept"):

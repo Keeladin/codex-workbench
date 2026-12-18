@@ -5,6 +5,7 @@ preflight, send, done and failed run on that thread. Other callables must be
 safe on the worker. Never submit prompts or credentials as ledger references.
 This module has no GTK, transport or trace reader dependencies.
 """
+from contextlib import nullcontext
 from dataclasses import dataclass
 import logging
 from pathlib import Path
@@ -188,11 +189,14 @@ class OrchestrationAPI:
 
     def dispatch(self, workspace, action, *, authorise, send, done, failed,
                  capacity=None, connection=None, contract=None, run=None,
-                 preflight=None, validate=None):
+                 preflight=None, validate=None, dispatch_guard=None):
         """Queue immutable intent, recheck current evidence, reserve once and send.
 
         validate(action) may perform worker-side filesystem checks. The optional
         UI preflight(action) runs after queueing and before taking the writer lock.
+        An optional dispatch_guard() context covers both UI hops and the
+        reservation. It yields a worker check to run after UI preflight,
+        outside SQLite transactions.
         authorise(run, action, contract) is a pure worker-safe policy check under
         the lock. All three require explicit True. After commit, the UI adapter
         must recheck live authority at send(action) and return True for an attempt
@@ -201,6 +205,8 @@ class OrchestrationAPI:
         def execute(ledger):
             if type(action) is not Action or not callable(send) or not callable(authorise):
                 raise ValueError("Expected an immutable action, supervisor and adapter")
+            if action.kind == "reply" and action.connection != connection:
+                raise Restricted("The original connection is required")
             if run is not None and (type(run) is not Run or
                                     (run.run_id, run.caller) != (action.run_id, action.caller)):
                 raise Conflict("Assignment does not match action")
@@ -212,6 +218,14 @@ class OrchestrationAPI:
             with self._lock:
                 if self._closed:
                     raise NotSent("Orchestration closed")
+
+            def veto(error):
+                if action.kind == "reply":
+                    status = ledger.withhold_queued_reply(action, connection=connection)
+                    if status.state != "superseded":
+                        return status  # Another worker already reserved this reply.
+                raise error
+
             # A repeated call asks about the earlier attempt. Today's missing
             # worktree cannot turn yesterday's uncertain send into a refusal.
             if validate is not None:
@@ -228,6 +242,8 @@ class OrchestrationAPI:
                     if saved.state != "queued":
                         return saved
                 if validate(action) is not True:
+                    if saved is not None:
+                        return veto(NotSent("Execution scope changed"))
                     raise NotSent("Execution scope changed")
             if contract is not None:
                 if contract.version == 1:
@@ -239,14 +255,6 @@ class OrchestrationAPI:
             previous = ledger.queue(action)
             if previous.state != "queued":
                 return previous
-            if preflight is not None:
-                try:
-                    allowed = self._on_ui(preflight, action)
-                except DeliveryUncertain:
-                    raise NotSent("Preflight failed before dispatch") from None
-                if allowed is not True:
-                    raise NotSent("Current supervision withheld dispatch")
-
             withdrawn = False
 
             def transport(reserved):
@@ -264,8 +272,25 @@ class OrchestrationAPI:
                 if attempted is not True:
                     raise DeliveryUncertain("Adapter did not confirm an attempt")
 
-            result = ledger.dispatch(action, authorise=authorise, send=transport,
-                                     capacity=capacity, connection=connection)
+            try:
+                guard = dispatch_guard() if dispatch_guard is not None else nullcontext()
+                with guard as recheck:
+                    if preflight is not None:
+                        try:
+                            allowed = self._on_ui(preflight, action)
+                        except (NotSent, DeliveryUncertain):
+                            # This hop only inspects the UI. It never calls transport.
+                            allowed = False
+                        if allowed is not True:
+                            raise NotSent("Current supervision withheld dispatch")
+                    if recheck is not None and recheck() is not True:
+                        raise NotSent("Execution scope changed during preflight")
+                    result = ledger.dispatch(action, authorise=authorise, send=transport,
+                                             capacity=capacity, connection=connection)
+            except Restricted as denied:
+                # A worker-side policy veto rolls back reservation. The queued
+                # reply may still lose to another claimant before we retire it.
+                return veto(denied)
             if withdrawn:
                 raise NotSent("The UI withdrew the reply before transport")
             return result

@@ -5,6 +5,7 @@ responsible for the current supervision verdict on that same main loop.
 The worker owns every ledger operation. No prompt, answer, patch or body
 digest is used to reconstruct a send after restart.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import os
@@ -270,6 +271,8 @@ def rpc(owner, job, method, params, done, failed, *, request, current, policy, t
                     (limit is None or limit == agent_limit(getattr(owner, "preferences", {}))))
 
     def validate(_):
+        if job is not None and kind in STARTS and policy[0] == "workspace-write" and tree is None:
+            return False
         if tree is not None:
             worktree_model.validate_target(scope.workspace, scope.worktree, tree, policy[0] == "workspace-write")
         return Path(scope.worktree).is_dir() if kind in STARTS else True
@@ -282,7 +285,7 @@ def rpc(owner, job, method, params, done, failed, *, request, current, policy, t
         if uncertain:
             bridge.warning(error)
         elif isinstance(error, NotSent):
-            bridge.notify("Action withheld · permissions, execution or capacity changed")
+            bridge.notify("Action withheld · recheck worktree, permissions, execution and capacity")
         elif isinstance(error, Restricted):
             bridge.notify("Action withheld · check active runs, limits and execution identity")
         else:
@@ -372,9 +375,20 @@ def rpc(owner, job, method, params, done, failed, *, request, current, policy, t
                 abandon()  # No callback can use a late session to submit a prompt.
             failed(reason)
 
+        unchanged = None
+
+        @contextmanager
+        def guard():
+            nonlocal unchanged
+            with worktree_model.watch_target(scope.workspace, tree) as check:
+                unchanged = check
+                yield lambda: validate(action) and check()
+
         def send(a):
             nonlocal submitted
             if not eligible(a):
+                return False
+            if tree is not None and (unchanged is None or not unchanged()):
                 return False
             submitted = True
             _transport(request, method, params, success, failure, issued)
@@ -387,6 +401,7 @@ def rpc(owner, job, method, params, done, failed, *, request, current, policy, t
         bridge.api.dispatch(scope.workspace, action, run=assignment, contract=contract,
                             authorise=_authorizer(scope, policy, assignment),
                             validate=validate, preflight=eligible, capacity=limit,
+                            dispatch_guard=guard if tree is not None else None,
                             send=send, done=recorded, failed=unavailable)
 
     if kind in STARTS:

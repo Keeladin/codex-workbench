@@ -283,3 +283,132 @@ class AgentDispatchTests(unittest.TestCase):
             self.pool.answer_questions(77, card.values(), card=card)
             self.assertTrue(submit.call_args.args[-1]())
         self.owner.rpc.respond.assert_called_once_with(77, {"answers": {"field": {"answers": ["second"]}}})
+
+
+class WorktreeDispatchTests(unittest.TestCase):
+    """D34. Hold a UI callback while Git changes the reviewed target."""
+
+    def exercise(self, method, hop, change):
+        from queue import Queue
+        import subprocess
+        from threading import get_ident
+        import desktop_orchestration
+        import worktree_model
+        from workflow_model import record
+        with patch.object(sys, "path", [str(Path(__file__).parent / "packaging"), *sys.path]):
+            import check_recovery
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            project, path = root / "project", root / "checkouts" / "worktree"
+            path.parent.mkdir()
+            project.mkdir()
+
+            def git(cwd, *args):
+                subprocess.run(["git", "-C", str(cwd), "-c", "user.name=Test",
+                                "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false",
+                                "-c", "core.hooksPath=/dev/null", *args], check=True)
+
+            git(project, "init", "-q", "-b", "main")
+            git(project, "commit", "-qm", "Fixture", "--allow-empty")
+            git(project, "worktree", "add", "-q", "-b", "review", str(path))
+            if hop == 2 and change == "commit":
+                git(project, "pack-refs", "--all")
+            tree = worktree_model.validate_target(project, str(path), writable=True)
+            owner, _ = check_recovery.setup(project, True, False)
+            owner.preferences = {"agent_limit": 2}
+            owner.rpc.request.side_effect = [41, 42]
+            task = record(title="Review", notes="", thread="", status="To do")
+            self.assertTrue(owner.workflow.mutate(lambda b: b["tasks"].append(task)))
+            pool = owner.agents
+            ui, worker_ids = Queue(), set()
+            bridge = owner.orchestration = desktop_orchestration.DesktopOrchestration(
+                root / "state", ui.put, owner.set_status)
+            validate = worktree_model.validate_target
+            veto = change not in ("", "unrelated")
+
+            def validate_off_ui(*args, **kwargs):
+                worker_ids.add(get_ident())
+                return validate(*args, **kwargs)
+
+            def change_target():
+                if change in ("lock", "lock-unlock"):
+                    git(project, "worktree", "lock", str(path))
+                    if change == "lock-unlock":
+                        git(project, "worktree", "unlock", str(path))
+                elif change == "unrelated":
+                    git(project, "branch", "other")
+                elif change == "move-parent":
+                    # The approved directory's own inode stays in place under
+                    # its original parent, but its absolute path is now wrong.
+                    path.parent.rename(root / "moved")
+                    path.mkdir(parents=True)
+                elif change == "detach":
+                    git(path, "switch", "-q", "--detach")
+                elif change == "commit":
+                    git(path, "commit", "-qm", "Moved", "--allow-empty")
+                if veto and change != "lock-unlock":
+                    with self.assertRaises(ValueError):
+                        validate(project, str(path), tree, writable=True)
+                else:
+                    self.assertEqual(validate(project, str(path), tree, writable=True), tree)
+
+            def drain(until, pause=False):
+                # The worker posts two UI invocations per dispatch, first for
+                # preflight and then for transport after durable reservation.
+                seen = 0
+                while not until():
+                    callback = ui.get(timeout=5)
+                    if pause and callback.__name__ == "invoke":
+                        seen += 1
+                        if seen == hop:
+                            change_target()
+                    callback()
+                if pause:
+                    self.assertGreaterEqual(seen, hop)
+
+            try:
+                with (patch("agent_pool_ui.GLib.idle_add", new=ui.put),
+                      patch.object(worktree_model, "validate_target", new=validate_off_ui)):
+                    pool.launch(str(project), tree, "Review", "Reviewer", "workspace-write",
+                                "on-request", task, "Synthetic", {})
+                    job = pool.selected()
+                    request = owner.rpc.request
+                    drain(lambda: request.called or not job.active, method == "thread/start")
+                    if request.called:
+                        check_recovery.deliver(owner, dict(id=41, result=dict(
+                            thread=dict(id="second", cwd=tree.path, status=dict(type="idle")),
+                            sandbox=dict(type="workspaceWrite", networkAccess=False, writableRoots=[tree.path]),
+                            approvalPolicy="on-request", approvalsReviewer="user")))
+                        drain(lambda: request.call_count > 1 or not job.active, method == "turn/start")
+                    if request.call_count > 1:
+                        check_recovery.deliver(owner, dict(id=42, result=dict(threadId="second",
+                            turn=dict(id="u", status="inProgress", items=[]))))
+                        drain(lambda: job.assignment_verified or not job.active)
+                    saved = []
+                    bridge.api.list_runs(str(project), done=saved.append, failed=saved.append)
+                    drain(lambda: saved)
+                methods = [args.args[0] for args in request.call_args_list]
+                self.assertTrue(worker_ids)
+                self.assertNotIn(get_ident(), worker_ids)
+                execution, = saved[0]
+                if veto:
+                    self.assertEqual(methods, [] if method == "thread/start" else ["thread/start"])
+                    self.assertIn(execution.phase, ("created", "retired", "rejected"))
+                    self.assertFalse(job.active)
+                    self.assertEqual(owner.workflow.store.load()["tasks"], [task])
+                else:
+                    self.assertEqual(methods, ["thread/start", "turn/start"])
+                    self.assertEqual(request.call_args.args[1]["sandboxPolicy"]["type"], "workspaceWrite")
+                    self.assertEqual((execution.phase, execution.thread, execution.turn), ("running", "second", "u"))
+            finally:
+                bridge.close()
+                bridge.api.close(wait=True)
+
+    def test_worktree_changes_during_writable_launch(self):
+        for method in ("thread/start", "turn/start"):
+            for hop in (1, 2):
+                extra = ("unrelated", "move-parent") if hop == 2 else ()
+                for change in ("", "lock", "lock-unlock", "detach", "commit", *extra):
+                    with self.subTest(method=method, hop=hop, change=change):
+                        self.exercise(method, hop, change)

@@ -101,6 +101,70 @@ class ArtifactTests(unittest.TestCase):
             register_artifact(self.db, current, "stale", self.file.name)
         self.assertEqual(inspect_artifact(self.db, self.producer, "binary"), original)
 
+    def later_action(self, name, kind="launch", *, tree=None):
+        run = Run(name, "build", 1, "assignment-" + name, "agents", str(tree or self.repo), "other")
+        self.db.create_run(run)
+        action = Action("start-" + name, name, run.caller, kind, "ref",
+                        name if kind == "launch" else "")
+        self.db.queue(action)
+        return action
+
+    def release_as_idle(self, name):
+        claim = self.db.expected_claim(name)
+        result = self.db.observe_idle(name, thread=claim.thread, expected=claim,
+                                      verify_idle=lambda e: e == claim)
+        self.assertEqual(result.phase, "idle-unattributed")
+
+    def test_lost_launch_receipt_cannot_restore_an_older_producer(self):
+        original = self.register()
+        later = self.later_action("second")
+        self.db.dispatch(later, authorise=lambda *_: True,
+                         send=lambda _: self.file.write_bytes(b"second output"))
+        self.release_as_idle("second")
+        for ledger in (self.db, self.reopen()):
+            with patch.object(receipts, "_digest", wraps=receipts._digest) as digest, self.assertRaises(Restricted):
+                register_artifact(ledger, self.producer, "new", self.file.name)
+            digest.assert_not_called()
+            self.assertEqual(inspect_artifact(ledger, self.producer, "binary"), original)
+            with self.assertRaises(KeyError):
+                inspect_artifact(ledger, self.producer, "new")
+        self.assertEqual(self.db.status(later.action_id).state, "uncertain")
+
+    def test_confirmed_launch_then_idle_during_hash_blocks_publication(self):
+        # Identical bytes and file metadata cannot establish uninterrupted ownership.
+        digest = receipts._digest
+
+        def race(path):
+            result = digest(path)
+            self.run_task("later", caller="agents", outcome=None)
+            self.release_as_idle("later")
+            return result
+
+        with patch.object(receipts, "_digest", race), self.assertRaises(Restricted):
+            self.register()
+        with self.assertRaises(KeyError):
+            inspect_artifact(self.reopen(), self.producer, "binary")
+        # A new completed producer is eligible even though earlier work was unattributed.
+        latest = self.run_task("latest")
+        saved = register_artifact(self.db, latest, "binary", self.file.name)
+        self.assertEqual(saved.run_id, "latest")
+
+    def test_registration_survives_unused_sessions_refusals_and_unrelated_work(self):
+        creation = self.later_action("empty", "create_session")
+        self.db.dispatch(creation, authorise=lambda *_: True, send=lambda _: None)
+        self.db.receipt(creation, thread="empty", turn="")
+        self.release_as_idle("empty")
+        rejected = self.later_action("refused")
+        self.db.dispatch(rejected, authorise=lambda *_: True, send=lambda a: self.db.reject(a))
+        self.assertEqual(self.db.status(rejected.action_id).state, "rejected")
+        other = self.root / "other"
+        other.mkdir()
+        separate = self.later_action("different", tree=other)
+        self.db.dispatch(separate, authorise=lambda *_: True, send=lambda _: None)
+        self.release_as_idle("different")
+        self.later_action("queued")
+        self.assertEqual(self.register().sha256, self.sha)
+
     def test_only_regular_in_tree_outputs(self):
         (self.repo / "sym").symlink_to(self.file)
         (self.repo / "sub").symlink_to(self.repo)

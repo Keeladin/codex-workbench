@@ -42,7 +42,7 @@ def can_supersede(old, new):
 
 _TRANSITIONS = {
     None: ("queued", "observed"),
-    "queued": ("reserved", "superseded", "observed"),
+    "queued": ("reserved", "superseded", "withheld", "observed"),
     "reserved": ("dispatched", "uncertain", "confirmed", "rejected", "withdrawn"),
     "dispatched": ("confirmed", "rejected"),
     "uncertain": ("confirmed", "rejected"),
@@ -112,6 +112,7 @@ def _verify(db, action_type):
     versions, modes = admission.versions, admission.modes
     phases, states, claims = {}, {}, {}
     stop_inputs = set()
+    reply_owners = {}
     replacement = None
     for index, change in enumerate(db.execute("SELECT * FROM changes ORDER BY seq"), 1):
         oid, version = change["objective"], change["version"]
@@ -167,12 +168,14 @@ def _verify(db, action_type):
         if event == "queued":
             admission.require_current(contract, change["observed"], action.kind)
             _check(key not in claims)
+            if action.kind == "reply":
+                _check(reply_owners.setdefault(key, rid) == rid)
             if action.kind == "stop":
                 _check((rid, action.input_ref) not in stop_inputs)
                 stop_inputs.add((rid, action.input_ref))
             claims[key] = aid
         _check(claims[key] == aid)
-        if event in ("superseded", "withdrawn"):
+        if event in ("superseded", "withheld", "withdrawn"):
             _check(action.kind == "reply")
             if event == "superseded":
                 replacement = action
@@ -201,7 +204,8 @@ def _verify(db, action_type):
     for rid, run in runs.items():
         _check((run["phase"], run["thread"], run["turn"]) == phases[rid])
     for aid, (action, row) in actions.items():
-        state = {"withdrawn": "superseded", "observed": "confirmed"}.get(states[aid], states[aid])
+        state = {"withheld": "superseded", "withdrawn": "superseded",
+                 "observed": "confirmed"}.get(states[aid], states[aid])
         held = state not in ("queued", "superseded")
         _check(row["state"] == state and row["units"] == (action.units if held else 0))
         if state not in ("confirmed", "rejected"):

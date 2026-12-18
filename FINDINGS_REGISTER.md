@@ -31,6 +31,11 @@ This is the original intake for each issue. Use `list` for the current dispositi
 | D29 | Phase 4.1 | G01 | A definitive refusal prevented a fresh Stop on the same running turn | High · hold |
 | D30 | Phase 4.1 | G02 | A queued approval prevented a replacement refusal before dispatch | Medium · exploratory |
 | D31 | Phase 4.1 | Ledger integrity | Contradictory rows permitted duplicate steering, excess reservations or impossible assignment histories | High · failed acceptance |
+| D32 | Phase 4.2 | Artifact ownership | A completed assignment could register a later worker's output after idle recovery | High · failed acceptance |
+| D33 | Phase 4.2 | Decision lifetime | A reply vetoed before reservation could block an explicit correction or refusal | Medium · failed acceptance |
+| D34 | Phase 4.2 | Worktree eligibility | A queued writable launch could reach transport after the worktree became locked or detached | High · failed acceptance |
+
+The [Phase 4.2 comparison](RECOVERY_GUARANTEES.md#phase-42-dispatch-and-ownership) covers the three findings on the same engineering builds. Keep independent verification separate from developer retesting.
 
 The [Phase 4.1 correction matrix](RECOVERY_GUARANTEES.md#phase-41-action-lifetime-and-record-consistency) distinguishes the new ledger cases from established desktop behaviour. Independent review of `2cd1756` closed D29 and D30 and reopened D31. The [historical admission checks](RECOVERY_GUARANTEES.md#phase-41-historical-admission) cover the remaining failures. Independent review of `1e32bc0` closed D31. The owner accepted [Phase 4.1](ORCHESTRATION.md#phase-41-acceptance). Preserve D29–D31 during [desktop integration](INTERNAL_API.md).
 

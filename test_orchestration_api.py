@@ -196,6 +196,95 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(self.call("dispatch", answer, **options).state, "superseded")
         self.assertEqual(self.sent, [self.launch, refusal])
 
+    def test_preflight_veto_requires_fresh_selection_and_allows_same_choice(self):
+        self.running()
+        expected = [self.launch]
+        for ident, choice in enumerate(("answer", "decline", "cancel", "accept", "skip", "deny")):
+            with self.subTest(choice=choice):
+                token = str(uuid4())
+                old = Action(f"old-{ident}", "r", "chat", "reply", "old",
+                             "thread", "turn", token, ident, choice)
+                fresh = replace(old, action_id=f"new-{ident}", input_ref="current")
+                options = dict(authorise=lambda *_: True, connection=token, send=self.send)
+                self.assertIsInstance(self.call("dispatch", old, preflight=lambda _: False,
+                                                **options), NotSent)
+                self.reopen()
+                self.assertEqual(self.call("reconcile", old).state, "superseded")
+                self.assertEqual(self.call("dispatch", old, **options).state, "superseded")
+                self.assertEqual([r["event"] for r in self.call("changes_since")
+                                  if r["action"] == old.action_id], ["queued", "withheld"])
+                self.assertEqual(self.sent, expected)
+                self.assertEqual(self.call("dispatch", fresh, preflight=lambda _: True,
+                                           **options).state, "uncertain")
+                self.assertEqual(self.call("dispatch", fresh, **options).state, "uncertain")
+                expected.append(fresh)
+                self.assertEqual(self.sent, expected)
+
+    def test_worker_policy_veto_retires_only_the_unreserved_reply(self):
+        self.running()
+        token = str(uuid4())
+        old = Action("cancel", "r", "chat", "reply", "old", "thread", "turn", token, 1, "cancel")
+        fresh = replace(old, action_id="fresh", input_ref="current")
+        visited = []
+        def check(_):
+            visited.append("preflight")
+            return True
+        def deny(*_):
+            visited.append("authorise")
+            return False
+        opts = dict(preflight=check, send=self.send, connection=token)
+        self.assertIsInstance(self.call("dispatch", old, authorise=deny, **opts), Restricted)
+        self.assertEqual(visited, ["preflight", "authorise"])
+        self.assertEqual(self.sent, [self.launch])
+        self.reopen()
+        self.assertEqual(self.call("reconcile", old).state, "superseded")
+        self.assertEqual(self.call("dispatch", fresh, authorise=lambda *_: True,
+                                   **opts).last_event, "dispatched")
+        self.assertEqual(self.call("dispatch", fresh, authorise=deny,
+                                   **opts).last_event, "dispatched")
+        self.assertEqual(visited, ["preflight", "authorise", "preflight"])
+        self.assertEqual(self.sent, [self.launch, fresh])
+
+    def test_preflight_timeout_and_exception_release_only_the_queued_reply(self):
+        self.running()
+        token = str(uuid4())
+        old = Action("answer", "r", "chat", "reply", "old", "thread", "turn", token, 1, "answer")
+        options = dict(authorise=lambda *_: True, connection=token, send=self.send)
+        with patch("orchestration_api._UI_TIMEOUT", 0.05):
+            self.assertTrue(self.enqueue("dispatch", old, preflight=lambda _: True, **options))
+            late = self.ui.get(timeout=5)
+            self.assertIsInstance(self.wait(), NotSent)
+        def invalid(_):
+            raise ValueError("The question card was destroyed")
+        retry = replace(old, action_id="retry", input_ref="other")
+        self.assertIsInstance(self.call("dispatch", retry, preflight=invalid, **options), NotSent)
+        self.assertEqual(self.sent, [self.launch])
+        fresh = replace(old, action_id="fresh", input_ref="current")
+        self.assertEqual(self.call("dispatch", fresh, **options).state, "uncertain")
+        self.assertFalse(late())
+        self.assertEqual(self.sent, [self.launch, fresh])
+
+    def test_competing_reservation_wins_before_the_preflight_veto(self):
+        self.running()
+        other = self.open()
+        connection = str(uuid4())
+        action = Action("decline", "r", "chat", "reply", "old", "thread", "turn",
+                        connection, 1, "decline")
+        options = dict(authorise=lambda *_: True, connection=connection, send=self.send)
+        self.assertTrue(self.enqueue("dispatch", action, preflight=lambda _: False, **options))
+        veto = self.ui.get(timeout=5)
+        self.assertTrue(self.enqueue("dispatch", action, api=other, **options))
+        attempt = self.ui.get(timeout=5)  # The other worker has committed its reservation.
+        self.assertFalse(veto())
+        self.assertEqual(self.wait().last_event, "reserved")
+        self.assertEqual(self.sent, [self.launch])
+        self.assertFalse(attempt())
+        self.assertEqual(self.wait().last_event, "dispatched")
+        self.reopen()
+        self.assertIsInstance(self.call("dispatch", replace(action, action_id="late"),
+                                        **options), Conflict)
+        self.assertEqual(self.sent, [self.launch, action])
+
     def test_unsent_reply_after_reservation_can_yield_to_refusal(self):
         self.running()
         connection = str(uuid4())

@@ -24,9 +24,13 @@ A manual launch creates a single-assignment objective with the selected permissi
 
 1. Capture the caller, workspace, transport generation and assignment. Validate the worktree off the GTK thread. Recheck the selected draft, policy, scope and capacity in the UI.
 2. Under the SQLite writer lock, validate historical admission, authorise the immutable intent and reserve its effect. Commit before invoking transport. GTK never waits on this transaction.
-3. Immediately before sending, check the live evidence again. A proven unsent reply can yield to refusal. Ambiguous delivery blocks automatic repetition. A local write alone never proves remote success.
+3. Immediately before sending, check the live evidence again. A vetoed, unsent reply can yield to a fresh explicit answer or refusal. Ambiguous delivery blocks automatic repetition. A local write alone never proves remote success.
 4. Validate session and turn receipts before exposing launch ownership. Preserve drafts and restrict interaction on conflict. A rejected Stop requires fresh verification before a new exact Stop. When a crash leaves a queued Stop without a reservation, a new explicit click may reclaim only that same verified target. A reserved or uncertain interrupt remains protected from repetition.
 5. Read back an eligible checkpoint from the workflow store. The durable observation identifies the original task, execution and stored entry. Missing evidence stays unresolved. Reconciliation cannot manufacture a handover.
+
+For a selected Agent worktree, the worker arms a short-lived Linux inotify watch before UI preflight. It rechecks the registered path, repository, branch, commit and eligibility after that preflight. GTK checks the accumulated changes immediately before transport using a nonblocking read. This covers both session creation and prompt submission. Changed path bindings, lost watches, overflow or unavailable monitoring withhold the launch. Refresh and review the worktree before trying again. This guard assumes local filesystem notifications. It cannot police changes after the send or observe writes made remotely on another host.
+
+An artifact requires the latest eligible producer. Check the durable worktree history on both sides of hashing. An intervening launch reservation blocks an earlier assignment from registering new bytes even after idle recovery, unless that launch was definitively rejected. Existing receipts keep their original identity.
 
 Pre-existing or independently started turns lack a local launch receipt. For those turns the existing supervisor verifies each permitted control without creating a fictitious assignment. Automatic protocol refusals still use the Phase 3 one-shot request policy. Native inline review has its own event identity and remains under the original review controller. The legacy controller harness explicitly disables the asynchronous adapter. Run the separate native API exercise to verify the shipped path.
 
