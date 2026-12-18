@@ -29,6 +29,8 @@ DOCS+=("ROADMAP.md",)
 ASSETS=("assets/codex-workbench.svg",)
 TESTS=("smoke_ui.py","test_agents_worktrees.py","test_app_server_lifecycle.py","test_core.py","test_preferences_diagnostics.py","test_security_stability.py","test_workflow.py","test_distribution.py","test_supervision_sequences.py","test_supervision.py","test_transition_replay.py","test_execution_flow.py","test_launch_consistency.py","test_launch_boundaries.py","test_evidence_retention.py","test_file_revisions.py")
 PACKAGING=("AGENTS.md","SUPERVISION.md","FINDINGS_REGISTER.md","packaging/findings.py","install_launcher.py","packaging/build_release.py","packaging/compare_releases.py","packaging/compare_agent_recovery.py","packaging/check_recovery.py","packaging/check_approvals.py","packaging/check_request_replay.py","packaging/codex-workbench","packaging/codex-workbench.desktop","packaging/maintainer.txt","packaging/metainfo.xml")
+# Ship the owner contract template with both the application and the source.
+DOCS+=("ORCHESTRATION.md",)
 SOURCE=tuple(sorted(MODULES+DOCS+ASSETS+TESTS+PACKAGING+(".gitignore",)))
 DEPENDS=("python3 (>= 3.12), python3-gi, gir1.2-gtk-4.0 (>= 4.22), "
          "gir1.2-adw-1 (>= 1.9), gir1.2-vte-3.91, python3-markdown-it, python3-pygments, git")

@@ -4,6 +4,8 @@ Consult the [official roadmap](ROADMAP.md) when planning a phase or proposing a 
 
 For any review or fix, read [the findings register](FINDINGS_REGISTER.md), [release criteria](RELEASE_ACCEPTANCE.md) and [recovery guarantees](RECOVERY_GUARANTEES.md). Run `/usr/bin/python3 -B packaging/findings.py list` in the primary checkout. Match related findings and shared rules before changing code. Check the affected paths in both supervisors.
 
+For Phase 4 and later, consult the [orchestration design](ORCHESTRATION.md). Tie each assignment to the owner's versioned objective, criteria and limits. Keep unsuccessful approaches and remaining budgets across handovers. Verify cycle prevention and equivalent UI and API effects before advancing.
+
 ## Independent reviewer
 
 - Pin the exact candidate commit and package checksums. Test a disposable copy. Report required checks separately from exploratory testing, including failed and unavailable checks.
