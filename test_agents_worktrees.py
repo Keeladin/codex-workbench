@@ -133,6 +133,56 @@ class AgentTests(unittest.TestCase):
         legacy=dict(item,untracked_turn=False);legacy.pop("assignment_turn")
         self.assertEqual(AgentJob(legacy).data["assignment_turn"],"")
 
+    def test_lifecycle_fallback_requires_fresh_consistent_headers(self):
+        from unittest.mock import patch
+        from agent_pool_model import inspect_execution_history,reconcile_agent
+        row=dict(id="T",status="interrupted",itemsView="notLoaded",items=[])
+        header=dict(data=[row],threadId="thread")
+        variants=[
+            ("same",header,"terminal"),
+            ("foreign",dict(header,threadId="another"),"history"),
+            ("invalid",dict(data=[dict(row,items=[{}])]),"history"),
+            ("duplicate",dict(data=[row,row]),"history"),
+            ("cursor",dict(header,nextCursor="new"),"retry"),
+            ("changed",dict(data=[dict(row,id="different")]),"retry"),
+            ("running",dict(data=[dict(row,status="inProgress")]),"retry"),
+            ("expired",header,"limit"),
+            ("cancelled",header,None),
+            ("foreign-item",header,"history"),
+            ("no-header",header,"rpc"),
+        ]
+        for label,reply,expected in variants:
+            with self.subTest(label=label),patch("agent_pool_model.time.monotonic") as clock:
+                clock.return_value=0
+                callbacks=[];outcomes=[];current=True
+                def classify(history):
+                    self.assertTrue(history.details_unavailable)
+                    return reconcile_agent("idle",history.turns,history.cursor,[],0,"T",["T"])
+                def commit(state,turn,history):
+                    self.assertEqual(turn,row)
+                    outcomes.append(state)
+                inspect_execution_history("thread",lambda *a:callbacks.append(a),lambda:current,
+                    classify,commit,lambda:outcomes.append("retry"),outcomes.append,lambda _:None)
+                method,params,got,error=callbacks.pop()
+                self.assertEqual((method,params["threadId"]),("thread/turns/list","thread"))
+                if label=="no-header":error("rpc")
+                else:
+                    got(header)
+                    method,params,got,error=callbacks.pop()
+                    self.assertEqual((method,params["turnId"]),("thread/items/list","T"))
+                    if label=="foreign-item":got({"threadId":"foreign","data":[]})
+                    else:
+                        clock.return_value=45
+                        error("timeout")
+                        self.assertEqual(outcomes,[])
+                        method,params,got,_=callbacks.pop()
+                        self.assertEqual((method,params["itemsView"]),("thread/turns/list","notLoaded"))
+                        current=label!="cancelled"
+                        clock.return_value=81 if label=="expired" else 46
+                        got(reply)
+                self.assertEqual(outcomes,[expected] if expected else [])
+                self.assertEqual(callbacks,[])
+
     def test_paginated_recheck_boundary_and_bounded_history(self):
         from agent_pool_model import RecheckHistory,reconcile_agent,RECHECK_PAGE_SIZE,RECHECK_MAX_PAGES
         original={"id":"old","status":"interrupted"}

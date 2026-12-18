@@ -1117,6 +1117,22 @@ class SessionControllerTests(unittest.TestCase):
         c.begin_operation("reconcile","thread");c.disconnected()
         self.assertEqual(c.thread_id,"thread");self.assertTrue(c.busy)
 
+    def test_writer_conflicts_are_exact_and_scoped(self):
+        from session_controller import SessionController,writer_resume_error
+        target="12345678-1234-7000-8000-123456789abc"
+        message=f"thread {target} already has an active writer"
+        self.assertTrue(writer_resume_error(message,target))
+        self.assertTrue(writer_resume_error("thread/resume: "+message,target))
+        for other in (message+".",message+" for a different thread",message.replace(target,target[:-1]+"d"),
+                      "thread already has an active writer",None):
+            self.assertFalse(writer_resume_error(other,target))
+        self.assertFalse(writer_resume_error("thread x already has an active writer","x"))
+        session=SessionController()
+        for reset in (lambda:session.select(None),lambda:session.begin_operation("start"),session.disconnected):
+            session.writer_target=target
+            reset()
+            self.assertIsNone(session.writer_target)
+
     def test_archive_detection_only_matches_the_requested_thread(self):
         from session_controller import archived_resume_error
         self.assertTrue(archived_resume_error("Thread is archived","A"))

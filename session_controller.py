@@ -1,6 +1,7 @@
 """Pure state and draft isolation for the Codex app-server session lifecycle."""
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import UUID
 
 from execution_evidence import ExecutionEvidence, TERMINAL, validate_turns
 
@@ -45,6 +46,15 @@ def new_runtime_activity(previous,status,already_active,initial=False):
             (previous in ("idle","systemError") or (previous!="active" and not already_active)))
 
 
+def writer_resume_error(message,thread_id):
+    """Only a writer conflict for the exact requested conversation is retryable."""
+    if not isinstance(thread_id,str) or not isinstance(message,str):return False
+    try:canonical=str(UUID(thread_id))
+    except ValueError:return False
+    return (canonical==thread_id.lower() and
+            message.strip().removeprefix("thread/resume: ")==f"thread {thread_id} already has an active writer")
+
+
 def archived_resume_error(message,thread_id):
     """Accept the CLI's exact resume error, including older unqualified variants."""
     description=str(message).removeprefix("thread/resume: ").strip().lower()
@@ -63,6 +73,7 @@ class PendingRequest:
     on_error: object = None
     timeout: int = 0
     context: object = None
+    resume_target: str | None = None
 
 class SessionController:
     def __init__(self):
@@ -73,6 +84,7 @@ class SessionController:
         self.operation = None
         self.target = None
         self.generation = 0
+        self.writer_target = None
         self.evidence = ExecutionEvidence(None)
         self.awaiting_history = set()
         self.runtime_epoch = 0
@@ -133,6 +145,7 @@ class SessionController:
         self.active_hint = False
         self.operation = self.target = None
         self.generation += 1
+        self.writer_target = None
         self.evidence = ExecutionEvidence(thread_id)
         self.awaiting_history.clear()
         self.pending_turns.clear()
@@ -186,6 +199,7 @@ class SessionController:
             self.replacement_required=state=="replacement"
 
     def begin_operation(self, operation, target=None):
+        self.writer_target = None
         self.operation, self.target = operation, target
 
     def end_operation(self):
@@ -198,6 +212,7 @@ class SessionController:
         self.turn_id = None
         self.phase = "starting"
         self.assignment_turn = self.provisional_turn = None
+        self.writer_target = None
         self.required_policy = None
         self.bound_policy = None
         self.runtime_status = "unknown"
@@ -456,6 +471,7 @@ class SessionController:
         return self.phase=="archived" and self.recovery_was_idle and not self.turn_id and not self.active_hint
 
     def disconnected(self):
+        self.writer_target = None
         interrupt=self.evidence.interrupt
         self.evidence.interrupt=None
         if interrupt and interrupt.completion:

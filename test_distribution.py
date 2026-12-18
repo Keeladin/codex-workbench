@@ -64,6 +64,7 @@ class DistributionTests(unittest.TestCase):
             members=archive.getmembers()
             self.assertTrue(all(m.isfile() and m.uid==0 and m.gid==0 for m in members))
             names={m.name.split("/",1)[1] for m in members};self.assertEqual(names,set(builder.SOURCE))
+            self.assertTrue({"RECOVERY_GUARANTEES.md","packaging/compare_releases.py"}<=names)
             self.assertTrue(all("__pycache__" not in name and not name.endswith(".key") and ".git/" not in name for name in names))
     def test_launcher_without_display_or_state(self):
         home=self.root/"fresh-home";home.mkdir()

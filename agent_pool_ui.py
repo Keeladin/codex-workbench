@@ -8,10 +8,10 @@ import threading
 import uuid
 from gi.repository import Adw,Gtk,GLib
 from inspector_views import column,row,label,action,scrolled,clear_list,expanded_preview
-from agent_pool_model import (AgentJob,AgentStore,ACTIVE,ROLES,MAX_AGENTS,new_agent,verify_thread,
+from agent_pool_model import (AgentJob,AgentStore,ACTIVE,ROLES,MAX_AGENTS,RECHECK_PAGE_SIZE,new_agent,verify_thread,
                               disconnected_status,restore_failed_delegation,reconcile_agent,
-                              inspect_turn_history,terminal_conflict)
-from agent_activity import TurnActivity
+                              inspect_execution_history,terminal_conflict)
+from agent_activity import abbreviated,TurnActivity
 from agent_snapshot import snapshot_workspace,compare_snapshots,format_comparison
 from session_controller import TERMINAL,archived_resume_error,execution_identity
 from qol_ui import accessible
@@ -134,6 +134,7 @@ class AgentPool(Gtk.Box):
                 title=label(d["name"]+" · "+d["role"]);title.set_ellipsize(3);body.append(title)
                 subtitle=d["status"].capitalize()+" · "+(d["branch"] or Path(d["cwd"]).name)
                 if job.requests:subtitle+=f" · {len(job.requests)} request(s)"
+                if job.checkpoint_pending:subtitle+=" · checkpoint pending"
                 short=label(subtitle,True);short.set_ellipsize(3);body.append(short)
                 item.set_child(body);self.list.append(item)
                 if d["id"]==self.chosen:selection=item
@@ -156,12 +157,13 @@ class AgentPool(Gtk.Box):
         self.buttons["remove"].set_sensitive(bool(job and not job.active and not job.reconciling and not self.working and job.data["id"] not in self.finalizing))
         archived=bool(job and job.data.get("archived"))
         tip="Restore and Recheck archived agent…" if archived else "Reconcile selected unverified session"
+        if job and job.checkpoint_pending:tip="Retry checkpoint from verified activity"
         button=self.buttons["recheck"]
         button.set_icon_name("edit-undo-symbolic" if archived else "view-refresh-symbolic")
         button.set_tooltip_text(tip);accessible(button,tip)
         missing_file=job and any(r["method"]==FILE_APPROVAL and not job.file_previews.available(r["params"])
                                  for r in job.requests.values())
-        self.buttons["recheck"].set_sensitive(bool(job and (job.needs_recheck or missing_file) and job.data["thread"] and self.connected() and not job.reconciling and not job.launch_pending and not job.evidence.interrupt))
+        self.buttons["recheck"].set_sensitive(bool(job and (job.needs_recheck or job.checkpoint_pending or missing_file) and not job.checkpoint_read and job.data["thread"] and self.connected() and not job.reconciling and not job.launch_pending and not job.evidence.interrupt))
         running=bool(job and job.assignment_verified and self.connected())
         self.buttons["steer"].set_sensitive(running and not job.steering and not job.requests if job else False)
         self.buttons["stop"].set_sensitive(bool(job and self.connected() and job.execution.can_stop))
@@ -176,12 +178,17 @@ class AgentPool(Gtk.Box):
                 counts=a.command_counts()
                 text+=f"\nPlan {done}/{len(a.plan)} · {counts[0]} commands · {len(a.reported_paths(True))} reported paths"
                 current=next((step for step,status in a.plan if status=="inProgress"),None)
-                if current:text+="\nNow: "+current[:160]
+                if current:text+="\nNow: "+abbreviated(current,160)
+                if a.summary_partial:text+="\nPartial activity · some details may be missing."
+                if a.plan_truncated:text+="\nPlan truncated."
             if job.tokens is not None:text+=f"\nThread tokens: {job.tokens:,}"
             if d.get("archived"):
                 text+="\nArchived · choose Restore and Recheck to recover this agent."
             elif job.needs_recheck:
                 text+="\nExact turn verified · Stop only." if job.live and not job.unresolved and not job.reconciling else "\nRecheck before starting or changing repositories."
+            if job.checkpoint_pending:
+                text+="\nReading checkpoint activity…" if job.checkpoint_read else "\nCheckpoint incomplete · use Recheck to retry."
+            elif d.get("activity_incomplete"):text+="\nActivity incomplete."
             if d.get("outcome_conflict"):text+="\nConflicting outcomes · automatic checkpoint withheld."
             if d.get("pending_overflow"):text+="\nExcess unresolved turn identities; inspect the runtime before any further work."
             self.detail.set_text(text)
@@ -419,6 +426,13 @@ class AgentPool(Gtk.Box):
                     job.policy_verified=False
                     self.changed(True)
                     return
+                if job.data.get("activity_incomplete"):
+                    # Only lifecycle evidence was verified. An idle worktree
+                    # can be reused without attributing an empty activity log.
+                    job.activity.checkpoint_details_pending=True
+                    self.changed(True)
+                    if job.checkpoint_pending:self.say("Agent stopped · checkpoint incomplete. Use Recheck to retry.")
+                    return
                 self.finalizing.add(job.data["id"])
                 self.changed(True);self.task_checkpoint(job,turn)
                 self.final_snapshot(job,turn)
@@ -473,9 +487,12 @@ class AgentPool(Gtk.Box):
                 if not existing:return False
                 if existing["text"]==entry["text"]:return False
                 existing["text"]=entry["text"];existing["workspace"]=entry["workspace"];return True
-            if local:wf.mutate(change)
-            elif change(board):store.save(board)
-        except Exception:self.say("Could not save delegated task checkpoint; review the agent session.")
+            if not refresh and any((c["task"],c["thread"],c["turn"])==(entry["task"],entry["thread"],entry["turn"])
+                                   for c in board["checkpoints"]):return True
+            if local:return wf.mutate(change)
+            if change(board):store.save(board);return True
+        except Exception:self.say("Could not save delegated task checkpoint. Review the agent session.")
+        return False
 
     def message(self,m,*,replayed=False):
         if "id" in m and "method" not in m and m["id"] in self.pending:
@@ -619,7 +636,7 @@ class AgentPool(Gtk.Box):
         # A decision first seen during an unsuccessful check stays in memory
         # only for the original assignment. Never show it until verified.
         d=job.data
-        hold=(not job.live and job.needs_recheck and job.event_scope(p)
+        hold=((not job.live or d.get("activity_incomplete")) and job.needs_recheck and job.event_scope(p)
               and d["turn"]==d["assignment_turn"] and d["turn"] not in job.evidence.outcomes
               and not d.get("untracked_turn") and not d.get("outcome_conflict"))
         try:
@@ -795,6 +812,8 @@ class AgentPool(Gtk.Box):
         job=self.selected()
         if not job or not self.buttons["recheck"].get_sensitive():return
         d=job.data
+        if job.checkpoint_pending:
+            self.retry_checkpoint(job);return
         if not d.get("archived"):
             self.check_job(job);return
         ident,thread,cwd=d["id"],d["thread"],d["cwd"]
@@ -806,6 +825,48 @@ class AgentPool(Gtk.Box):
             self.check_job(job,restore)
         self.confirm("Restore archived agent?",f"{d['name']}\n{cwd}\nConversation {thread}\n\nRestore only this conversation and verify its runtime. No prompt will be sent.",
                      lambda:proceed(True),"Restore and Recheck",recheck_only=lambda:proceed(False))
+
+    def retry_checkpoint(self,job):
+        """Passively read an already settled turn. Do not restart or relock it."""
+        if not job.checkpoint_pending or job.checkpoint_read or not self.connected():return
+        d=job.data
+        thread,turn,status,task=d["thread"],d["turn"],d["status"],d["task"]
+        ticket=job.checkpoint_read=object()
+        generation=self.owner.transport_generation
+        self.changed()
+        def current():
+            if job.checkpoint_read is not ticket:return False
+            if (generation==self.owner.transport_generation and self.connected()
+                    and self.jobs.get(d["id"]) is job and job.checkpoint_pending
+                    and (d["thread"],d["turn"],d["status"],d["task"])==(thread,turn,status,task)):
+                return True
+            job.checkpoint_read=None
+            return False
+        def failed(kind):
+            if not current():return
+            job.checkpoint_read=None
+            self.say("Checkpoint still incomplete · saved activity could not be verified.")
+            self.changed()
+        def received(result):
+            if not current():return
+            rows=result.get("data",[])
+            if (len(rows)!=1 or result.get("nextCursor") or rows[0]["id"]!=turn
+                    or rows[0]["status"]!=status or rows[0].get("itemsView","full")!="full"
+                    or not isinstance(rows[0].get("items"),list)):
+                failed("history");return
+            # No fresh Git snapshot: other work may have started since this turn.
+            model=TurnActivity((d["cwd"],thread),observed=False)
+            model.bind(rows[0],status);model.hydrate_items(rows[0])
+            job.activity=model
+            d.pop("activity_incomplete",None)
+            if not self.task_checkpoint(job,rows[0]):
+                d["activity_incomplete"]=True
+                failed("workflow");return
+            job.checkpoint_read=None
+            self.changed(True);self.say("Agent checkpoint recovered from verified activity.")
+        request_turn_page(lambda *args:self.rpc_request(job,*args),
+                          {"threadId":thread,"itemsView":"full","limit":RECHECK_PAGE_SIZE,"sortDirection":"desc"},
+                          current,received,failed,limits=self.owner.history_limits)
 
     def check_job(self,job,restore=False):
         if job.evidence.interrupt:return
@@ -878,6 +939,11 @@ class AgentPool(Gtk.Box):
                     # Never recover an automatic checkpoint from mixed history.
                     if d["assignment_turn"] and any(t["id"]!=d["assignment_turn"] for t in history.turns):
                         d["untracked_turn"]=True
+                    if state in ("active","terminal"):
+                        if history.details_unavailable or turn.get("itemsView") in ("notLoaded","summary"):
+                            d["activity_incomplete"]=True
+                        elif isinstance(turn.get("items"),list):
+                            d.pop("activity_incomplete",None)
                     if state=="active":
                         prior=d["turn"]
                         # New work on an existing thread may have different per-turn
@@ -889,14 +955,16 @@ class AgentPool(Gtk.Box):
                         # even when the current turn is uniquely identifiable. Never
                         # infer assignment provenance from a paginated history.
                         if d["assignment_turn"]!=turn["id"]:d["untracked_turn"]=True
-                        job.policy_verified=not d.get("untracked_turn") and resumed_policy==(d["sandbox"],d["approval"])
+                        job.policy_verified=(not d.get("untracked_turn") and not d.get("activity_incomplete")
+                                             and resumed_policy==(d["sandbox"],d["approval"]))
                         job.live=True
                         job.file_previews.reconcile(thread_id,turn)
                         for item in turn.get("items") or []:
                             if isinstance(item,dict) and item.get("id") and item.get("type")=="commandExecution" and len(job.items)<512:
                                 job.items[item["id"]]=self.approval_item(item)
                         self.turn(job,turn)
-                        if not job.policy_verified:self.say("Active identity verified, but original turn or permissions differ. Only interruption is available.")
+                        if d.get("activity_incomplete"):self.say("Activity incomplete · Stop only. Recheck for controls.")
+                        elif not job.policy_verified:self.say("Active identity verified, but original turn or permissions differ. Only interruption is available.")
                     elif state=="terminal":self.turn(job,turn)
                     elif state=="empty" and not job.active_hint:
                         d.update(status="not-started",submission="not-sent")
@@ -905,9 +973,8 @@ class AgentPool(Gtk.Box):
                         d["status"]="idle-unconfirmed";self.clear_requests(job);self.changed(True)
                     self.drain_reconciliation(job,True)
                     self.owner.update_controls()
-                def request_page(params,listed,error):
-                    request_turn_page(lambda *args:self.rpc_request(job,*args),params,current,listed,error,limits=self.owner.history_limits)
-                inspect_turn_history(thread_id,request_page,current,classify,commit,retry,failed,self.say)
+                inspect_execution_history(thread_id,lambda *args:self.rpc_request(job,*args),current,
+                    classify,commit,retry,failed,self.say,limits=self.owner.history_limits)
             self.rpc_request(job,"thread/resume",{"threadId":thread_id,"excludeTurns":True},resumed,failed)
         def restored(result):
             if not current():return
@@ -934,22 +1001,37 @@ class AgentPool(Gtk.Box):
             self.jobs.pop(job.data["id"],None)
             if not self.save():self.jobs[job.data["id"]]=job
             self.changed()
-        self.confirm("Remove agent record?","The Codex session, branch, worktree and checkpoints are retained.",remove,"Remove")
+        message="The Codex session, branch, worktree and saved checkpoints are retained."
+        if job.checkpoint_pending:message+=" Removing this record also discards the pending checkpoint retry."
+        self.confirm("Remove agent record?",message,remove,"Remove")
 
     def preview(self,*_):
         job=self.selected()
         if not job or not job.activity:return
         a=job.activity;d=job.data
-        lines=[d["name"],d["cwd"],"Turn: "+d["turn"]+" · "+d["status"],"","Plan:"]
+        lines=[d["name"],d["cwd"],"Turn: "+d["turn"]+" · "+d["status"],a.activity_summary(),"","Plan"]
         lines.extend(f"[{status}] {step}" for step,status in a.plan)
-        lines.extend(["","Operations:"])
-        for op in list(a.operations.values())[:100]:
-            lines.append(f"{op.kind} · {op.status} · {op.title[:300]}")
-        lines.extend(["","Reported completed file paths:"])
-        lines.extend(sorted(a.reported_paths(True))[:100])
-        if a.diff:lines.extend(["","Server-reported turn diff (bounded):",a.diff[:32000]])
-        lines.extend(["","Workspace comparison (observed, not proof of authorship):",
-                      format_comparison(compare_snapshots(a.baseline,a.current,a.reported_paths(True)),d["cwd"])[:24000]])
+        if a.plan_truncated:lines.append("[Plan truncated]")
+        operations=a.preview_operations()
+        lines.extend(["","Operations · failures first, newest first within each group"])
+        total=len(a.operations)+a.omitted
+        if total>len(operations):lines.append(f"[Showing {len(operations)} of {total} operations · {total-len(operations)} omitted]")
+        for op in operations:
+            state="failed" if op.failed and op.status=="completed" else op.status
+            title=abbreviated(op.title,300)
+            if op.details_truncated or op.patches_truncated:title="[Truncated] "+title
+            lines.append(f"{op.kind} · {state} · {title}")
+        paths=sorted(a.reported_paths(True))
+        lines.extend(["","Reported completed file paths"])
+        if a.summary_partial:lines.append("[Partial activity · some paths may be missing]")
+        if len(paths)>100:lines.append(f"[Showing 100 of {len(paths)} paths · file list truncated]")
+        lines.extend(paths[:100])
+        if a.diff:
+            lines.extend(["","Server-reported turn diff",a.diff[:32000]])
+            if a.diff_truncated or len(a.diff)>32000:lines.append("[Turn diff truncated]")
+        comparison=format_comparison(compare_snapshots(a.baseline,a.current,set(paths)),d["cwd"])
+        lines.extend(["","Workspace comparison (observed, not proof of authorship)",comparison[:24000]])
+        if len(comparison)>24000:lines.append("[Workspace comparison truncated]")
         expanded_preview(self.owner,"Agent activity", "\n".join(lines))
 
     def preview_output(self,*_):
@@ -960,6 +1042,7 @@ class AgentPool(Gtk.Box):
         for _,_,_,timer,_,_ in self.pending.values():GLib.source_remove(timer)
         self.pending.clear()
         for job in self.jobs.values():
+            job.checkpoint_read=None
             if job.active:
                 ticket=job.evidence.interrupt
                 job.evidence.interrupt=None

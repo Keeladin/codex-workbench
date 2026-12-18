@@ -40,14 +40,14 @@ from rpc_protocol import ProtocolError,HistoryOverflow
 from execution_evidence import ResolvedRequests,validated_page,validate_turns,unresolved_events
 from private_state import read_json, write_json, private_directory
 from session_controller import (SessionController, DraftStore, PendingRequest, is_reference_slash_command,
-                                archived_resume_error, disputed_outcomes, execution_identity, TERMINAL)
+                                archived_resume_error, writer_resume_error, disputed_outcomes, execution_identity, TERMINAL)
 from session_history import HistoryLimits, HistoryPager, PAGE_SIZE, page_messages, message_text, request_turn_page
 from interaction import (QUESTION_METHOD,attachment,validate_attachments,build_input,display_input,parse_questions,question_response)
 from interaction_ui import AttachmentBar,QuestionCard
 from integrations_ui import IntegrationsPanel
 from workflow_ui import WorkflowPanel
 from agent_pool_ui import AgentPool
-from agent_pool_model import inspect_turn_history, reconcile_agent, terminal_conflict
+from agent_pool_model import inspect_turn_history, inspect_execution_history, reconcile_agent, terminal_conflict
 from workflow_model import report_text
 from integrations_model import INTEGRATION_METHODS,MAX_SELECTED_SKILLS
 from agent_activity import TurnActivity
@@ -575,6 +575,8 @@ class Workbench(Adw.ApplicationWindow):
         self.agents_btn=button("Agents",lambda *_:self.open_agents(),"Open parallel agents and their pending requests")
         self.agents_btn.add_css_class("flat");self.agents_btn.set_visible(False);foot.append(self.agents_btn)
         self.status=label("Not connected");self.status.set_hexpand(True);self.status.set_ellipsize(3);foot.append(self.status)
+        self.writer_retry_btn=button("Retry",self.retry_writer,"Close this conversation in the other Codex client, then retry opening it without resending a prompt")
+        self.writer_retry_btn.add_css_class("flat");self.writer_retry_btn.set_visible(False);foot.append(self.writer_retry_btn)
         self.reconnect_btn=button("Reconnect",self.recover_clicked,"Reconnect and reconcile the current conversation without resending prompts")
         self.reconnect_btn.add_css_class("flat");foot.append(self.reconnect_btn)
         foot.append(label("Codex Workbench "+VERSION,"dim-label"));root.append(foot)
@@ -1099,7 +1101,10 @@ class Workbench(Adw.ApplicationWindow):
                        or any(r["method"]==FILE_APPROVAL and not self.file_previews.available(r["params"])
                               for r in self.approvals.values()))
             self.reconnect_btn.set_label(("Retry checkpoint" if incomplete else "Recheck session") if self.ready else "Reconnect")
-            self.reconnect_btn.set_visible((uncertain and self.ready) or (not self.ready and self.rpc is None and self.workspace_selected))
+            writer=self.ready and self.session.writer_target is not None
+            self.writer_retry_btn.set_visible(writer)
+            self.writer_retry_btn.set_sensitive(self.can_retry_writer())
+            self.reconnect_btn.set_visible((uncertain and self.ready and not writer) or (not self.ready and self.rpc is None and self.workspace_selected))
             self.reconnect_btn.set_sensitive(self.session.operation is None and not self.session.evidence.interrupt
                                              and self.auth_state!="checking")
         self.settings_btn.set_sensitive(not self.busy)
@@ -1744,13 +1749,20 @@ class Workbench(Adw.ApplicationWindow):
         if mode!="details":self.workflow.observe_history(turns)
         if not self.history_boundary:
             self.history_boundary=self.buffer.create_mark(None,self.buffer.get_end_iter(),True)
+        # Retry details has its own insertion point. Only advance the older-page
+        # anchor if the replaced notice was itself the start of that page.
+        boundary=self.history_boundary
+        if mode=="details":
+            notice=self.history_items.get((turns[0]["id"],None)) if len(turns)==1 else None
+            if not notice:return
+            boundary=notice[0]
+        advance_page=boundary==self.history_boundary
         follow=self.following_transcript()
         viewport=None
         if mode in ("older","details") or (mode=="catchup" and not follow):
             rect=self.transcript.get_visible_rect()
             _,visible=self.transcript.get_iter_at_location(rect.x+1,rect.y+1)
             viewport=self.buffer.create_mark(None,visible,False)
-        boundary=self.history_boundary
         # Prepend in chronological order, using surviving message marks as anchors
         # for overlapping pages and messages already received from the live stream.
         client_ids={(turn["id"],item["id"]):item.get("clientId") for turn in turns for item in turn.get("items") or [] if isinstance(item,dict) and item.get("id") and item.get("type")=="userMessage"}
@@ -1763,7 +1775,7 @@ class Workbench(Adw.ApplicationWindow):
             else:
                 visible=list(page_messages([turn]))
                 if not visible and (turn["id"],None) in self.history_items:
-                    self.replace_history_item((turn["id"],None),"Workbench","No saved text for this turn.")
+                    messages.append(((turn["id"],None),"Workbench","No saved text for this turn."))
                 messages.extend(visible)
         for key,who,text in reversed(messages):
             placeholder=(key[0],None)
@@ -1775,7 +1787,8 @@ class Workbench(Adw.ApplicationWindow):
                 continue
             existing=self.user_history_record(key,text,client_ids.get(key)) if key and who=="You" else self.history_items.get(key) if key else None
             if existing:
-                if existing[2]:existing=self.replace_history_item(key,who,text)
+                if existing[2] or (key[1] is None and existing[3]!=text):
+                    existing=self.replace_history_item(key,who,text)
                 boundary=existing[0]
                 continue
             if key and key[1] in self.stream_segments:
@@ -1786,13 +1799,11 @@ class Workbench(Adw.ApplicationWindow):
             record=self.insert_message(self.buffer.get_iter_at_mark(boundary),who,text,True)
             self.history_items[key]=record
             boundary=record[0]
-        old=self.history_boundary
-        if mode=="details":
-            # The retried page may be anywhere in the already visible history.
-            if self.buffer.get_iter_at_mark(old).compare(self.buffer.get_iter_at_mark(boundary))<0:boundary=old
-        self.history_boundary=boundary
-        if old!=boundary and not any(old is r[0] for r in self.history_items.values()):
-            self.buffer.delete_mark(old)
+        if advance_page:
+            old=self.history_boundary
+            self.history_boundary=boundary
+            if old!=boundary and not any(old is r[0] for r in self.history_items.values()):
+                self.buffer.delete_mark(old)
         if viewport:GLib.idle_add(self.restore_history_viewport,self.draft_key(),self.history.epoch,viewport)
         elif follow or (mode=="initial" and self.follow_btn.get_active() and not self.find.get_visible() and not self.buffer.get_has_selection()):self.scroll_transcript()
 
@@ -2171,13 +2182,17 @@ class Workbench(Adw.ApplicationWindow):
         # resume rejection; the restore action still needs user confirmation.
         target=self.session.target
         key=self.drafts.key(self.project,target) if target else None
+        writer=(record.method=="thread/resume" and kind=="rpc" and writer_resume_error(message,record.resume_target))
+        if writer and (record.resume_target!=target or record.context!=self.draft_key()):return
         archived=bool(record.method=="thread/resume" and kind=="rpc" and key
                       and archived_resume_error(message,target))
         if archived:self.archived_draft_keys.add(key)
         if record.on_error:
-            try:record.on_error("archived" if archived else kind)
+            try:record.on_error("writer" if writer else "archived" if archived else kind)
             except Exception as e:self.log("Error recovery failed: "+str(e)[:500])
-        self.report_failure(record.method,message,kind,record.context)
+        if writer:
+            self.set_status("Conversation open in another Codex client · close it there, then retry here")
+        else:self.report_failure(record.method,message,kind,record.context)
         if archived:self.set_status("Archived conversation · use Drafts to restore and open, or copy a retained draft." if key in self.unsent_draft_keys() else "Conversation archived · restore it under Archived sessions.")
         self.update_controls()
 
@@ -2192,7 +2207,8 @@ class Workbench(Adw.ApplicationWindow):
         return False
 
     def request(self,method,params,callback,on_error=None):
-        record=PendingRequest(method,callback,on_error,context=self.draft_key())
+        record=PendingRequest(method,callback,on_error,context=self.draft_key(),
+                              resume_target=params.get("threadId") if method=="thread/resume" else None)
         if not self.rpc:
             self.request_failed(record,"App-server is disconnected.","delivery")
             return None
@@ -2297,6 +2313,18 @@ class Workbench(Adw.ApplicationWindow):
         if was_busy:self.notify_turn("Codex connection lost","Open Workbench to reconcile the active conversation.")
         self.update_controls()
         return False
+
+    def can_retry_writer(self):
+        target=self.session.writer_target
+        return bool(target and self.ready and self.workspace_selected and self.auth_state!="checking"
+                    and self.session.operation is None and not self.session.evidence.interrupt
+                    and not self.git_inspector.operation and (not self.busy or
+                        (target==self.thread_id and self.session.phase=="uncertain")))
+
+    def retry_writer(self,*_):
+        if not self.can_retry_writer():return
+        target=self.session.writer_target
+        self.open_thread(target,recover=target==self.thread_id)
 
     def recover_clicked(self,*_):
         if self.ready:self.recover_session()
@@ -2671,6 +2699,17 @@ class Workbench(Adw.ApplicationWindow):
                            for e in self.deferred_events))
         self.update_controls()
         def failed(kind):
+            if kind=="writer":
+                # A rejected first open leaves the previous selection intact.
+                # A reconnect cannot release an uncertain execution or replace
+                # a supposedly unsent draft just because another client owns it.
+                if recover or ident==self.thread_id or self.deferred_events:
+                    self.switch_thread(ident)
+                    self.session.suspend_execution()
+                self.session.end_operation()
+                self.reject_deferred_requests()
+                self.session.writer_target=ident
+                return
             if kind=="archived":
                 if ident==self.thread_id:
                     self.session.mark_archived(activity_uncertain=bool(self.deferred_events or self.pending_submission))
@@ -2812,42 +2851,15 @@ class Workbench(Adw.ApplicationWindow):
                     if verified and state!="active":
                         self.workflow.observe_history(verified,verified=True)
                         self.update_controls()
-                def metadata_page(params,listed,error):
-                    # A fresh lifecycle read can confirm an idle workspace or
-                    # an exact Stop target. Never treat it as command history.
-                    def metadata(result):
-                        rows,_,_=validated_page(result,ident,params["limit"])
-                        listed({**result,"data":[dict(t,itemsView="notLoaded",items=[]) for t in rows]})
-                    self.request("thread/turns/list",dict(params,itemsView="notLoaded"),metadata,error)
-
-                def request_page(params,listed,error):
-                    # A resumed task can finish before the transcript loads.
-                    # Hydrate its activity as part of verifying the active turn.
-                    capture=bool(guards and status in ("active","idle") and not params.get("cursor"))
-                    if not capture and not mixed and not self.session.awaiting_history and not need_file_history():
-                        params["itemsView"]="notLoaded"
-                    reading_items=False
-                    def fetch(method,query,received,rejected):
-                        nonlocal reading_items
-                        reading_items=method=="thread/items/list"
-                        self.request(method,query,received,rejected)
-                    def detail_failed(kind):
-                        if not current():return
-                        if (capture and kind=="history" and any(e.get("method")=="turn/completed"
-                                and ((e.get("params") or {}).get("turn") or {}).get("id") in guards
-                                for e in events[round_start:])):
-                            # The active turn may have finished between the two headers.
-                            retry();return
-                        if (not capture or (status=="active" and not reading_items)
-                                or kind not in ("rpc","timeout","oversized","limit","delivery")):
-                            error(kind);return
-                        # The detail call can time out after this round's deadline.
-                        # Start a separate bounded round at the head. Reuse all
-                        # lifecycle guards, never the expired callback or its pages.
-                        inspect_turn_history(ident,metadata_page,current,classify,commit,retry,incomplete,self.set_status)
-                    request_turn_page(fetch,params,current,listed,detail_failed,
-                                      limits=getattr(self,"history_limits",None))
-                inspect_turn_history(ident,request_page,current,classify,commit,retry,incomplete,self.set_status)
+                capture=bool(guards and status in ("active","idle"))
+                def completion_during_read():
+                    return capture and any(e.get("method")=="turn/completed"
+                            and ((e.get("params") or {}).get("turn") or {}).get("id") in guards
+                            for e in events[round_start:])
+                inspect_execution_history(ident,self.request,current,classify,commit,retry,incomplete,self.set_status,
+                    limits=getattr(self,"history_limits",None),
+                    details=bool(capture or mixed or self.session.awaiting_history or need_file_history()),
+                    fallback=capture,retry_on_change=completion_during_read)
             self.request("thread/resume",{"threadId":ident,"excludeTurns":True},resumed,failed)
         def finish(result,thread):
             self.archived_draft_keys.discard(key)

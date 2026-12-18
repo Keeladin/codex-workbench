@@ -7,6 +7,10 @@ Use this checklist for every release candidate. Record the exact Git commit, tar
 | Gate | Required evidence |
 | --- | --- |
 | Build and source integrity | Clean intended branch, Python compilation, whitespace check, allowlisted package/source payload, matching version metadata, checksum verification and byte-identical rebuild from the source archive. |
+| Cross-version recovery | Run the [same fixtures](RECOVERY_GUARANTEES.md) against the previous and candidate source archives. Record the two versions and every result. Resolve all candidate failures before sign-off. |
+| Background activity limits | Exercise 2,048 and 2,049 small items and a 9 MiB item through the CLI. Confirm exact Stop for active work and release only on verified idle. Restart, fail a passive retry and recover the exact assigned handover once. Reject changed or foreign evidence. |
+| Activity replay and previews | Replay 200 MCP operations and the last failed command. Expect stable rows, one omission and one failure. Verify the latest failed command at 101 and visible partial coverage at 81 paths. |
+| Concurrent writer | Preserve the draft and execution lock when another client owns the thread. Retry manually after that writer exits and reject stale targets. |
 | Offline tests | All tests in `python3 -m unittest discover -q` pass, including isolated dpkg unpack/reinstall/remove and preservation of user data. |
 | Native desktop | Run the real GTK smoke suite using an isolated temporary profile; verify compact controls, resize/collapse, Markdown, keyboard focus, accessibility, terminal, Git, workflows, reference, attachments and skills. |
 | Normal execution | Exact session/turn IDs for start, resume, completion, interrupt, steering, approval and questions; no implicit sends or approvals. |
@@ -15,7 +19,7 @@ Use this checklist for every release candidate. Record the exact Git commit, tar
 | Interactive execution evidence | Deliver approval, permission and question requests for B before its start, then A's completion. Check switching, launch, Stop and checkpoint ownership after each event. Confirm stale and foreign requests leave a known active turn intact. |
 | Conflicting outcomes | Disconnect twice, including after a failure but before receiving history. Verify a consistent failure produces one checkpoint. Check contradictory terminal and running results, bounded retries and registry reloads. Verify the same ID never regains privileges and the dispute generates no checkpoint. Verify a different active turn can recover on the same page. |
 | Adaptive history | Read 2,288 messages over 13 turns and 27 MB across 12 turns. Check text, order and cursor continuity. Verify a single over-budget turn leaves both neighbors readable. Reject mismatched smaller pages. |
-| Exact history retry | Omit a turn on page two, reconnect and add a new turn. Retrieve only the omitted ID without moving the older cursor. Reject a foreign response and discard late results after switching sessions. |
+| Exact history retry | Omit a turn on page two, reconnect and add a new turn. Retrieve only the omitted ID without moving the older cursor. Repeat with 15 new turns, retry first, then load older messages and compare the whole sequence with a no-retry control. Reject a foreign response and discard late results after switching sessions. |
 | Resumed assignment | Finish the linked turn during verification and before the transcript arrives. Check that a single saved handover includes verified commands and files. Withhold incomplete captures until retry. |
 | Checkpoint timeouts | Simulate 2, 34, 36 and 45 seconds. Repeat the real desktop timeout. Verify idle recovery and Retry checkpoint only after fresh metadata. Keep the lock on expired or foreign fallback results. |
 | Activity retention | Check 200, 201, 202 and 2,288 operations, including an early failure, rename and repeated hydration. Keep totals stable, limit visible operations and flag truncation. |

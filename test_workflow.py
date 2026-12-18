@@ -240,6 +240,74 @@ class WorkflowTests(unittest.TestCase):
                         model.hydrate_items(turn)
                         model.event("item/commandExecution/outputDelta",dict(threadId="thread",turnId="turn",itemId="error",delta="late"))
 
+    def test_all_evicted_operation_types_stay_retired_on_replay(self):
+        from agent_activity import KINDS,MAX_ITEMS
+        for first in KINDS:
+            with self.subTest(first=first):
+                model=TurnActivity(("/fixture","thread"))
+                items=[dict(id=str(i),type=first if i==0 else "mcpToolCall",status="completed")
+                       for i in range(MAX_ITEMS)]
+                items.append(dict(id="last",type="commandExecution",status="failed",exitCode=1))
+                turn=dict(id="turn",status="completed",items=items)
+                model.bind(turn);model.hydrate_items(turn)
+                counts=model.command_counts()
+                for replay in range(3):
+                    model.hydrate_items(turn)
+                    for method in ("item/mcpToolCall/progress","item/commandExecution/outputDelta","item/fileChange/patchUpdated"):
+                        model.event(method,dict(threadId="thread",turnId="turn",itemId="0",delta="late"))
+                    self.assertEqual(list(model.operations),[str(i) for i in range(1,MAX_ITEMS)]+["last"])
+                    self.assertEqual(model.omitted,1)
+                    self.assertEqual(model.command_counts(),counts)
+                    self.assertEqual(counts[2],1)
+                    self.assertTrue(model.operations["last"].failed)
+
+    def test_running_overflow_deltas_count_once(self):
+        from agent_activity import MAX_ITEMS
+        model=TurnActivity(("/fixture","thread"))
+        model.bind({"id":"turn"},"running")
+        for i in range(MAX_ITEMS):
+            model.item(dict(id=str(i),type="mcpToolCall",status="inProgress"))
+        for _ in range(10):
+            model.event("item/commandExecution/outputDelta",dict(threadId="thread",turnId="turn",itemId="late",delta="text"))
+        for _ in range(2):model.item(dict(id="late",type="commandExecution",status="failed",exitCode=2),True)
+        self.assertEqual(model.command_counts(),(1,0,1))
+        self.assertEqual(model.omitted,1)
+
+    def test_activity_preview_prioritizes_failures_and_labels_limits(self):
+        from unittest.mock import Mock,patch
+        from workbench import AgentPool
+        model=TurnActivity(("/fixture","thread"))
+        model.bind(dict(id="turn"),"running")
+        pool=Mock()
+        pool.selected.return_value.activity=model
+        pool.selected.return_value.data=dict(name="test",cwd="/fixture",turn="turn",status="running")
+        def preview():
+            with patch("agent_pool_ui.expanded_preview") as show:
+                AgentPool.preview(pool)
+                return show.call_args.args[2]
+        for i in range(101):
+            model.item(dict(id=str(i),type="commandExecution",status="completed",
+                            exitCode=int(i in (0,100)),command=f"run-{i:03d}"),True)
+        text=preview()
+        self.assertIn("Showing 100 of 101 operations",text)
+        self.assertIn("failed · run-100",text)
+        self.assertLess(text.index("run-100"),text.index("run-000"))
+        self.assertLess(text.index("run-000"),text.index("run-099"))
+        self.assertNotIn("run-001",text)
+        model.item(dict(id="file",type="fileChange",status="completed",
+                        changes=[dict(path=f"test-{i}") for i in range(81)]),True)
+        self.assertIn("Partial activity",model.activity_summary())
+        self.assertIn("80 reported paths",model.activity_summary())
+        self.assertIn("some paths may be missing",preview())
+        model.item(dict(id="other",type="fileChange",status="completed",
+                        changes=[dict(path=f"other-{i}") for i in range(21)]),True)
+        model.diff="+"*32001
+        with patch("agent_pool_ui.format_comparison",return_value="x"*24001):
+            text=preview()
+            self.assertIn("Showing 100 of 101 paths",text)
+            self.assertIn("Turn diff truncated",text)
+            self.assertIn("Workspace comparison truncated",text)
+
     def test_checkpoint_partial_limits_are_visible(self):
         from unittest.mock import patch
         from agent_activity import MAX_ITEMS

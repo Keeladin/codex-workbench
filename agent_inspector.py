@@ -5,7 +5,7 @@ gi.require_version("Gtk","4.0")
 gi.require_version("Adw","1")
 from gi.repository import Gtk,Adw,GLib
 
-from agent_activity import KINDS,TERMINAL,diff_summary,clean
+from agent_activity import KINDS,TERMINAL,diff_summary,abbreviated
 from agent_snapshot import compare_snapshots,format_comparison
 from inspector_views import column,row,label,action,scrolled,text_view,clear_list,apply_diff,expanded_preview
 
@@ -78,9 +78,10 @@ class OperationRow:
 
     def details(self,op):
         parts=[KINDS.get(op.kind,op.kind)+" · "+STATUS.get(op.status,(op.status,))[0]]
+        if op.details_truncated:parts.append("[Operation details truncated]")
         if op.command:parts.extend(("Command:",op.command))
         if op.cwd:parts.append("Working directory: "+op.cwd)
-        if op.name and op.name!=op.title:parts.append(op.name)
+        if op.name:parts.append(op.name)
         if op.exit_code is not None:parts.append("Exit code: "+str(op.exit_code))
         elif op.kind=="commandExecution" and op.status in TERMINAL:parts.append("Exit code: not reported")
         elapsed=op.duration()
@@ -89,7 +90,7 @@ class OperationRow:
         if op.patches:
             parts.append("Reported paths:")
             parts.extend(f"  {p.kind}: {p.path}"+(" → "+p.move_path if p.move_path else "") for p in op.patches)
-            if op.patches_truncated:parts.append("Some patch data was truncated.")
+        if op.patches_truncated:parts.append("Some patch data was truncated.")
         if op.kind=="commandExecution":
             parts.append("Output (stdout / stderr):")
             parts.append(("[Earlier output truncated]\n" if op.output_truncated else "")+(op.output or "(No output reported)"))
@@ -106,7 +107,8 @@ class OperationRow:
         visually_failed=operation.kind=="commandExecution" and operation.exit_code not in (None,0)
         state=status_icon(self.icon,"failed" if visually_failed else operation.status)
         title=operation.title.replace("\n"," ↵ ")
-        self.title.set_text(title[:160]);self.title.set_tooltip_text(title[:1800])
+        if operation.details_truncated or operation.patches_truncated:title="Truncated · "+title
+        self.title.set_text(abbreviated(title,160));self.title.set_tooltip_text(abbreviated(title,1800))
         elapsed=duration_text(operation.duration())
         if operation.kind=="commandExecution" and operation.exit_code is not None:
             meta=f"exit {operation.exit_code}"
@@ -232,10 +234,7 @@ class AgentInspector(Gtk.Box):
             self.phase_label.set_text(state)
             self.elapsed_label.set_text(duration_text(model.elapsed()))
             self.objective.set_text(model.objective);self.objective.set_tooltip_text(model.objective);self.objective.set_visible(bool(model.objective))
-            commands,success,failed=model.command_counts()
-            paths=len(model.reported_paths())
-            summary=f"{commands} commands · {success} exit 0 · {failed} failed/declined · {paths} reported paths"
-            if model.omitted:summary+=f" · {model.omitted} omitted"
+            summary=model.activity_summary()
             self.summary.set_text(summary);self.summary.set_tooltip_text(summary)
             self.timeline_empty.set_visible(not model.operations)
         if self.stack.get_visible_child_name()=="timeline" and model:
@@ -301,6 +300,9 @@ class AgentInspector(Gtk.Box):
         elif model and model.reported_paths():
             summary=f"{len(model.reported_paths())} reported path(s) · aggregate diff not reported"
         else:summary="No turn diff reported."
+        if model and model.summary_partial:summary="Partial activity · "+summary
+        if model and any(op.patches_truncated for op in model.operations.values()):
+            summary+=" · patch details truncated"
         self.change_summary.set_text(summary)
         self.refresh_snapshot.set_sensitive(bool(model and not model.snapshot_busy and model.phase!="preparing"))
         if model:

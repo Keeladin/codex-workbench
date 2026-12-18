@@ -252,7 +252,7 @@ stream_max_retries = 0
                         add(final)
                     return history,expected
 
-                budgets={"many":(13,176,0),"bytes":(12,1,2_250_000)}
+                budgets={"many":(13,176,0),"bytes":(12,1,2_250_000),"boundary":(1,2048,0),"over":(1,2049,0)}
                 for scenario in ("concentrated","image","single",*budgets):
                     rows=base.copy()
                     if scenario in budgets:
@@ -283,7 +283,33 @@ stream_max_retries = 0
                     try:
                         request("initialize",{"clientInfo":{"name":"offline","version":VERSION},"capabilities":{"experimentalApi":True}})
                         rpc.notify("initialized")
-                        request("thread/resume",{"threadId":ident,"excludeTurns":True})
+                        resume_result=request("thread/resume",{"threadId":ident,"excludeTurns":True})
+                        if scenario in ("single","boundary","over"):
+                            # Exercise actual app-server paging and the same lifecycle
+                            # verifier used by both the composer and the Agents panel.
+                            from agent_pool_model import inspect_execution_history,reconcile_agent
+                            from session_history import MAX_ITEM_PAGES
+                            state=resume_result["thread"]["status"]["type"]
+                            assert state=="idle"
+                            known=request("thread/turns/list",dict(threadId=ident,limit=1,itemsView="notLoaded"))["data"][0]
+                            assert known["status"]=="interrupted"
+                            known_id=known["id"]
+                            pending=[];commits=[];failures=[];reads=[]
+                            def classify(history):
+                                return reconcile_agent(state,history.turns,history.cursor,[],0,known_id,[known_id])
+                            inspect_execution_history(ident,lambda *args:pending.append(args),lambda:True,classify,
+                                lambda *args:commits.append(args),lambda:failures.append("retry"),failures.append,lambda _:None)
+                            while pending:history_request(*pending.pop())
+                            assert not failures and len(commits)==1,(scenario,failures)
+                            phase,verified,history=commits[0]
+                            assert phase=="terminal" and verified["id"]==known_id and verified["status"]=="interrupted"
+                            assert history.details_unavailable==(scenario!="boundary"),scenario
+                            assert reads[-1]=="thread/turns/list" and reads.count("thread/turns/list")==2
+                            if scenario!="single":assert reads.count("thread/items/list")==MAX_ITEM_PAGES
+                            if history.details_unavailable:assert not verified["items"] and verified["itemsView"]=="notLoaded"
+                            else:assert len(verified["items"])==2048
+                            print("PASS installed CLI background recovery",scenario,"with",len(verified["items"]),"verified items",flush=True)
+                            if scenario!="single":continue
                         if scenario in budgets:
                             from session_history import page_messages,MAX_ITEM_PAGES
                             params=dict(threadId=ident,itemsView="full",limit=12,sortDirection="desc")

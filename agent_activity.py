@@ -7,8 +7,8 @@ import shlex
 import time
 
 MAX_ITEMS = 200
-# Evicted command and file operations keep only deduplication IDs, totals
-# and bounded path spellings. Never retain their arguments, output or diffs.
+# Remember evicted IDs across all operation types. Only commands and files
+# contribute totals and bounded paths. Never retain output or diffs here.
 MAX_SUMMARY_IDS = 8192
 MAX_SUMMARY_PATHS = 2048
 MAX_SUMMARY_CHARS = 256 * 1024
@@ -41,6 +41,13 @@ def bounded(value,limit,tail=False):
     text=clean(raw,len(raw))
     if len(text)>limit:return (text[-limit:] if tail else text[:limit]),True
     return text,cut
+
+def abbreviated(text,limit):
+    return text if len(text)<=limit else text[:limit-1]+"…"
+
+def display_text(value,limit):
+    text,cut=bounded(value,limit)
+    return text[:-1]+"…" if cut else text
 
 def relative_path(workspace,path):
     """Compare path spellings only; never open a protocol-supplied path."""
@@ -99,6 +106,11 @@ class Operation:
     patches_truncated: bool = False
     progress: str = ""
     live: bool = False
+    details_truncated: bool = False
+
+    @property
+    def failed(self):
+        return self.status in ("failed","declined") or (self.kind=="commandExecution" and self.exit_code not in (None,0))
 
     @property
     def title(self):
@@ -119,7 +131,7 @@ class TurnActivity:
     def __init__(self,context,objective="",observed=False):
         self.context=context
         self.turn_id=None
-        self.objective=clean(objective,1500)
+        self.objective=display_text(objective,1500)
         self.phase="preparing" if observed else "unknown"
         self.received=time.monotonic()
         self.started_at=None
@@ -128,6 +140,8 @@ class TurnActivity:
         self.operations={}
         self.omitted=0
         self._retired=set()
+        self._unlisted=set()
+        self._tracking_full=False
         self._retired_counts=(0,0,0)
         self._retired_paths={}
         self._path_chars=0
@@ -193,11 +207,14 @@ class TurnActivity:
 
     def _retire(self,op):
         """Fold a terminal row into the turn summary exactly once."""
-        if op.kind not in ("commandExecution","fileChange") or op.ident in self._retired:return
+        self._unlisted.discard(op.ident)
+        if op.ident in self._retired:return
         if len(self._retired)>=MAX_SUMMARY_IDS or len(op.ident)>512:
+            self._tracking_full=True
             self.summary_partial=True
             return
         self._retired.add(op.ident)
+        if op.kind not in ("commandExecution","fileChange"):return
         if op.kind=="commandExecution":
             self._retired_counts=tuple(a+b for a,b in zip(self._retired_counts,self._counts(op)))
             return
@@ -214,10 +231,15 @@ class TurnActivity:
         if not isinstance(ident,str) or not ident or kind not in KINDS or ident in self._retired:return None
         op=self.operations.get(ident)
         if op:return op if op.kind==kind else None
+        if ident in self._unlisted:return None
         if len(self.operations)>=MAX_ITEMS:
-            # Prefer to retain the oldest still-running operations.
-            old=next((k for k,v in self.operations.items() if v.status in TERMINAL),None)
+            # Never evict a running row to replay a saved operation.
+            old=next((k for k,v in self.operations.items() if v.status in TERMINAL
+                      or (v.status=="uncertain" and self.phase in TERMINAL)),None)
             if old is None:
+                # Repeated progress, patch and output deltas count as one omission.
+                if len(self._unlisted)<MAX_ITEMS and len(ident)<=512:self._unlisted.add(ident)
+                else:self.summary_partial=True
                 self.omitted+=1;self.changed();return None
             self._retire(self.operations.pop(old));self.omitted+=1
         op=Operation(ident,kind)
@@ -237,8 +259,13 @@ class TurnActivity:
             raw=entry.get("diff") or ""
             diff,limited=bounded(raw,max(0,budget))
             budget=max(0,budget-len(diff))
-            result.append(Patch(clean(entry["path"],4096),clean(kind.get("type"),40),
-                                diff,clean(kind.get("move_path"),4096),limited))
+            path,path_cut=bounded(entry["path"],4096)
+            moved,move_cut=bounded(kind.get("move_path"),4096)
+            if path_cut or move_cut:
+                self.summary_partial=True
+                cut=True
+                continue  # A truncated path could falsely identify another file.
+            result.append(Patch(path,display_text(kind.get("type"),40),diff,moved,limited))
             cut=cut or limited
         return result,cut
 
@@ -249,20 +276,23 @@ class TurnActivity:
             if not self.objective:
                 text=" ".join(v.get("text","") for v in item.get("content") or []
                               if isinstance(v,dict) and isinstance(v.get("text"),str))
-                self.objective=clean(text,1500);self.changed()
+                self.objective=display_text(text,1500);self.changed()
             return
         # Do not store private reasoning content or raw tool arguments/results.
         if kind not in KINDS:return
         ident=item.get("id")
+        if not isinstance(ident,str) or not ident or ident in self._retired:return
         old=self.operations.get(ident)
+        # An unidentified historical row after the tracking cap could be a
+        # replay. Keep live rows and mark summary coverage as partial.
+        if not live and self._tracking_full and not old and ident not in self._unlisted:return
         op=self._operation(ident,kind)
         if op is None:
-            if (kind not in ("commandExecution","fileChange") or not isinstance(ident,str)
-                    or not ident or ident in self._retired or old):return
-            # All visible rows may still be running. A completed item can
-            # contribute to the handover without ever appearing in the UI.
+            if old:return
+            # All visible rows may still be running. Count completion once
+            # even if the item never had space for a visible row.
             if not completed and item.get("status") not in TERMINAL:
-                self.summary_partial=True
+                if kind in ("commandExecution","fileChange"):self.summary_partial=True
                 return
             op=Operation(ident,kind)
         if not live and old and old.live and not (completed and old.status not in TERMINAL):return # only terminal evidence may supplement an unfinished live item
@@ -277,19 +307,23 @@ class TurnActivity:
         if isinstance(stamp,int):
             if completed and op.completed_ms is None:op.completed_ms=stamp
             elif not completed and op.started_ms is None:op.started_ms=stamp
+        def detail(value,limit):
+            text,cut=bounded(value,limit)
+            op.details_truncated|=cut
+            return text
         if kind=="commandExecution":
-            if isinstance(item.get("command"),str):op.command=clean(item["command"],16000)
-            if isinstance(item.get("cwd"),str):op.cwd=clean(item["cwd"],4096)
+            if isinstance(item.get("command"),str):op.command=detail(item["command"],16000)
+            if isinstance(item.get("cwd"),str):op.cwd=detail(item["cwd"],4096)
             if isinstance(item.get("aggregatedOutput"),str):
                 op.output,op.output_truncated=bounded(item["aggregatedOutput"],MAX_OUTPUT,True)
         elif kind=="fileChange" and isinstance(item.get("changes"),list):
             op.patches,op.patches_truncated=self._patches(item["changes"])
         elif kind in ("mcpToolCall","dynamicToolCall","collabAgentToolCall"):
-            name=" / ".join(clean(item.get(k),120) for k in ("server","namespace","tool") if item.get(k))
+            name=" / ".join(detail(item.get(k),120) for k in ("server","namespace","tool") if item.get(k))
             if name:op.name=name
         elif kind=="webSearch":
-            op.name=clean(item.get("query"),300) or "Web search"
-        elif kind=="imageView":op.name=clean(item.get("path"),400) or "Image inspection"
+            op.name=detail(item.get("query"),300) or "Web search"
+        elif kind=="imageView":op.name=detail(item.get("path"),400) or "Image inspection"
         elif kind=="plan" and isinstance(item.get("text"),str):
             self.plan_text,self.plan_truncated=bounded(item["text"],MAX_PATCH)
         if ident not in self.operations:self._retire(op)
@@ -312,14 +346,17 @@ class TurnActivity:
         elif method=="item/mcpToolCall/progress":
             op=self._operation(params.get("itemId"),"mcpToolCall")
             if op and op.status not in TERMINAL:
-                op.progress=clean(params.get("message"),2000);op.live=True;self.changed()
+                op.progress,cut=bounded(params.get("message"),2000)
+                op.details_truncated|=cut;op.live=True;self.changed()
         elif method=="turn/plan/updated":
             plan=params.get("plan")
             if isinstance(plan,list):
-                self.plan=[(clean(s.get("step"),1000),s.get("status") if s.get("status") in ("pending","inProgress","completed") else "unknown")
+                self.plan=[(display_text(s.get("step"),1000),s.get("status") if s.get("status") in ("pending","inProgress","completed") else "unknown")
                            for s in plan[:MAX_PLAN] if isinstance(s,dict) and isinstance(s.get("step"),str)]
-                self.plan_explanation=clean(params.get("explanation"),3000)
-                self.plan_truncated=len(plan)>MAX_PLAN
+                self.plan_explanation=display_text(params.get("explanation"),3000)
+                self.plan_truncated=(len(plan)>MAX_PLAN or len(str(params.get("explanation") or ""))>3000
+                                     or any(isinstance(step,dict) and isinstance(step.get("step"),str)
+                                            and len(step["step"])>1000 for step in plan[:MAX_PLAN]))
                 self.changed()
         elif method=="item/plan/delta":
             delta=params.get("delta")
@@ -349,6 +386,20 @@ class TurnActivity:
             if op.kind!="fileChange" or (completed_only and op.status!="completed"):continue
             paths.update(self._paths(op))
         return paths
+
+    def preview_operations(self,limit=100):
+        """Show failures first, then other operations, newest first in each group."""
+        newest=reversed(self.operations.values())
+        return sorted(newest,key=lambda op:not op.failed)[:limit]
+
+    def activity_summary(self):
+        commands,success,failed=self.command_counts()
+        parts=[]
+        if self.summary_partial:parts.append("Partial activity")
+        if self.omitted:parts.append(f"{self.omitted} omitted")
+        parts.extend((f"{commands} commands",f"{success} exit 0",f"{failed} failed/declined",
+                      f"{len(self.reported_paths())} reported paths"))
+        return " · ".join(parts)
 
     def command_counts(self):
         counts=list(self._retired_counts)

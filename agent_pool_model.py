@@ -8,6 +8,7 @@ from session_controller import TERMINAL,new_runtime_activity,disputed_outcomes
 from agent_activity import TurnActivity
 from permission_policy import FilePreviews
 from execution_evidence import ExecutionEvidence,validated_page
+from session_history import request_turn_page
 
 ROLES=("Planner","Implementer","Reviewer","Tester","Custom")
 ACTIVE={"creating","starting","running","interrupting","unverified"}
@@ -49,7 +50,7 @@ class AgentStore(WorkflowStore):
             if item.get("submission","unknown") not in ("unknown","not-sent","attempted","rejected"):
                 raise ValueError("Invalid agent submission state.")
             if not isinstance(item.get("untracked_turn",False),bool):raise ValueError("Invalid turn provenance.")
-            if any(not isinstance(item.get(k,False),bool) for k in ("archived","outcome_conflict")):
+            if any(not isinstance(item.get(k,False),bool) for k in ("archived","outcome_conflict","activity_incomplete")):
                 raise ValueError("Invalid agent recovery flags.")
             evidence=item.get("observed_terminal")
             if evidence is not None and (not isinstance(evidence,dict) or set(evidence)!={"id","status"}
@@ -130,6 +131,7 @@ class RecheckHistory:
     """Bounded, newest-first turn history for one reconciliation round."""
     def __init__(self,thread_id=None):
         self.thread_id=thread_id
+        self.details_unavailable=False
         self.turns=[];self.ids=set();self.cursors=set();self.pages=0;self.cursor=None;self.first=None
 
     def page(self,result):
@@ -185,6 +187,65 @@ def inspect_turn_history(thread_id,request_page,current,classify,commit,retry,fa
             else:commit(state,turn,history)
         request_page(params,listed,failed)
     list_page()
+
+
+def inspect_execution_history(thread_id,request,current,classify,commit,retry,failed,progress,
+                              *,limits=None,details=True,fallback=True,retry_on_change=None):
+    """Verify the same execution even when saved activity cannot be read.
+
+    Only an item read can trigger a second, independently bounded round.
+    A failed header, foreign/malformed page, or stale callback never suffices.
+    The metadata round starts again at the head with no partial item data.
+    """
+    head=None
+    def metadata_page(params,listed,error):
+        def received(result):
+            if not current():return
+            try:rows,cursor,_=validated_page(result,thread_id,params["limit"])
+            except ValueError:error("history");return
+            if any(t.get("itemsView") not in (None,"full","notLoaded") or
+                   (t.get("itemsView")=="notLoaded" and t.get("items")) for t in rows):
+                error("history");return
+            if not params.get("cursor") and RecheckHistory.signature(rows,cursor)!=head:
+                # Never combine a stale runtime status with a changed head.
+                retry();return
+            listed({**result,"data":[dict(t,itemsView="notLoaded",items=[]) for t in rows]})
+        request("thread/turns/list",dict(params,itemsView="notLoaded"),received,error)
+
+    def classify_metadata(history):
+        history.details_unavailable=True
+        return classify(history)
+
+    def request_page(params,listed,error):
+        if not details or params.get("cursor"):
+            request("thread/turns/list",dict(params,itemsView="notLoaded"),listed,error)
+            return
+        reading_items=False
+        def fetch(method,query,received,rejected):
+            nonlocal reading_items
+            reading_items=method=="thread/items/list"
+            if reading_items:
+                request(method,query,received,rejected)
+                return
+            def headers(result):
+                nonlocal head
+                if not current():return
+                try:rows,cursor,_=validated_page(result,thread_id,params["limit"])
+                except ValueError:error("history");return
+                head=RecheckHistory.signature(rows,cursor) if rows else None
+                received(result)
+            request(method,query,headers,rejected)
+        def detail_failed(kind):
+            if not current():return
+            if kind=="history" and retry_on_change and retry_on_change():
+                retry();return
+            if (not fallback or not reading_items or not head
+                    or kind not in ("rpc","timeout","oversized","limit","delivery")):
+                error(kind);return
+            inspect_turn_history(thread_id,metadata_page,current,classify_metadata,commit,retry,failed,progress)
+        request_turn_page(fetch,params,current,listed,detail_failed,limits=limits)
+
+    inspect_turn_history(thread_id,request_page,current,classify,commit,retry,failed,progress)
 
 
 def terminal_conflict(turns,events,prior=None,*,fresh=True,withheld=False):
@@ -289,6 +350,7 @@ class AgentJob:
         self.reviewed=set()
         self.steering=False
         self.reconciling=False
+        self.checkpoint_read=None
         self.buffer=[]
         self.live=False
         self.active_hint=False
@@ -305,12 +367,20 @@ class AgentJob:
     def needs_recheck(self):return self.unresolved or self.data["status"]=="unverified"
 
     @property
+    def checkpoint_pending(self):
+        d=self.data
+        return bool(d.get("activity_incomplete") and d["task"] and d["status"] in TERMINAL
+                    and d["turn"] and d["turn"]==d["assignment_turn"] and not self.active
+                    and not d.get("untracked_turn") and not d.get("outcome_conflict"))
+
+    @property
     def execution(self):
         d=self.data
         terminal=d["status"] in TERMINAL
         verified=not self.unresolved and (terminal or (self.live and not self.reconciling
                   and not self.launch_pending and d["status"] in ("running","unverified")))
         assigned=(d["turn"]==d["assignment_turn"] and not d.get("outcome_conflict")
+                  and not d.get("activity_incomplete")
                   and not d.get("untracked_turn") and (terminal or (self.policy_verified and d["status"]=="running")))
         return self.evidence.record(d["turn"],d["status"] if terminal else "inProgress",
                                     verified=verified,assigned=assigned)

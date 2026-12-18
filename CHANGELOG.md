@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.15 — 2026-12-18
+
+- Verify execution independently of oversized or unavailable activity for both foreground sessions and background agents. Keep delegated checkpoints pending until the saved items can be verified.
+- Preserve chronological order when retrying an omitted turn after a reconnect and then loading older messages.
+- Deduplicate replayed activity across operation types. Prioritise failures and recent operations in agent previews and flag partial summaries and truncated details.
+- Offer a scoped manual Retry when another client has the conversation open for writing. Preserve drafts and avoid repeated transcript errors.
+- Document recovery guarantees and compare trusted releases against the same disposable fixtures.
+
 ## 1.0.14 — 2026-12-17
 
 - Reduce the number of turns per page when history reaches the request or memory limit. Use a verified cursor for older messages and mark single turns that exceed the budget.

@@ -24,10 +24,10 @@ from release_info import VERSION,APP_ID,HOMEPAGE,ICON_NAME,RELEASE_DATE
 PACKAGE="codex-workbench"
 # Explicit manifest: no Git history, dotfiles, backups, caches, user state or local dependencies.
 MODULES=tuple(name+".py" for name in """agent_activity agent_inspector agent_pool_model agent_pool_ui agent_snapshot backend catalog chat_markdown diagnostics_model execution_evidence git_actions git_repository inspector_views integrations_model integrations_ui interaction interaction_ui model_catalog permission_policy preferences_model private_state qol_ui release_info repository_ui rpc_protocol runtime_check session_controller session_history settings_ui terminal_panel transport_health workbench workflow_model workflow_ui workspace_data worktree_model worktree_ui""".split())
-DOCS=("README.md","SECURITY.md","INSTALL.md","CHANGELOG.md","RELEASE_CANDIDATE.md","RELEASE_ACCEPTANCE.md","LICENSE")
+DOCS=("README.md","SECURITY.md","INSTALL.md","CHANGELOG.md","RELEASE_CANDIDATE.md","RELEASE_ACCEPTANCE.md","RECOVERY_GUARANTEES.md","LICENSE")
 ASSETS=("assets/codex-workbench.svg",)
 TESTS=("smoke_ui.py","test_agents_worktrees.py","test_app_server_lifecycle.py","test_core.py","test_preferences_diagnostics.py","test_security_stability.py","test_workflow.py","test_distribution.py")
-PACKAGING=("install_launcher.py","packaging/build_release.py","packaging/codex-workbench","packaging/codex-workbench.desktop","packaging/maintainer.txt","packaging/metainfo.xml")
+PACKAGING=("install_launcher.py","packaging/build_release.py","packaging/compare_releases.py","packaging/codex-workbench","packaging/codex-workbench.desktop","packaging/maintainer.txt","packaging/metainfo.xml")
 SOURCE=tuple(sorted(MODULES+DOCS+ASSETS+TESTS+PACKAGING+(".gitignore",)))
 DEPENDS=("python3 (>= 3.12), python3-gi, gir1.2-gtk-4.0 (>= 4.22), "
          "gir1.2-adw-1 (>= 1.9), gir1.2-vte-3.91, python3-markdown-it, python3-pygments, git")

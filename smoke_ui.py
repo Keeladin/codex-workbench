@@ -1441,6 +1441,36 @@ def main():
 
         win.cancel_pending()
         print("PASS critical agent lifecycle, approvals, errors, drafts, disconnect/recovery, absolute paths, empty-session replacement and stale replies",flush=True)
+        # The app-server's single-writer refusal is expected contention. A
+        # manual retry must not replay the draft or steal the other client's lock.
+        writer="12345678-1234-7000-8000-123456789abc"
+        def conflict():
+            rid,method,params=rpc.calls[-1]
+            assert method=="thread/resume" and params=={"threadId":writer,"excludeTurns":True}
+            win.handle_message({"id":rid,"error":{"message":f"thread {writer} already has an active writer"}})
+            assert win.writer_retry_btn.get_visible() and win.writer_retry_btn.get_sensitive()
+            assert "another Codex client" in win.status.get_text() and not win.reconnect_btn.get_visible()
+        prior=names(win.buffer);draft=win.prompt_text();start=len(rpc.calls)
+        win.open_thread(writer);conflict()
+        assert win.thread_id is None and not win.busy
+        win.writer_retry_btn.emit("clicked");conflict()
+        assert len(rpc.calls)==start+2 and names(win.buffer)==prior and win.prompt_text()==draft
+        win.switch_thread("another-context");win.update_controls()
+        win.writer_retry_btn.emit("clicked")
+        assert len(rpc.calls)==start+2 and not win.writer_retry_btn.get_visible()
+        win.switch_thread(writer);win.session.mark_fresh();prompt.set_text("Unsent writer fixture")
+        win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True
+        win.recover_session();conflict()
+        assert win.busy and not win.session.replacement_required and not win.stop_btn.get_sensitive()
+        assert not win.can_steer() and not win.send_btn.get_sensitive() and not win.project_list.get_sensitive()
+        win.writer_retry_btn.emit("clicked")
+        win.writer_retry_btn.emit("clicked")
+        assert len(rpc.calls)==2 and not win.writer_retry_btn.get_visible()
+        result("thread/resume",{"thread":{"id":writer,"cwd":str(project),"status":{"type":"idle"}}})
+        assert not win.busy and win.thread_id==writer and win.prompt_text()=="Unsent writer fixture"
+        assert not any(m=="turn/start" for _,m,_ in rpc.calls)
+        prompt.set_text("");win.switch_thread(None);win.cancel_pending()
+        print("PASS active writer conflict, scoped manual Retry, no duplicate errors and retained draft",flush=True)
         # New history uses metadata-only resume and bounded newest-first pages.
         def history_turn(ident,number,status="completed"):
             return {"id":ident,"status":status,"items":[
@@ -1563,6 +1593,57 @@ def main():
         reply_page("notLoaded",{"data":[recent[-1],huge]})
         assert names(win.buffer).count("Answer giant")==1 and "Oversized turn omitted" not in names(win.buffer)
         print("PASS exact omitted turn on page two after reconnect, shifted cursor and wrong reply",flush=True)
+        # After 15 offline turns, an old omission predates the catch-up page.
+        # Restoring it must not move the insertion point for missing turns 25–27.
+        def chronological_page(newest,oldest):
+            return [history_turn(f"chrono-{n}",f"chrono-{n}") for n in range(newest,oldest-1,-1)]
+        def retry_chrono(turn):
+            win.history_retry.emit("clicked")
+            items=turn["items"]
+            for n,item in enumerate(items):
+                _,method,query=rpc.calls[-1]
+                assert method=="thread/items/list" and query["turnId"]==turn["id"]
+                result(method,{"data":[{"turnId":turn["id"],"item":item}],
+                               "nextCursor":str(n+1) if n+1<len(items) else None})
+        win.open_thread("history-fixture")
+        result("thread/resume",{"thread":metadata})
+        reply_page("notLoaded",{"data":chronological_page(24,13),"nextCursor":"past-13"})
+        win.load_history()
+        omitted=chronological_page(1,1)[0]
+        win.history_limits.remember(win.thread_id,omitted["id"],0)
+        reply_page("notLoaded",{"data":chronological_page(12,2)+[header(omitted)]})
+        win.disconnected();rpc=Transport();win.rpc=rpc;win.ready=True
+        win.recover_session();result("thread/resume",{"thread":metadata})
+        reply_page("notLoaded",{"data":chronological_page(39,28),"nextCursor":"past-28"})
+        assert win.history_retry.get_sensitive() and win.history_button.get_sensitive()
+        anchor=win.history_boundary
+        retry_chrono(omitted)
+        assert win.history_boundary==anchor and not anchor.get_deleted()
+        assert not win.history_retry.get_visible() and win.history_button.get_sensitive()
+        for newest,oldest,cursor in ((27,16,"past-16"),(15,4,"past-4"),(3,1,None)):
+            win.history_button.emit("clicked")
+            assert rpc.calls[-1][2]["cursor"]==f"past-{newest+1}"
+            reply_page("notLoaded",{"data":chronological_page(newest,oldest),"nextCursor":cursor})
+        visible=[line for line in names(win.buffer).splitlines() if "chrono-" in line]
+        assert visible==[f"{kind} chrono-{n}" for n in range(1,40) for kind in ("Question","Answer")]
+        assert not win.history_bar.get_visible() and not win.busy
+        # When the omission is the boundary itself, prepend before its first
+        # restored message, including when only a tool operation was saved.
+        for tool_only in (False,True):
+            win.open_thread("history-fixture");result("thread/resume",{"thread":metadata})
+            target=chronological_page(2,2)[0]
+            if tool_only:target["items"]=[{"id":"tool","type":"mcpToolCall","status":"completed"}]
+            win.history_limits.remember(win.thread_id,target["id"],0)
+            reply_page("notLoaded",{"data":[header(target)],"nextCursor":"older-than-retry"})
+            retry_chrono(target)
+            assert not win.history_boundary.get_deleted() and win.history_button.get_sensitive()
+            win.load_history();assert rpc.calls[-1][2]["cursor"]=="older-than-retry"
+            reply_page("notLoaded",{"data":[omitted]})
+            plain=names(win.buffer)
+            expected="No saved text for this turn." if tool_only else "Question chrono-2"
+            assert plain.index("Answer chrono-1")<plain.index(expected) and plain.count(expected)==1
+            assert "Oversized turn omitted" not in plain and not win.history_bar.get_visible()
+        print("PASS chronological retry across 15 new turns, overlapping pages and exact replacement anchors",flush=True)
         # Stale responses from a different thread must not touch the current transcript.
         win.open_thread("history-fixture")
         result("thread/resume",{"thread":metadata,"turnsBackwardsCursor":"latest-anchor"})
@@ -2622,6 +2703,70 @@ def main():
             assert not pool.blocking and suspect.data["status"]=="idle-unconfirmed"
             assert wf.board["checkpoints"]==original_checkpoints
             print("PASS terminal evidence survives repeated reloads without steering, approvals, questions or checkpoints",flush=True)
+
+            # Agent recovery must establish the lifecycle independently of item
+            # size. An incomplete handover survives reload and a failed retry.
+            task=record(title="Oversized agent",notes="",status="In progress",thread="")
+            large=unverified_agent("oversized-agent",task)
+            task["agent"]=large.data["id"]
+            assert wf.mutate(lambda board:board["tasks"].insert(0,task))
+            idle=thread_payload("oversized-agent",current_a,"read-only","never")
+            tid=large.data["turn"]
+            headers={"data":[dict(id=tid,status="interrupted",itemsView="notLoaded",items=[])]}
+            def missing_details(job,payload,page):
+                select_agent(job);pool.recheck();pool_result("thread/resume",payload)
+                pool_result("thread/turns/list",page)
+                pool_error("thread/items/list","Activity unavailable")
+                assert pool.blocking and rpc.calls[-1][1]=="thread/turns/list"
+                assert rpc.calls[-1][2]["itemsView"]=="notLoaded"
+            missing_details(large,idle,headers)
+            pool_result("thread/turns/list",dict(headers,threadId="foreign"))
+            assert not large.reconciling and pool.blocking and not large.checkpoint_pending
+            missing_details(large,idle,headers)
+            pool_result("thread/turns/list",headers)
+            assert not pool.blocking and large.checkpoint_pending and not large.execution.can_checkpoint
+            assert pool.buttons["recheck"].get_sensitive() and pool.buttons["remove"].get_sensitive()
+            stored=next(j for j in pool.store.load()["agents"] if j["id"]==large.data["id"])
+            large=AgentJob(stored);pool.jobs[stored["id"]]=large;select_agent(large)
+            assert large.checkpoint_pending and not pool.blocking
+            offset=len(rpc.calls)
+            pool.recheck();pool_error("thread/turns/list","Transient failure")
+            assert large.checkpoint_pending and not pool.blocking and pool.buttons["recheck"].get_sensitive()
+            # Passive retries can neither adopt a newer execution nor overwrite
+            # evidence about the original terminal result.
+            for unrelated in (dict(id="newer",status="completed",items=[]),
+                              dict(id=tid,status="completed",items=[])):
+                pool.recheck();pool_result("thread/turns/list",{"data":[unrelated]})
+                assert large.checkpoint_pending and not pool.blocking
+            assert not any(c["turn"]==tid for c in wf.board["checkpoints"])
+            records=[dict(type="commandExecution",id="cmd",command="false",status="failed",exitCode=1),
+                     dict(type="fileChange",id="patch",status="completed",changes=[
+                          dict(path="retry.py",kind={"type":"update"},diff="+restored")])]
+            pool.recheck();pool_result("thread/turns/list",headers)
+            pool_result("thread/items/list",{"data":[{"turnId":tid,"item":item} for item in records]})
+            pool_result("thread/turns/list",headers)
+            assert all(method in ("thread/turns/list","thread/items/list") for _,method,_ in rpc.calls[offset:])
+            assert not large.checkpoint_pending and not pool.blocking and not large.checkpoint_read
+            stored=next(j for j in pool.store.load()["agents"] if j["id"]==large.data["id"])
+            assert not stored.get("activity_incomplete")
+            saved=[c for c in wf.store.load()["checkpoints"] if c["turn"]==tid]
+            assert len(saved)==1 and "failed: 1" in saved[0]["text"] and "retry.py" in saved[0]["text"],saved
+            print("PASS delegated recovery rejects foreign metadata and retries a pending handover after reload without resume",flush=True)
+
+            limited=unverified_agent("limited-agent")
+            idle=thread_payload("limited-agent",current_a,"read-only","never")
+            active={**idle,"thread":{**idle["thread"],"status":{"type":"active"}}}
+            running={"data":[dict(id=limited.data["turn"],status="inProgress",itemsView="notLoaded",items=[])]}
+            missing_details(limited,active,running)
+            pool_result("thread/turns/list",running)
+            assert pool.blocking and not limited.assignment_verified and not pool.buttons["steer"].get_sensitive()
+            assert pool.buttons["stop"].get_sensitive() and pool.buttons["recheck"].get_sensitive()
+            pool.recheck();pool_result("thread/resume",active)
+            pool_result("thread/turns/list",{"data":[dict(running["data"][0],itemsView="full")]})
+            assert pool.blocking and limited.assignment_verified and pool.buttons["steer"].get_sensitive()
+            notification("turn/completed",{"threadId":"limited-agent","turn":{"id":limited.data["turn"],"status":"interrupted"}})
+            wait_for(lambda:not pool.blocking)
+            print("PASS active agent metadata fallback permits exact Stop and withholds authority until full Recheck",flush=True)
 
 
             win.cancel_pending()
