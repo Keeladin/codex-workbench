@@ -9,7 +9,7 @@ from pathlib import Path
 import secrets
 
 
-FORMAT = "workbench-events-v1"
+FORMAT = "workbench-events-v2"
 MAX_BYTES = 4 * 1024 * 1024
 MAX_FRAMES = 1024
 MAX_INTENTS = 64
@@ -20,11 +20,11 @@ METHODS = frozenset((
     "item/permissions/requestApproval", "item/tool/requestUserInput",
     "turn/diff/updated", "turn/plan/updated", "thread/started", "thread/closed",
 ))
-ACTIONS = frozenset(("accept", "decline", "cancel", "answer", "stop", "steer", "launch",
+ACTIONS = frozenset(("accept", "decline", "cancel", "answer", "skip", "stop", "steer", "launch",
                      "recheck", "checkpoint", "outgoing", "disconnect", "timeout"))
 RPC = frozenset(("turn/start", "turn/steer", "turn/interrupt", "thread/resume", "thread/start",
                  "thread/turns/list", "thread/items/list", "thread/unarchive", "review/start"))
-RESPONSES = frozenset(("accept", "decline", "cancel", "answer", "deny", "reject"))
+RESPONSES = frozenset(("accept", "decline", "cancel", "answer", "skip", "deny", "reject"))
 ROUTES = frozenset(("REPLY", "INVALIDATE", "RESOLVE", "RETIRED", "LAUNCH", "RESUME", "DELIVER"))
 EVENTS = METHODS | ACTIONS | {"reply", "failure", "notification", "request"}
 _active = ContextVar("workbench_trace_frame", default=None)
@@ -51,7 +51,7 @@ class Trace:
     def alias(self, kind, raw):
         if raw is None or raw == "":
             return None
-        if kind not in ("request", "thread", "turn", "connection", "item") or type(raw) not in (str, int):
+        if kind not in ("request", "thread", "turn", "connection", "item", "task") or type(raw) not in (str, int):
             raise ValueError("Invalid trace identifier")
         # Use a per-recording secret. Neither identifiers nor digests leave memory.
         digest = blake2b(encode([kind, raw]), key=self._key, digest_size=16).digest()
@@ -148,7 +148,7 @@ def track_action(owner, job, name, replayed=False):
             raise ValueError("Trace capacity reached or unknown event")
         t._sequence += 1
         frame = dict(seq=t._sequence, segment=t.segment, event=name, replayed=bool(replayed),
-                     before=facts(owner, job, t.alias), intents=[])
+                     before=facts(owner, job, t.alias), intents=[], checkpoints=[], conflict=None)
         t._open += 1
     except Exception:
         t.drop()
@@ -213,6 +213,17 @@ def route(name, event=None, *, phase=None, retired=False, delegated=False):
     _append(project)
 
 
+def conflict(ident):
+    """Retain the ledger's obligation even if the transport observation is absent."""
+    active = _active.get()
+    if active:
+        t, frame, _ = active
+        try:
+            frame["conflict"] = t.alias("request", ident)
+        except Exception:
+            t.drop()
+
+
 def response(ident, payload):
     def project(alias):
         action = "reject"
@@ -220,7 +231,7 @@ def response(ident, payload):
             if payload.get("decision") in ("accept", "decline", "cancel"):
                 action = payload["decision"]
             elif "answers" in payload:
-                action = "answer"
+                action = "skip" if payload["answers"] == {} else "answer"
             elif "permissions" in payload:
                 action = "deny"
         return dict(kind="response", action=action, request=alias("request", ident))
@@ -242,8 +253,44 @@ def outgoing(owner, job, method, params):
             add()
 
 
-def checkpoint(thread, turn):
-    _append(lambda alias: dict(kind="checkpoint", thread=alias("thread", thread), turn=alias("turn", turn)))
+def checkpoint(owner, job, entry, *, outcome, activity, task, state=None, original=None):
+    """Observe a selected write immediately before the store attempt.
+
+    Keep authorising inputs separate from the entry handed to persistence.
+    Asynchronous Git refreshes can arrive outside an active dispatch.
+    """
+    t = current(owner)
+    if t is None or not t.recording:
+        return
+
+    def project(alias):
+        from replay_policy import execution_facts
+        from execution_evidence import TERMINAL
+        if outcome not in TERMINAL:
+            raise ValueError("Invalid checkpoint outcome")
+        if original is None:
+            subject = job if job is not None else owner.session
+            inputs = execution_facts(state, subject.evidence, alias)
+            source = dict(thread=state.thread, turn=state.assignment, task=task)
+            mode = "create"
+        else:
+            inputs = dict(state=None, evidence=None)
+            source, mode = original, "refresh"
+        proof = dict(**inputs, surface="agent" if job is not None else "chat",
+                     mode=mode, task=alias("task", source["task"]), outcome=outcome,
+                     thread=alias("thread", source["thread"]), turn=alias("turn", source["turn"]),
+                     activity=[alias("thread", activity[0]), alias("turn", activity[1])])
+        intent = dict(kind="checkpoint", mode=mode, outcome=outcome, task=alias("task", entry["task"]),
+                      thread=alias("thread", entry["thread"]), turn=alias("turn", entry["turn"]))
+        _active.get()[1]["checkpoints"].append(proof)
+        return intent
+
+    active = _active.get()
+    if active and active[0] is t and active[2] is job:
+        _append(project)
+    else:
+        with track_action(owner, job, "checkpoint"):
+            _append(project)
 
 
 def observe(name, *, agent=False):
@@ -258,16 +305,19 @@ def observe(name, *, agent=False):
             try:
                 if agent:
                     if name == "answer":
-                        job = self.request_job(args[0])
+                        card = kwargs.get("card")
+                        job = self.jobs.get(card.job_id) if card is not None else self.request_job(args[0])
                     elif name == "recheck":
                         job = self.selected()
                     else:
                         job = args[0]
-                    if job is None:
+                    if job is None and name != "answer":
                         raise ValueError("Missing job")
                 else:
                     job = None
                 action = name
+                if name == "answer" and (kwargs.get("skip", False) or len(args) > 2 and args[2]):
+                    action = "skip"
                 if name == "decision":
                     action = args[2 if agent else 1]
                     if action not in ("accept", "decline", "cancel"):
@@ -275,6 +325,9 @@ def observe(name, *, agent=False):
             except Exception:
                 if t is not None:
                     t.drop()
+                return fn(self, *args, **kwargs)
+            if agent and job is None:
+                # Never attribute a retired callback to the selected agent.
                 return fn(self, *args, **kwargs)
             with track_action(owner, job, action):
                 return fn(self, *args, **kwargs)

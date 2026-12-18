@@ -21,6 +21,13 @@ This is the original intake for each issue. Use `list` for the current dispositi
 | D19 | Phase 2.3 | G02 | A command approval button stayed enabled after the operation evidence limit made the command unverifiable | Low · backlog |
 | D20 | 1.1.0 | Packaging | Installed documentation refers to files only present in the source archive | Low · documentation pass |
 | D21 | 1.1.0 | GTK startup | The optional GUI diagnostic crashed once during icon lookup | Medium · next Linux maintenance build |
+| D22 | Phase 3 | G02 | A disputed RPC was rejected without recording the attempt | Medium · failed acceptance |
+| D23 | Phase 3 | G02, G03 | Replay allowed a checkpoint aimed at unrelated work or lacking a task binding | Medium · failed acceptance |
+| D24 | Phase 3 | Replay inputs | An explicit null expectations file claimed an independent match | Medium · failed acceptance |
+| D25 | Phase 3 | G02 | Submit and Skip appeared identical in recordings | Low · exploratory |
+| D26 | Phase 3 | G02 | A late question callback invalidated an Agents trace | Medium · exploratory |
+
+The [Phase 3.1 developer comparison](RECOVERY_GUARANTEES.md#phase-31-decision-evidence) records the matched tests for D22–D26. Independent review of the corrected commit remains pending.
 
 The independent review of `f9efc63` found the same failures on `29d05c4`. Their introduction is unknown. The original 48 comparisons all passed on the candidate. Another 21 of 38 exploratory cases passed. Keep these groups separate and preserve the original fixtures for the next correction.
 

@@ -241,6 +241,7 @@ class RequestLedger:
         # to reject. Delivery may be uncertain or may re-enter the UI.
         del self._pending[ident]
         self._ambiguous.add(ident)
+        event_trace.conflict(ident)
         return Admission.CONFLICT
 
     def _retire(self, thread, turn, ident):
@@ -259,12 +260,21 @@ class RequestLedger:
         if self.matches(ident, params):
             return False
         self._retire(params.get("threadId"), params.get("turnId"), ident)
+        self.dispatch_reserved(rpc, ident, payload)
+        return True
+
+    @staticmethod
+    def dispatch_reserved(rpc, ident, payload=None):
+        """One observation point for replies already reserved by admit or reply_once.
+
+        A conflict already invalidated the binding. Reserving it again would
+        suppress the only rejection. Record attempts even if delivery fails.
+        """
         event_trace.response(ident, payload)
         if payload is None:
             rpc.reject(ident)
         else:
             rpc.respond(ident, payload)
-        return True
 
     def matches(self, ident, params):
         thread, turn = params.get("threadId"), params.get("turnId")

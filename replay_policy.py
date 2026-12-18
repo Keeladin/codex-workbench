@@ -4,11 +4,12 @@ A recording has no authority. Neither projections nor their decisions may be
 used to dispatch, restore an execution, approve a real request or write a task.
 """
 from copy import copy
+from dataclasses import replace
 
 from execution_evidence import ExecutionEvidence, PendingInterrupt, TERMINAL
 from permission_policy import (APPROVAL_POLICIES, COMMAND_APPROVAL, FILE_APPROVAL,
                                SANDBOX_MODES)
-from supervision import Controls, ExecutionState, QUIESCENT, Workspace
+from supervision import Capture, Controls, ExecutionState, QUIESCENT, Workspace
 
 # Keep the offline policy independent of the agent registry and its storage.
 # Test the recorded limits against the corresponding production constants.
@@ -61,12 +62,15 @@ def _requests(valid):
 
 
 _kind = _enum(("command", "file", "question"))
+_valid_state = _record(_STATE_FLAGS, thread=_optional, turn=_optional, assignment=_optional,
+                  phase=_enum(_PHASES))
+_valid_evidence = _record(("excluded",), thread=_optional, interrupt=_optional,
+                     outcome=lambda s: s is None or _enum(TERMINAL)(s))
+
 _valid_facts = _record(
     surface=_enum(("agent", "chat")),
-    state=_record(_STATE_FLAGS, thread=_optional, turn=_optional, assignment=_optional,
-                  phase=_enum(_PHASES)),
-    evidence=_record(("excluded",), thread=_optional, interrupt=_optional,
-                     outcome=lambda s: s is None or _enum(TERMINAL)(s)),
+    state=_valid_state,
+    evidence=_valid_evidence,
     controls=_record(("connected", "steering", "blocked", "pending", "reading"),
                      connection=_identifier, sandbox=_enum((*SANDBOX_MODES, "unknown")),
                      approval=_enum(APPROVAL_POLICIES)),
@@ -142,20 +146,10 @@ def _reviews(owner, job, alias):
                    missing=missing, shown=shown, matches=matches, token=token)
 
 
-def facts(owner, job, alias):
-    """Only aliases, closed enums, counters and booleans cross the boundary."""
-    pool = owner.agents
-    agent = job is not None
-    subject = job if agent else owner.session
-    state, evidence = subject.state, subject.evidence
-    controls = pool.controls(job) if agent else owner.controls()
+def execution_facts(state, evidence, alias):
+    """Project the precise authority inputs used at one decision boundary."""
     ticket = evidence.interrupt
-    pending = bool(not agent and state.thread and owner.workflow.pending_outcomes(state.thread))
-    peers = [peer.authority for peer in pool.jobs.values() if peer is not job]
-    primary = bool((agent and owner.session.busy) or owner.pending_steer is not None
-                   or owner.integrations.blocking or owner.workflow.blocking)
-    return _check(dict(
-        surface="agent" if agent else "chat",
+    return dict(
         state=dict(thread=alias("thread", state.thread or None),
                    turn=alias("turn", state.turn or None), phase=state.phase,
                    assignment=alias("turn", state.assignment or None),
@@ -163,7 +157,32 @@ def facts(owner, job, alias):
         evidence=dict(thread=alias("thread", evidence.thread_id or None),
                       outcome=evidence.outcomes.get(state.turn),
                       excluded=state.turn in evidence.excluded,
-                      interrupt=alias("turn", ticket.turn_id) if ticket else None),
+                      interrupt=alias("turn", ticket.turn_id) if ticket else None))
+
+
+def facts(owner, job, alias):
+    """Only aliases, closed enums, counters and booleans cross the boundary."""
+    pool = owner.agents
+    agent = job is not None
+    subject = job if agent else owner.session
+    state, evidence = subject.state, subject.evidence
+    # The session alone cannot see task ownership held by the workflow.
+    # Bind the live observation to its exact capture or persisted assignment.
+    if not agent and state.thread and state.turn:
+        workflow = owner.workflow
+        captured = getattr(workflow, "capture", {})
+        pending_task = getattr(workflow, "pending_task", None)
+        linked = (state.thread, state.turn) in captured or bool(
+            pending_task and pending_task(state.turn))
+        state = replace(state, linked_task=linked)
+    controls = pool.controls(job) if agent else owner.controls()
+    pending = bool(not agent and state.thread and owner.workflow.pending_outcomes(state.thread))
+    peers = [peer.authority for peer in pool.jobs.values() if peer is not job]
+    primary = bool((agent and owner.session.busy) or owner.pending_steer is not None
+                   or owner.integrations.blocking or owner.workflow.blocking)
+    return _check(dict(
+        surface="agent" if agent else "chat",
+        **execution_facts(state, evidence, alias),
         controls=dict(connection=alias("connection", controls.generation),
                       connected=controls.connected, steering=controls.steering,
                       blocked=controls.blocked, sandbox=controls.sandbox, approval=controls.approval,
@@ -208,18 +227,57 @@ def _decision(c, r):
                 can_answer=question and c.can_answer(r["thread"], r["turn"], held=held))
 
 
-def decide(data):
-    """Re-evaluate one projection, without importing any live adapter."""
-    _check(data)
+def _authority(data, connection):
     s = ExecutionState(**data["state"])
-    e, c, w = data["evidence"], data["controls"], data["workspace"]
+    e = data["evidence"]
     evidence = ExecutionEvidence(e["thread"])
     evidence.remember(s.turn, e["outcome"])
     if e["excluded"]:
         evidence.excluded.add(s.turn)
     if e["interrupt"] is not None:
-        evidence.interrupt = PendingInterrupt(c["connection"], e["thread"], e["interrupt"])
-    a = s.decide(evidence)
+        evidence.interrupt = PendingInterrupt(connection, e["thread"], e["interrupt"])
+    return s.decide(evidence)
+
+
+_valid_checkpoint = _record(
+    surface=_enum(("chat", "agent")), mode=_enum(("create", "refresh")),
+    task=_identifier, thread=_identifier, turn=_identifier, outcome=_enum(TERMINAL),
+    activity=lambda v: type(v) is list and len(v) == 2 and all(map(_identifier, v)),
+    state=lambda v: v is None or _valid_state(v),
+    evidence=lambda v: v is None or _valid_evidence(v))
+
+
+def checkpoint_intent(proof, surface, connection):
+    """Derive a permitted write from task ownership and decision-time evidence.
+
+    A completed foreground session can already have relinquished its live
+    turn. A late Git refresh must instead match an existing stored entry.
+    """
+    if not _valid_checkpoint(proof) or proof["surface"] != surface:
+        raise ValueError("Invalid checkpoint evidence")
+    thread, turn, status = proof["thread"], proof["turn"], proof["outcome"]
+    if proof["activity"] != [thread, turn]:
+        return None
+    if proof["mode"] == "create":
+        state = proof["state"]
+        if not state or not proof["evidence"] or not state["linked_task"]:
+            return None
+        authority = _authority(proof, connection)
+        capture = authority.checkpoint(thread, {"id": turn, "status": status}, proof["task"],
+                                       activity=proof["activity"], complete=state["activity_complete"])
+        if capture is not Capture.SAVE:
+            return None
+    elif proof["state"] is not None or proof["evidence"] is not None:
+        return None
+    return dict(kind="checkpoint", mode=proof["mode"], task=proof["task"],
+                thread=thread, turn=turn, outcome=status)
+
+
+def decide(data):
+    """Re-evaluate one projection, without importing any live adapter."""
+    _check(data)
+    c, w = data["controls"], data["workspace"]
+    a = _authority(data, c["connection"])
     controls = Controls(authority=a, generation=c["connection"], connected=c["connected"],
                         sandbox=c["sandbox"], approval=c["approval"],
                         steering=c["steering"], blocked=c["blocked"])
@@ -248,7 +306,7 @@ def request_allowed(d, request, action):
     """Query a simulated response only. Never dispatch anything from a trace."""
     check_decision(d)
     fields = {"accept": "can_accept", "decline": "can_decline",
-              "cancel": "can_decline", "answer": "can_answer"}
+              "cancel": "can_decline", "answer": "can_answer", "skip": "can_answer"}
     if not _identifier(request) or type(action) is not str or action not in fields:
         raise ValueError("Invalid replay action")
     return any(r["request"] == request and r[fields[action]] for r in d["decisions"])

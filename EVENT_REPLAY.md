@@ -4,6 +4,10 @@ Phase 3 development · Linux reference v1.1.0 at `190521e`
 
 Use a short trace to answer a specific question. For example, did a delayed completion release the workspace, which execution could Stop target, and did a stale approval button cause a reply?
 
+## Recording compatibility
+
+Phase 3.1 exports `workbench-events-v2`. Older development traces lack the decision evidence needed to verify task writes and disputed requests. Capture the scenario again with the updated build. The verifier rejects earlier traces, even if their visible decisions match.
+
 ## Record a private trace
 
 1. Open **Settings → Diagnostics → Session trace** in the Phase 3 build. Choose **Start** shortly before the event of interest. Recording is off on launch.
@@ -33,6 +37,15 @@ Use `--expect` for independent verification. Supply a JSON array with one object
 | 0 | Policy consistency passed. With an expectations file, every intermediate observation also matched. |
 | 1 | A policy discrepancy or expectation mismatch was found. Review the first differing step. |
 | 2 | Input was unreadable, malformed, oversized or incomplete. |
+
+## Interpreting an observation
+
+- A response marks an attempt after the request ID was reserved. A conflict requires a single recorded rejection, including when transport fails. A server resolution can legitimately produce no outgoing action.
+- Submit and Skip share the same permission check and have distinct action labels. A delayed click on a detached question card cannot respond to a replacement with the same request ID.
+- A checkpoint uses the decision at the store boundary. Replay compares its task, execution, terminal outcome and activity with that decision. A later Git refresh can update the original checkpoint. Deleted or unchanged records do not generate new write attempts.
+- An attempt cannot establish delivery or durable storage. Independent tests compare the recorder with the simulated transport and disposable task store.
+
+If you supply `--expect`, the entire array must be present. An empty array, JSON `null` or an incomplete set of steps returns exit code 2. Omitting the option runs the consistency check alone.
 
 ## Limits and privacy
 

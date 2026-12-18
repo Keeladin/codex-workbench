@@ -27,7 +27,8 @@ MODULES=tuple(name+".py" for name in """agent_activity agent_inspector agent_poo
 DOCS=("README.md","SECURITY.md","INSTALL.md","CHANGELOG.md","RELEASE_CANDIDATE.md","RELEASE_ACCEPTANCE.md","RECOVERY_GUARANTEES.md","LICENSE")
 DOCS+=("ROADMAP.md","EVENT_REPLAY.md")
 ASSETS=("assets/codex-workbench.svg",)
-TESTS=("smoke_ui.py","test_agents_worktrees.py","test_app_server_lifecycle.py","test_core.py","test_preferences_diagnostics.py","test_security_stability.py","test_workflow.py","test_distribution.py","test_supervision_sequences.py","test_supervision.py","test_transition_replay.py","test_execution_flow.py","test_launch_consistency.py","test_launch_boundaries.py","test_evidence_retention.py","test_file_revisions.py","test_event_trace.py","test_live_events.py","test_replay_policy.py")
+TESTS=("smoke_ui.py","test_agents_worktrees.py","test_app_server_lifecycle.py","test_core.py","test_preferences_diagnostics.py","test_security_stability.py","test_workflow.py","test_distribution.py","test_supervision_sequences.py","test_supervision.py","test_transition_replay.py","test_execution_flow.py","test_launch_consistency.py","test_launch_boundaries.py","test_evidence_retention.py","test_file_revisions.py","test_event_trace.py","test_live_events.py","test_replay_policy.py",
+       "test_response_trace.py","test_checkpoint_trace.py","test_question_trace.py")
 PACKAGING=("AGENTS.md","SUPERVISION.md","FINDINGS_REGISTER.md","packaging/findings.py","install_launcher.py","packaging/build_release.py","packaging/compare_releases.py","packaging/compare_agent_recovery.py","packaging/check_recovery.py","packaging/check_approvals.py","packaging/check_request_replay.py","packaging/codex-workbench","packaging/codex-workbench.desktop","packaging/maintainer.txt","packaging/metainfo.xml")
 SOURCE=tuple(sorted(MODULES+DOCS+ASSETS+TESTS+PACKAGING+(".gitignore",)))
 DEPENDS=("python3 (>= 3.12), python3-gi, gir1.2-gtk-4.0 (>= 4.22), "

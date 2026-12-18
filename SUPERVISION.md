@@ -198,3 +198,11 @@ Both supervisors enter through `live_events.dispatch`. Validate the envelope, ch
 The adapters continue to apply effects to GTK, transport requests, drafts, worktrees and local stores. The recorder observes the same boundaries, including re-entrant callbacks. It remains optional and isolated from permission decisions. The offline verifier reuses the live routing plan, execution authority and controls with sanitised inputs. It evaluates actions without contacting the server or modifying a task.
 
 Use [event replay](EVENT_REPLAY.md) to compare every step against independent expectations. Retain the original paired suites alongside recorded tests. Phase 4 owns durable action recovery. No trace confers live authority.
+
+### Phase 3.1 decision evidence
+
+The request ledger reserves each response before the shared dispatch hook records the attempt. An ID conflict is already reserved when adjudicated. A second reservation would suppress the rejection. The verifier independently checks that a conflict produced one refusal. A stale question card is bound to its original owner and cannot submit after replacement.
+
+For checkpoints, retain the authorising state and task binding at the instant the adapter schedules a write. An observer records the actual candidate entry separately. Recompute permission with the same execution policy offline and compare the two. Bare capability at event entry or exit cannot substitute for this decision. A refresh uses the original stored association, even when the operator has moved to a different conversation.
+
+A supplied expectations array is mandatory for the independent comparison verdict. The [developer matrix](RECOVERY_GUARANTEES.md#phase-31-decision-evidence) and original benchmark remain separate gates.

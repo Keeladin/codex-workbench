@@ -490,8 +490,9 @@ class AgentPool(Gtk.Box):
         wf=self.owner.workflow
         model=job.activity
         activity=(model.context[1],model.turn_id) if model else None
-        capture=job.authority.checkpoint(d["thread"],turn,d["task"],activity=activity,
-                                         complete=bool(model and not model.checkpoint_details_pending))
+        state=job.state
+        capture=state.decide(job.evidence).checkpoint(d["thread"],turn,d["task"],activity=activity,
+                                                     complete=bool(model and not model.checkpoint_details_pending))
         if capture is not Capture.SAVE:return
         local=wf.board is not None and wf.store.workspace==d["origin"]
         try:
@@ -499,16 +500,22 @@ class AgentPool(Gtk.Box):
             board=wf.board if local else store.load()
             task=next((t for t in board["tasks"] if t["id"]==d["task"] and t.get("agent")==d["id"]),None)
             if not task:return
-            event_trace.checkpoint(d["thread"],turn["id"])
             entry=checkpoint(task,d["cwd"],d["thread"],turn["id"],turn["status"],job.activity)
             entry["workspace"]=d["cwd"]
             def change(value):
-                if not refresh:return add_checkpoint(value,entry)
+                if not refresh:
+                    if not add_checkpoint(value,entry):return False
+                    event_trace.checkpoint(self.owner,job,entry,outcome=turn["status"],
+                                           activity=activity,task=d["task"],state=state)
+                    return True
                 # Update only the existing exact auto-checkpoint; never recreate a deleted record.
                 existing=next((c for c in value["checkpoints"] if (c["task"],c["thread"],c["turn"])==(entry["task"],entry["thread"],entry["turn"])),None)
                 if not existing:return False
                 if existing["text"]==entry["text"]:return False
-                existing["text"]=entry["text"];existing["workspace"]=entry["workspace"];return True
+                existing["text"]=entry["text"];existing["workspace"]=entry["workspace"]
+                event_trace.checkpoint(self.owner,job,entry,outcome=turn["status"],
+                                       activity=activity,task=d["task"],original=existing)
+                return True
             if not refresh and any((c["task"],c["thread"],c["turn"])==(entry["task"],entry["thread"],entry["turn"])
                                    for c in board["checkpoints"]):return True
             if local:return wf.mutate(change)
@@ -683,9 +690,11 @@ class AgentPool(Gtk.Box):
         return self.controls(job).can_answer(job.data["thread"],request["turn"],held=request.get("held",False))
 
     @event_trace.observe("answer", agent=True)
-    def answer_questions(self,ident,values,skip=False):
+    def answer_questions(self,ident,values,skip=False,*,card=None):
         job=self.request_job(ident)
-        if not self.can_answer_questions(ident):return
+        if not job or not self.can_answer_questions(ident):return
+        # RPC IDs may be reused after reconnect, even by another agent.
+        if card is not None and (self.request_widgets.get(ident) is not card or card.job_id!=job.data["id"]):return
         req=job.requests[ident]
         if req["method"]!=QUESTION_METHOD:return
         try:payload={"answers":{}} if skip else question_response(req["questions"],values)
@@ -735,7 +744,8 @@ class AgentPool(Gtk.Box):
             if req["method"]==QUESTION_METHOD:
                 card=self.request_widgets.get(ident)
                 if not isinstance(card,QuestionCard):
-                    card=QuestionCard(self,ident,req["questions"],req["blocking"]);self.request_widgets[ident]=card
+                    card=QuestionCard(self,ident,req["questions"],req["blocking"],job_id=job.data["id"])
+                    self.request_widgets[ident]=card
                 self.request_box.append(card);card.changed()
             else:
                 title,preview,allow,warning=req["preview"]

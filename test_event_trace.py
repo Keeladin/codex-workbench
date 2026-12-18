@@ -145,6 +145,30 @@ assert not set(sys.modules).intersection(('gi','backend','private_state','workfl
 """
         subprocess.run([sys.executable, "-IB", "-c", code, str(ROOT)], timeout=10, check=True)
 
+    def test_explicit_expectations_are_never_treated_as_absent(self):
+        for agent in (False, True):
+            win, t = exercise(self.root / str(agent), agent)
+            target = trace.export(win)
+            reference = self.root / "oracle.json"
+            valid = expected(agent)
+            wrong = deepcopy(valid)
+            wrong[0]["after"]["can_steer"] = True
+            with self.assertRaises(ValueError):
+                offline.replay(t.snapshot(), None)
+            for value, code in ((None, 2), ([], 2), ({}, 2), (False, 2), (wrong, 1), (valid, 0)):
+                reference.write_bytes(trace.encode(value))
+                for flag in ([], ["--json"]):
+                    with self.subTest(agent=agent, expected=type(value).__name__, code=code, flag=flag):
+                        result = subprocess.run([sys.executable, "-B", str(ROOT/"event_replay.py"),
+                                                 str(target), "--expect", str(reference), *flag],
+                                                cwd=self.root, capture_output=True, text=True,
+                                                env={"HOME":str(self.root)}, timeout=10)
+                        self.assertEqual(result.returncode, code, result.stderr)
+                        if code:
+                            self.assertEqual(result.stdout, "")
+            with self.assertRaises(ValueError):
+                offline.replay(dict(t.snapshot(), format="workbench-events-v1"))
+
     def test_reject_ambiguous_oversized_and_non_regular_inputs(self):
         target = self.root / "input"
         for raw in (b'{"a":1,"a":2}', b'NaN', b'0.6', b' ' * (trace.MAX_BYTES+1)):
@@ -188,7 +212,11 @@ assert not set(sys.modules).intersection(('gi','backend','private_state','workfl
         with trace.track_event(win, None, dict(method=secret, id=secret)):
             trace.outgoing(win, None, "thread/resume", dict(threadId=secret, input=secret))
             with trace.track_event(win, None, dict(method=secret), replayed=True):
-                trace.checkpoint(secret, secret)
+                # Simulate a scoped late refresh in a nested delivery. Unbound
+                # checkpoints are invalid even inside a well-formed frame.
+                saved = dict(task=secret, thread=secret, turn=secret)
+                trace.checkpoint(win, None, dict(saved), task=secret, outcome="completed",
+                                 activity=(secret, secret), original=saved)
             trace.response(secret, {"decision": "decline", "text":secret})
         data = t.snapshot()
         self.assertNotIn(secret, json.dumps(data))

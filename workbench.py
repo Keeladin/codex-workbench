@@ -1373,9 +1373,10 @@ class Workbench(Adw.ApplicationWindow):
             record["card"].erase();self.question_rows.remove(record["card"])
 
     @event_trace.observe("answer")
-    def answer_questions(self,ident,values,skip=False):
+    def answer_questions(self,ident,values,skip=False,*,card=None):
         if not self.can_answer_questions(ident):return
         record=self.questions[ident]
+        if card is not None and record["card"] is not card:return
         try:payload={"answers":{}} if skip else question_response(record["questions"],values)
         except ValueError as e:self.set_status(str(e));return
         self.remove_questions(ident)
@@ -3202,7 +3203,7 @@ class Workbench(Adw.ApplicationWindow):
                     self.agents.remove_request(job,ident)
                     self.agents.changed()
         self.render_approvals();self.update_controls()
-        try:self.rpc.reject(ident)
+        try:self.resolved_requests.dispatch_reserved(self.rpc,ident)
         except Exception:
             self.log("Conflicting request rejection uncertain. No retry.")
         self.set_status("Conflicting request ID · approval withheld")

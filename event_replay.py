@@ -11,7 +11,7 @@ from event_trace import (FORMAT, MAX_BYTES, MAX_FRAMES, MAX_INTENTS, EVENTS,
                          RPC, RESPONSES, ROUTES, encode)
 from execution_flow import Phase
 from live_events import Kind, plan
-from replay_policy import check_decision, decide, request_allowed
+from replay_policy import check_decision, checkpoint_intent, decide, request_allowed
 
 
 class Divergence(Exception):
@@ -36,7 +36,7 @@ def fields(row, names):
     require(type(row) is dict and row.keys() == set(names.split()))
 
 
-def _intent(effect, frame, surface, prior, replied):
+def _intent(effect, frame, surface, prior, replied, captures):
     """Re-plan the route and check issued effects without executing any."""
     require(type(effect) is dict)
     kind = effect.get("kind")
@@ -65,7 +65,9 @@ def _intent(effect, frame, surface, prior, replied):
         if key in replied:
             raise Divergence(seq, "duplicate response")
         replied.add(key)
-        if action in ("accept", "answer") and not request_allowed(prior, request, action):
+        if action in ("answer", "skip") and action != frame["event"]:
+            raise Divergence(seq, "question response")
+        if action in ("accept", "answer", "skip") and not request_allowed(prior, request, action):
             raise Divergence(seq, "response authority")
     elif kind == "rpc":
         fields(effect, "kind action thread turn")
@@ -76,23 +78,39 @@ def _intent(effect, frame, surface, prior, replied):
             if not allowed or prior["stop_target"] != target:
                 raise Divergence(seq, "execution target")
     elif kind == "checkpoint":
-        fields(effect, "kind thread turn")
-        require(identifier(effect["thread"]) and identifier(effect["turn"]))
+        fields(effect, "kind mode thread turn task outcome")
+        require(all(identifier(effect[k]) for k in ("thread", "turn", "task")))
+        proof = next(captures, None)
+        before = frame["before"]
+        permitted = checkpoint_intent(proof, surface, before["controls"]["connection"])
+        if permitted != effect:
+            raise Divergence(seq, "checkpoint assignment")
+        if effect["mode"] == "create" and frame["event"] == "turn/completed":
+            # A completion can clear the live identity before saving. Compare
+            # against the incoming event and the association at entry as well.
+            state = before["state"]
+            route = next((r for r in frame["intents"] if r.get("kind") == "route"), None)
+            if (not route or route["turn"] != effect["turn"] or route["thread"] != effect["thread"]
+                    or (state["turn"] == effect["turn"] and not state["linked_task"])):
+                raise Divergence(seq, "completion ownership")
     else:
         raise ValueError("Invalid intent")
 
 
-def replay(record, expected=None):
+_NO_ORACLE = object()
+
+
+def replay(record, expected=_NO_ORACLE):
     """Return observations only. An independent oracle must cover every step."""
     fields(record, "format dropped frames")
     require(record["format"] == FORMAT and type(record["dropped"]) is int and record["dropped"] == 0)
     frames = record["frames"]
     require(type(frames) is list and 1 <= len(frames) <= MAX_FRAMES)
-    if expected is not None:
+    if expected is not _NO_ORACLE:
         require(type(expected) is list and len(expected) == len(frames))
     results, replied, segment = [], set(), 0
     for seq, frame in enumerate(frames, 1):
-        fields(frame, "seq segment event replayed before after decision intents")
+        fields(frame, "seq segment event replayed before after decision intents checkpoints conflict")
         require(type(frame["segment"]) is int and max(1, segment) <= frame["segment"] <= segment + 1)
         segment = frame["segment"]
         require(type(frame["seq"]) is int and frame["seq"] == seq and type(frame["replayed"]) is bool)
@@ -104,11 +122,24 @@ def replay(record, expected=None):
         require(frame["after"]["surface"] == surface)
         if after != check_decision(frame["decision"]):
             raise Divergence(seq, "supervision policy")
+        require(type(frame["checkpoints"]) is list and len(frame["checkpoints"]) <= MAX_INTENTS)
+        require(all(type(effect) is dict for effect in frame["intents"]))
+        captures = iter(frame["checkpoints"])
         for effect in frame["intents"]:
-            _intent(effect, frame, surface, before, replied)
+            _intent(effect, frame, surface, before, replied, captures)
+        writes = [(i["mode"], i["thread"], i["turn"], i["task"])
+                  for i in frame["intents"] if i["kind"] == "checkpoint"]
+        require(len(writes) == len(frame["checkpoints"]))
+        if len(set(writes)) != len(writes):
+            raise Divergence(seq, "duplicate checkpoint")
+        require(optional(frame["conflict"]))
+        if frame["conflict"] is not None:
+            refusal = dict(kind="response", action="reject", request=frame["conflict"])
+            if refusal not in frame["intents"]:
+                raise Divergence(seq, "missing conflict rejection")
         result = dict(seq=seq, segment=segment, surface=surface, event=frame["event"], replayed=frame["replayed"],
                       before=before, after=after, intents=frame["intents"])
-        if expected is not None:
+        if expected is not _NO_ORACLE:
             oracle = expected[seq - 1]
             require(type(oracle) is dict and oracle.keys() == result.keys())
             for key in result:
@@ -147,17 +178,18 @@ def main(args=None):
     parser.add_argument("--json", action="store_true", help="Print sanitised observations")
     options = parser.parse_args(args)
     try:
-        rows = replay(load(options.trace), load(options.expect) if options.expect else None)
+        expected = load(options.expect) if options.expect is not None else _NO_ORACLE
+        rows = replay(load(options.trace), expected)
         if options.json:
             print(encode(rows).decode("ascii"))
         else:
-            mode = "Independent expectations matched" if options.expect else "Policy consistency only"
+            mode = "Independent expectations matched" if expected is not _NO_ORACLE else "Policy consistency only"
             print(f"{mode} · {len(rows)} steps · no actions executed")
     except Divergence as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except (ValueError, TypeError, KeyError, OSError, RecursionError, OverflowError):
-        print("Invalid, incomplete or unreadable replay input", file=sys.stderr)
+        print("Invalid, incomplete or unreadable input. Use a v2 trace and a complete expectations array if supplied.", file=sys.stderr)
         return 2
     return 0
 

@@ -37,9 +37,12 @@ class AttachmentBar(Gtk.ScrolledWindow):
         self.set_visible(bool(self.owner.attachments or self.owner.selected_skills))
 
 class QuestionCard(Gtk.Box):
-    def __init__(self,owner,ident,questions,blocking):
+    def __init__(self,owner,ident,questions,blocking,*,job_id=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL,spacing=8)
         self.owner=owner;self.ident=ident;self.questions=questions;self.fields={}
+        # A queued signal may arrive after this request has been retired. Keep
+        # the original owner key for observation without retaining the job.
+        self.job_id=job_id
         self.add_css_class("composer")
         heading=label("Agent questions" if blocking else "Agent questions · nonblocking")
         heading.add_css_class("heading");self.append(heading)
@@ -74,7 +77,7 @@ class QuestionCard(Gtk.Box):
         self.submit.connect("clicked",self.submit_answers);controls.append(self.submit)
         self.skip=Gtk.Button(label="Skip")
         self.skip.set_tooltip_text("Explicitly send no answers; no default choice will be made")
-        self.skip.connect("clicked",lambda *_:owner.answer_questions(ident,{},skip=True));controls.append(self.skip)
+        self.skip.connect("clicked",lambda *_:owner.answer_questions(ident,{},skip=True,card=self));controls.append(self.skip)
         self.append(controls);self.changed()
 
     def values(self):
@@ -97,7 +100,7 @@ class QuestionCard(Gtk.Box):
         self.submit.set_sensitive(active and complete);self.skip.set_sensitive(active)
 
     def submit_answers(self,*_):
-        self.owner.answer_questions(self.ident,self.values())
+        self.owner.answer_questions(self.ident,self.values(),card=self)
 
     def erase(self):
         # Secret inputs are not written to diagnostics or history. Clear widget data

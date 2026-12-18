@@ -41,6 +41,11 @@ The first observed version is evidence of a failure by that version. A regressio
 | D17 | G02 | An in-flight read could overwrite live patch B with stale A. The operation check compared the file type after replacing the revision. | Phase 2.3 compares exact immutable revisions before replacement, keeps conflicts across reads and applies resume notices once in order. |
 | D18 | G02 | Completed file operations exhausted 512 preview slots. A separate path ignored a fresh completion for a pinned patch after a failed read. | Phase 2.3 frees payloads. Phase 2.4 retires the exact completed revision even if it never became actionable. Test late active replay and a racing older completion separately. |
 | D19 | G02 | When retention filled, the click guard rejected a command that still looked actionable. | Refresh requests without item evidence at the transition. Show why acceptance is unavailable, preserve decline and keep observed commands usable. |
+| D22 | G02 | Conflict retirement skipped the trace hook on the direct rejection path. | Record both transport paths after reservation. Match each conflict to its one rejection even when dispatch fails. |
+| D23 | G02, G03 | General execution capability at frame boundaries did not describe the exact write. | Replay authorisation at capture time. Match task, activity, thread, turn, outcome and original record for a refresh. |
+| D24 | Replay | A null document was treated as omission of the expectations argument. | Use an explicit sentinel for absence and require a complete array for a supplied oracle. |
+| D25 | G02 | Two valid question actions were represented by the same class. | Distinguish answer and skip while omitting all answer content. |
+| D26 | G02 | A queued callback lost its originating job after request retirement. | Use the original question card and job. Never apply a stale callback to a replacement. |
 
 ## Supervision branch
 
@@ -197,6 +202,22 @@ Counts overlap. Retain the independent expectations and prior passing effects. S
 D20 stays with the packaging maintainer for the next documentation pass. Use the source archive for missing references. D21 stays with the Linux desktop maintainer for the next maintenance build. One optional self-test crashed during GTK icon lookup. Ten repeats and five normal starts passed. The cause is unknown. Retest ordinary startup and the mandatory GTK suite if it recurs. Escalate a failure in normal use or a required check.
 
 ## Verification matrix
+
+### Phase 3.1 decision evidence
+
+The independent review used `f026e57` as its candidate. Developer reproduction and retest used that commit as the control. Each entry below counts a passing observation on the same private driver. The rows total 158 checks. The ten modified checkpoint copies are assertions within the four checkpoint cases. The native question rows include both D25 and D26.
+
+| Check | Original | Corrected | Permanent coverage |
+| --- | ---: | ---: | --- |
+| Response attempts and transport calls | 24/120 | 120/120 | `test_response_trace.py` |
+| Direct decline, conflict and uncertain delivery | 2/6 | 6/6 | `test_response_trace.py` |
+| Checkpoint scope and task binding | 0/4 | 4/4 | `test_checkpoint_trace.py` |
+| Independent oracle handling | 16/20 | 20/20 | `test_event_trace.py` |
+| Native question controls and retired callbacks | 3/8 | 8/8 | `test_question_trace.py` plus native review |
+
+Compare store attempts before persistence. Recovery may save a previously verified turn after the live binding is cleared. A final Git refresh updates only an existing checkpoint. Include refused writes, duplicate evidence, mismatched targets, unlinked and superseded work, request-ID reuse and recorder failure. Keep this group separate from the 544-case benchmark. Independent acceptance remains outstanding.
+
+### Earlier desktop comparison
 
 The desktop comparison below uses the 1.0.16 runner on both releases. Counts are passing cases out of the cases in that group. These fixtures exercise selected boundaries. Continue running the other checks below and the full [release checklist](RELEASE_ACCEPTANCE.md).
 

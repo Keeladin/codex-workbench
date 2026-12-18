@@ -145,7 +145,9 @@ Windows development stays separate from Linux maintenance until the Linux refere
 ## Phase 3 event replay
 
 - Keep the Linux v1.1.0 reference immutable. Compare by commit and artifact digest even if builds share a version string.
-- Run `/usr/bin/python3 -B -m unittest test_live_events test_event_trace test_replay_policy`. Compare the exact intermediate controls and actions with independent expectations on both surfaces. Check the original unmodified benchmark separately with recording off and on.
+- Run `/usr/bin/python3 -B -m unittest test_live_events test_event_trace test_replay_policy test_response_trace test_checkpoint_trace test_question_trace`. Compare the exact intermediate controls and actions with independent expectations on both surfaces. Check the original unmodified benchmark separately with recording off and on.
 - Exercise opt-in, pause, clear, export failure, retry and private permissions on a disposable native desktop profile. Confirm support reports and packages exclude trace data.
 - Verify that replay rejects dropped, malformed and oversized inputs, mismatched targets, duplicate replies and stale permissions. Require offline replay with no GTK, RPC, account or task-store dependencies.
+- Compare all 120 recorded replies against the transport, including the 96 conflicts. Check uncertain delivery separately. Match checkpoint attempts to the disposable task store before saving. Reject the ten altered copies, a duplicated matching proof and a checkpoint copied into an unlinked completion.
+- Run the four explicit-null CLI checks and the 16 controls. Exercise both question buttons, resolution, late callbacks and reused IDs on both surfaces. Confirm answers never enter a trace.
 - Use the [event replay guide](EVENT_REPLAY.md) for reproduction. Report exploratory comparisons separately. Preserve the owner decision for any merge or release.

@@ -550,7 +550,10 @@ class WorkflowPanel(Gtk.Box):
         activity=(model.context[1],model.turn_id) if model else None
         complete=bool(model and (not model.checkpoint_details_pending or
                       (turn.get("itemsView")=="full" and complete_activity(turn,self.owner.thread_id))))
-        capture=self.owner.session.checkpoint(turn,assigned=bool(task),activity=activity,complete=complete)
+        session=self.owner.session
+        state=session.checkpoint_state(turn,assigned=bool(task),complete=complete)
+        capture=state.decide(session.evidence).checkpoint(
+            key[0],turn,task["id"],activity=activity,complete=complete)
         if capture is Capture.WITHHOLD:return
         if capture is Capture.PENDING:
             # Reconnected with lifecycle evidence only. Keep the original task
@@ -560,10 +563,12 @@ class WorkflowPanel(Gtk.Box):
             else:self.message("Could not save checkpoint status · recheck before closing.")
             return
         self.capture.pop(key,None)
-        event_trace.checkpoint(self.owner.thread_id,ident)
         entry=checkpoint(task,self.store.workspace,self.owner.thread_id,ident,turn["status"],model)
         def change(board):
             added=add_checkpoint(board,entry)
+            if added:
+                event_trace.checkpoint(self.owner,None,entry,outcome=turn["status"],
+                                       activity=activity,task=task["id"],state=state)
             current=next((t for t in board["tasks"] if t["id"]==task["id"]),None)
             if current and (current.get("pending") or {}).get("turn")==ident and current["pending"]["thread"]==self.owner.thread_id:
                 current.pop("pending")
@@ -581,11 +586,16 @@ class WorkflowPanel(Gtk.Box):
         if original["thread"]!=thread or original["turn"]!=model.turn_id:return
         updated=checkpoint(task,workspace,thread,model.turn_id,phase,model)
         local=self.board is not None and self.store.workspace==workspace
+        def change(board):
+            if not refresh_checkpoint(board,original,updated):return False
+            event_trace.checkpoint(self.owner,None,updated,outcome=phase,task=task["id"],
+                                   activity=(thread,model.turn_id),original=original)
+            return True
         try:
-            if local:self.mutate(lambda b:refresh_checkpoint(b,original,updated))
+            if local:self.mutate(change)
             else:
                 store=WorkflowStore(self.directory,workspace);board=store.load()
-                if refresh_checkpoint(board,original,updated):store.save(board)
+                if change(board):store.save(board)
         except Exception:
             self.message("Final checkpoint observation could not be saved. Recheck Git state.")
         finally:model.final_checkpoint=None
