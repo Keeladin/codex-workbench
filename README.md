@@ -13,6 +13,8 @@ Install or refresh the custom GNOME application icon and user-local launcher wit
 The scalable original icon is `assets/codex-workbench.svg`. The launcher retains the existing
 application ID and works with the GNOME application grid and pinned dock icon.
 
+For development, see the [shared supervision design](SUPERVISION.md) and [recovery guarantees](RECOVERY_GUARANTEES.md) in the source archive.
+
 ## Getting started
 
 Open **Getting Started** to choose an existing local project directory or create one in the native folder chooser, detect/install the official CLI (user-local npm installation), sign in through your existing terminal/browser or device code, and connect. Existing authenticated installations connect automatically. Workbench remembers your selected workspace; without one, conversations and the integrated terminal are disabled. Workbench uses existing CLI authentication and does not store credentials.

@@ -13,12 +13,13 @@ This is the original intake for each issue. Use `list` for the current dispositi
 | D11 | 1.0.16 | G03 | Foreground retry reads unrelated details | Medium · schedule |
 | D12 | 1.0.16 | G01, G03 | Recheck can remain disabled after a retry race | Medium · schedule |
 | D13 | 1.0.17 | G02 | A late command or directory change can leave an old approval actionable | High · hold |
+| D14 | 1.0.18 | G02 | A changed pending RPC request can leave the original approval actionable | High · hold |
 
 The independent review of `f9efc63` found the same failures on `29d05c4`. Their introduction is unknown. The original 48 comparisons all passed on the candidate. Another 21 of 38 exploratory cases passed. Keep these groups separate and preserve the original fixtures for the next correction.
 
 The [1.0.17 candidate matrix](RECOVERY_GUARANTEES.md#linux-1017-candidate) records the developer retest. The independent reviewer closed D09, D11 and D12 on `6797036`. D10 reopened as a failed acceptance check because a command could recover from a file change with the same ID. D13 records a separate ordering failure. Both affected 1.0.16 and 1.0.17.
 
-Use [the 1.0.18 matrix](RECOVERY_GUARANTEES.md#linux-1018-candidate) for developer results and the private register for current status. Retest D10 and D13 separately before closing either ID.
+Use [the 1.0.18 matrix](RECOVERY_GUARANTEES.md#linux-1018-candidate) for developer results and the private register for current status. The independent reviewer closed D10 and D13 on `8a5385e`. D14 concerns a second request with changed content. See the [architecture comparison](RECOVERY_GUARANTEES.md#supervision-branch) for developer evidence. Keep D14 open pending independent verification.
 
 ## Where findings live
 

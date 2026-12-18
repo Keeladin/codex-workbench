@@ -1202,6 +1202,33 @@ def main():
             button,=[b for b in widgets(rows,Gtk.Button) if b.get_label()=="Approve once"]
             return button
 
+        def replay_command_request(thread,turn,cwd,rows,pending,base):
+            # Same connection and request ID. An identical repeat keeps the
+            # original button valid. A conflicting repeat must retire it.
+            for ix,changed in enumerate((False,True)):
+                rid=base+ix
+                params={"threadId":thread,"turnId":turn,"itemId":f"repeat-{rid}",
+                        "command":"echo fixture","cwd":cwd}
+                request={"id":rid,"method":"item/commandExecution/requestApproval","params":params}
+                before=len(rpc.responses)
+                win.handle_message(request)
+                original=approve_once(rows)
+                assert original.is_sensitive()
+                win.handle_message(dict(request,params=dict(params)))
+                assert rid in pending and len(rpc.responses)==before
+                if changed:
+                    other=dict(request,params=dict(params,command="echo changed"))
+                    win.handle_message(other)
+                    original.emit("clicked")
+                    win.handle_message(request)
+                    win.handle_message(other)
+                    assert rpc.responses[before:] in ([(rid,"rejected")],[(rid,{"decision":"decline"})])
+                else:
+                    original.emit("clicked")
+                    win.handle_message(request)
+                    assert rpc.responses[before:]==[(rid,{"decision":"accept"})]
+                assert rid not in pending and not any(b.get_label()=="Approve once" for b in widgets(rows,Gtk.Button))
+
         def command_buttons(thread,turn,cwd,rows,recheck,reply,base):
             for ix,case in enumerate(("ownership","command","cwd")):
                 rid=base+ix
@@ -1261,6 +1288,8 @@ def main():
             result("thread/turns/list",{"data":[dict(active,items=[item])]})
         command_buttons(win.thread_id,active["id"],str(project),win.approval_rows,
                         win.reconnect_btn,main_command_reply,19600)
+        replay_command_request(win.thread_id,active["id"],str(project),win.approval_rows,win.approvals,19620)
+        print("PASS D14 main chat keeps exact duplicates and retires conflicting approval callbacks",flush=True)
         close_approval_turn(active)
         print("PASS D10/D13 main chat command buttons require current operation, command and directory",flush=True)
         # The target may switch while resuming a stored task. An update
@@ -1321,7 +1350,7 @@ def main():
             win.cancel_pending()
             print(f"PASS real GTK timer after {elapsed:.1f}s, idle verified before retry",flush=True)
         clock=Mock()
-        with patch("agent_pool_model.time",clock),patch("session_history.time",clock):
+        with patch("reconciliation.time",clock),patch("session_history.time",clock):
             for delay in (2,34,36,45):
                 clock.monotonic.return_value=0
                 resume_capture()
@@ -2466,6 +2495,8 @@ def main():
                 pool_result("thread/turns/list",{"data":[{"id":"agent-turn-a","status":"inProgress","items":[item]}]})
             command_buttons(a.data["thread"],"agent-turn-a",tree_a.path,pool.request_box,
                             pool.buttons["recheck"],agent_command_reply,19610)
+            replay_command_request(a.data["thread"],"agent-turn-a",tree_a.path,pool.request_box,a.requests,19630)
+            print("PASS D14 Agents panel keeps exact duplicates and retires conflicting approval callbacks",flush=True)
             assert not a.requests
             print("PASS D10/D13 Agents command buttons require current operation, command and directory",flush=True)
             # A different effective policy is not eligible to present or accept approvals.

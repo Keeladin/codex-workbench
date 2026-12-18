@@ -1,19 +1,21 @@
 """Human-supervised parallel Codex conversations with exact session/turn routing."""
 from rpc_protocol import ProtocolError,HistoryOverflow
-from session_history import request_turn_page
-from execution_evidence import valid_live_item,ExecutionEvidence,unresolved_events,complete_activity
+from session_history import inspect_execution_history, request_turn_page
+from execution_evidence import valid_live_item,ExecutionEvidence,InterruptResult,unresolved_events,complete_activity
 import copy
 from pathlib import Path
 import threading
 import uuid
 from gi.repository import Adw,Gtk,GLib
 from inspector_views import column,row,label,action,scrolled,clear_list,expanded_preview
-from agent_pool_model import (AgentJob,AgentStore,ACTIVE,ROLES,MAX_AGENTS,RECHECK_PAGE_SIZE,new_agent,verify_thread,
-                              disconnected_status,restore_failed_delegation,reconcile_agent,
-                              inspect_execution_history,inspect_turn_history,terminal_conflict)
+from agent_pool_model import (AgentJob,AgentStore,ACTIVE,ROLES,MAX_AGENTS,MAX_ROSTER,new_agent,verify_thread,
+                              disconnected_status,restore_failed_delegation)
+from reconciliation import (RECHECK_PAGE_SIZE, classify_history, inspect_turn_history,
+                            terminal_conflict, execution_identity)
+from supervision import Capture, Controls, Workspace, missing_review
 from agent_activity import abbreviated,TurnActivity
 from agent_snapshot import snapshot_workspace,compare_snapshots,format_comparison
-from session_controller import TERMINAL,archived_resume_error,writer_resume_error,execution_identity
+from session_controller import TERMINAL,archived_resume_error,writer_resume_error
 from qol_ui import accessible
 from interaction import QUESTION_METHOD,parse_questions,question_response
 from interaction_ui import QuestionCard
@@ -68,9 +70,25 @@ class AgentPool(Gtk.Box):
     def active(self):
         return [j for j in self.jobs.values() if j.active]
 
+    def workspace(self, *, primary=False):
+        return Workspace(primary, tuple(job.authority for job in self.jobs.values()),
+                         bool(self.working or any(j.reconciling for j in self.jobs.values())),
+                         bool(self.finalizing))
+
     @property
     def blocking(self):
-        return self.working or bool(self.active) or bool(self.finalizing) or any(j.reconciling for j in self.jobs.values())
+        return self.workspace().blocked_by_agents
+
+    def controls(self,job):
+        return Controls(
+            authority=job.authority, connected=self.connected() and self.jobs.get(job.data["id"]) is job,
+            generation=self.owner.transport_generation, sandbox=job.data["sandbox"],
+            approval=job.data["approval"], steering=job.steering, blocked=bool(job.requests))
+
+    def can_recheck(self,job):
+        return self.controls(job).can_recheck(
+            missing=missing_review(job.file_previews,job.requests.values()),
+            reading=bool(job.checkpoint_read or job.reconciling))
 
     def selected(self):return self.jobs.get(self.chosen)
 
@@ -107,8 +125,8 @@ class AgentPool(Gtk.Box):
                     and not o.git_inspector.operation and not o.integrations.blocking and not o.workflow.blocking)
 
     def can_launch(self):
-        return bool(self.connected() and self.free_primary() and not self.working and not self.finalizing and not self.error
-                    and len(self.active)<MAX_AGENTS and len(self.jobs)<100 and not any(j.evidence.interrupt or j.reconciling or j.needs_recheck for j in self.jobs.values()))
+        return self.workspace(primary=not self.free_primary()).allows_launch(
+            connected=self.connected(), capacity=MAX_AGENTS, roster_limit=MAX_ROSTER, error=self.error)
 
     def say(self,text):
         self.status.set_text(text);self.owner.set_status(text)
@@ -162,13 +180,10 @@ class AgentPool(Gtk.Box):
         button=self.buttons["recheck"]
         button.set_icon_name("edit-undo-symbolic" if archived else "view-refresh-symbolic")
         button.set_tooltip_text(tip);accessible(button,tip)
-        missing_preview=job and any(r["method"] in REVIEWABLE and (job.file_previews.blocked(r["params"]) or
-                                  (r["method"]==FILE_APPROVAL and not job.file_previews.available(r["params"])))
-                                  for r in job.requests.values())
-        self.buttons["recheck"].set_sensitive(bool(job and (job.needs_recheck or job.checkpoint_pending or missing_preview) and not job.checkpoint_read and job.data["thread"] and self.connected() and not job.reconciling and not job.launch_pending and not job.evidence.interrupt))
-        running=bool(job and job.assignment_verified and self.connected())
-        self.buttons["steer"].set_sensitive(running and not job.steering and not job.requests if job else False)
-        self.buttons["stop"].set_sensitive(bool(job and self.connected() and job.execution.can_stop))
+        controls=self.controls(job) if job else None
+        self.buttons["recheck"].set_sensitive(bool(job and self.can_recheck(job)))
+        self.buttons["steer"].set_sensitive(bool(controls and controls.can_steer))
+        self.buttons["stop"].set_sensitive(bool(controls and controls.can_stop))
         self.activity_btn.set_sensitive(bool(job and job.activity))
         self.output_btn.set_sensitive(bool(job and job.output))
         if job:
@@ -427,7 +442,7 @@ class AgentPool(Gtk.Box):
             if job.completed(turn):
                 if job.file_previews.needs_capture(job.data["thread"],turn):
                     job.activity.checkpoint_details_pending=True
-                self.clear_requests(job);job.steering=False;job.live=False;job.items.clear();job.file_previews.clear();job.messages.clear()
+                self.clear_requests(job);job.steering=False;job.live=False;job.file_previews.clear();job.messages.clear()
                 if job.needs_recheck:
                     # Neither an unverified completion nor an older completion
                     # can establish quiescence. Never checkpoint a mixed snapshot.
@@ -477,10 +492,11 @@ class AgentPool(Gtk.Box):
     def task_checkpoint(self,job,turn,refresh=False):
         d=job.data
         wf=self.owner.workflow
-        execution=job.execution
-        if (not execution.can_checkpoint or not d["task"] or execution.status!=turn.get("status")
-                or execution.turn_id!=turn.get("id") or not job.activity
-                or job.activity.turn_id!=turn.get("id")):return
+        model=job.activity
+        activity=(model.context[1],model.turn_id) if model else None
+        capture=job.authority.checkpoint(d["thread"],turn,d["task"],activity=activity,
+                                         complete=bool(model and not model.checkpoint_details_pending))
+        if capture is not Capture.SAVE:return
         local=wf.board is not None and wf.store.workspace==d["origin"]
         try:
             store=wf.store if local else WorkflowStore(wf.directory,d["origin"])
@@ -530,7 +546,6 @@ class AgentPool(Gtk.Box):
         if not valid_live_item(method,p):
             if job.event_scope(p) or job.launch_pending or job.reconciling:
                 for disputed in job.file_previews.invalidate(p):
-                    if disputed[1]==job.data["turn"]:job.items.pop(disputed[2],None)
                     self.refresh_item_reviews(job,disputed)
                 if job.activity and job.activity.turn_id==p.get("turnId"):
                     job.activity.checkpoint_details_pending=True
@@ -590,10 +605,7 @@ class AgentPool(Gtk.Box):
             job.data["pending_turns"]=pending;self.save()
         if not replayed and not job.launch_pending and job.event_scope(p):
             key=job.file_previews.observe(method,p,checking=job.reconciling or not job.assignment_verified)
-            if key:
-                item=p.get("item") if method=="item/started" else None
-                job.file_previews.cache_command(job.items,key[2],item or {})
-                self.refresh_item_reviews(job,key)
+            if key:self.refresh_item_reviews(job,key)
         if (job.reconciling or job.launch_pending) and method:
             if len(job.buffer)>=200:raise ProtocolError("Agent reconciliation buffer full")
             job.buffer.append(m)
@@ -643,18 +655,15 @@ class AgentPool(Gtk.Box):
         self.update_actions()
 
     def request_preview(self,job,method,params):
-        return job.file_previews.review(method,params,job.items.get(params.get("itemId")))
+        return job.file_previews.preview(method,params)
 
     def server_request(self,job,m):
         p=m.get("params") or {};ident=m["id"];method=m["method"]
         if self.owner.resolved_requests.matches(ident,p) or ident in job.requests:return
-        active=job.assignment_verified and job.event_scope(p)
-        # A decision first seen during an unsuccessful check stays in memory
-        # only for the original assignment. Never show it until verified.
         d=job.data
-        hold=((not job.live or d.get("activity_incomplete")) and job.needs_recheck and job.event_scope(p)
-              and d["turn"]==d["assignment_turn"] and d["turn"] not in job.evidence.outcomes
-              and not d.get("untracked_turn") and not d.get("outcome_conflict"))
+        controls=self.controls(job)
+        active=controls.can_answer(p.get("threadId"),p.get("turnId"))
+        hold=not active and controls.can_queue(p)
         try:
             if method==PERMISSION_APPROVAL:
                 self.owner.resolved_requests.reply_once(self.owner.rpc,ident,p,{"permissions":{},"scope":"turn"})
@@ -691,8 +700,9 @@ class AgentPool(Gtk.Box):
 
     def can_answer_questions(self,ident):
         job=self.request_job(ident)
-        return bool(job and self.connected() and job.assignment_verified
-                    and not job.requests[ident].get("held") and job.requests[ident]["turn"]==job.data["turn"])
+        if not job:return False
+        request=job.requests[ident]
+        return self.controls(job).can_answer(job.data["thread"],request["turn"],held=request.get("held",False))
 
     def answer_questions(self,ident,values,skip=False):
         job=self.request_job(ident)
@@ -713,12 +723,11 @@ class AgentPool(Gtk.Box):
 
     def decide(self,job,ident,decision,reviewed_preview=None,reviewed_token=None):
         req=job.requests.get(ident)
-        if not req or req["method"] not in REVIEWABLE or decision not in ("accept","decline","cancel"):return
-        if reviewed_token is not None and reviewed_token is not req["token"]:return
-        if decision=="accept":
-            if job.data["approval"]=="never" or (reviewed_preview is not None and reviewed_preview!=req["preview"]):return
-            if not job.file_previews.can_accept(req["method"],req["params"],job.items.get(req["item"]),
-                                                req["preview"],reviewed_token,req["token"]):return
+        if not req or req["method"] not in REVIEWABLE:return
+        if reviewed_preview is not None and reviewed_preview!=req["preview"]:return
+        if not self.controls(job).allows_decision(
+                job.file_previews,req["method"],req["params"],decision,req["preview"],
+                reviewed_token,req["token"],held=req.get("held",False)):return
         self.respond(job,ident,{"decision":decision})
 
     def remove_request(self,job,ident):
@@ -763,12 +772,14 @@ class AgentPool(Gtk.Box):
 
     def steer_dialog(self,*_):
         job=self.selected()
-        if not job or not self.buttons["steer"].get_sensitive():return
+        if not job or not self.controls(job).can_steer:return
+        target=self.controls(job).target
         entry=Gtk.Entry(placeholder_text="Guidance for this exact turn",max_length=4000,text=job.steer_draft)
         turn=job.data["turn"]
         def apply():
             text=entry.get_text().strip()
-            if not text or not job.assignment_verified or job.data["turn"]!=turn or job.requests or job.steering or not self.connected():return
+            controls=self.controls(job)
+            if not text or not controls.can_steer or controls.target!=target:return
             job.steer_draft=text;job.steering=True;self.changed()
             def done(result):
                 job.steering=False
@@ -784,21 +795,25 @@ class AgentPool(Gtk.Box):
 
     def stop_dialog(self,*_):
         job=self.selected()
-        if not job or not self.buttons["stop"].get_sensitive():return
+        if not job or not self.controls(job).can_stop:return
+        target=self.controls(job).target
         turn=job.data["turn"]
         def stop():
-            if not job.execution.can_stop or job.data["turn"]!=turn or not self.connected():return
+            controls=self.controls(job)
+            if not controls.can_stop or controls.target!=target:return
             ticket=job.evidence.begin_interrupt(turn,self.owner.transport_generation)
             job.data["status"]="interrupting";self.changed(True)
             def settle(accepted):
-                if not job.evidence.finish_interrupt(ticket,self.owner.transport_generation):return
-                if (not accepted or ticket.conflict or job.data["turn"]!=turn
-                        or not job.live or job.unresolved):
+                outcome=job.evidence.settle_interrupt(
+                    ticket,self.owner.transport_generation,accepted,target=job.data["turn"],
+                    unresolved=not job.live or job.unresolved)
+                if outcome is InterruptResult.STALE:return
+                if outcome is InterruptResult.RECHECK:
                     if ticket.completion:job.evidence.remember(turn,ticket.completion["status"])
                     job.live=job.policy_verified=False
                     job.data["status"]="unverified"
                     self.say("Interrupt not confirmed · Recheck the agent")
-                elif ticket.completion:
+                elif outcome is InterruptResult.COMPLETE:
                     self.turn(job,ticket.completion)
                 elif job.data["status"]=="interrupting":
                     job.data["status"]="running" if job.policy_verified else "unverified"
@@ -829,7 +844,7 @@ class AgentPool(Gtk.Box):
 
     def recheck(self,*_):
         job=self.selected()
-        if not job or not self.buttons["recheck"].get_sensitive():return
+        if not job or not self.can_recheck(job):return
         d=job.data
         if job.checkpoint_pending:
             self.retry_checkpoint(job);return
@@ -840,7 +855,7 @@ class AgentPool(Gtk.Box):
         def proceed(restore):
             if (generation!=self.owner.transport_generation or self.selected() is not job
                     or self.jobs.get(ident) is not job or d["thread"]!=thread or d["cwd"]!=cwd
-                    or not d.get("archived") or not self.buttons["recheck"].get_sensitive()):return
+                    or not d.get("archived") or not self.can_recheck(job)):return
             self.check_job(job,restore)
         self.confirm("Restore archived agent?",f"{d['name']}\n{cwd}\nConversation {thread}\n\nRestore only this conversation and verify its runtime. No prompt will be sent.",
                      lambda:proceed(True),"Restore and Recheck",recheck_only=lambda:proceed(False))
@@ -969,7 +984,7 @@ class AgentPool(Gtk.Box):
                         self.save()
                         return "retry",None
                     if job.runtime_epoch!=epoch or d.get("pending_overflow"):return "retry",None
-                    return reconcile_agent(status,history.turns,history.cursor,job.buffer,round_start,d["turn"],d.get("pending_turns",[]))
+                    return classify_history(status,history.turns,history.cursor,job.buffer,round_start,d["turn"],d.get("pending_turns",[]))
                 def commit(state,turn,history):
                     if not current():return
                     if not d.get("outcome_conflict") and state=="terminal":
@@ -999,7 +1014,7 @@ class AgentPool(Gtk.Box):
                         # permissions. Confirm the live identity for Stop, not approvals.
                         changed_turn=bool(prior and prior!=turn["id"])
                         if changed_turn:
-                            d["turn"]="";d["untracked_turn"]=True;job.activity=None;job.items.clear();job.file_previews.clear();self.clear_requests(job)
+                            d["turn"]="";d["untracked_turn"]=True;job.activity=None;job.file_previews.clear();self.clear_requests(job)
                         # A missing launch acknowledgement is not proof of ownership,
                         # even when the current turn is uniquely identifiable. Never
                         # infer assignment provenance from a paginated history.
@@ -1007,9 +1022,7 @@ class AgentPool(Gtk.Box):
                         job.policy_verified=(not d.get("untracked_turn") and not d.get("activity_incomplete")
                                              and resumed_policy==(d["sandbox"],d["approval"]))
                         job.live=True
-                        restored=job.file_previews.reconcile(thread_id,turn,started=approval_check)
-                        for key,item in restored.items():
-                            job.file_previews.cache_command(job.items,key[2],item)
+                        job.file_previews.reconcile(thread_id,turn,started=approval_check)
                         self.turn(job,turn)
                         if d.get("activity_incomplete"):self.say("Activity incomplete · Stop only. Recheck for controls.")
                         elif not job.policy_verified:self.say("Active identity verified, but original turn or permissions differ. Only interruption is available.")
@@ -1099,7 +1112,7 @@ class AgentPool(Gtk.Box):
                 if job.data["status"] in ("not-started","failed"):self.restore_launch_task(job.data)
                 job.live=False;job.policy_verified=False;job.steering=False;job.reconciling=False;job.launch_pending=False;job.buffer=[]
             self.clear_requests(job)
-            job.reviewed.clear();job.items.clear();job.file_previews.clear()
+            job.reviewed.clear();job.file_previews.clear()
         self.changed(True)
 
     def close(self):

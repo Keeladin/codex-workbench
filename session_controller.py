@@ -5,45 +5,8 @@ from uuid import UUID
 
 from execution_evidence import ExecutionEvidence, TERMINAL, validate_turns, complete_activity
 
-def execution_identity(event):
-    """Requests and starts both identify work. Telemetry and RPC replies do not."""
-    params=event.get("params") or {}
-    if event.get("method")=="turn/started":
-        return (params.get("turn") or {}).get("id")
-    if "id" in event and event.get("method"):
-        return params.get("turnId")
-    return None
-
-
-def disputed_outcomes(turns,events=(),retained=None,*,fresh=True,withheld=()):
-    """A withheld outcome stays terminal even after a later manual check.
-
-    Once checkpoint attribution is excluded, inconsistent terminal labels
-    need not strand another execution. The same ID can never resume running.
-    An old launch acknowledgement, unlike fresh history, can lag completion.
-    """
-    retained=retained or {}
-    outcomes={i:status for i,status in retained.items() if i not in withheld}
-    disputed=set()
-    for event in events:
-        if event.get("method")!="turn/completed":continue
-        turn=(event.get("params") or {}).get("turn") or {}
-        ident,status=turn.get("id"),turn.get("status")
-        if isinstance(ident,str) and status in TERMINAL and outcomes.setdefault(ident,status)!=status:
-            disputed.add(ident)
-    for turn in turns:
-        ident,status=turn.get("id"),turn.get("status")
-        if status in TERMINAL:
-            if outcomes.setdefault(ident,status)!=status:disputed.add(ident)
-        elif fresh and status=="inProgress" and (ident in outcomes or ident in retained):
-            disputed.add(ident)
-    return disputed
-
-
-def new_runtime_activity(previous,status,already_active,initial=False):
-    """An idle-to-active edge can precede the identity of the next turn."""
-    return (status=="active" and not initial and
-            (previous in ("idle","systemError") or (previous!="active" and not already_active)))
+from reconciliation import disputed_outcomes, execution_identity, new_runtime_activity
+from supervision import Capture, ExecutionState
 
 
 def writer_resume_error(message,thread_id):
@@ -115,12 +78,24 @@ class SessionController:
     def excluded_turns(self):return self.evidence.excluded
 
     @property
-    def execution(self):
-        verified=(not self.verification_required and not self.awaiting_launch
-                  and self.operation is None and self.phase in ("running","uncertain")
-                  and not self.unbound_activity and not self.awaiting_history and not self.evidence.requests)
-        return self.evidence.record(self.turn_id,"inProgress",verified=verified,
-                                    assigned=self.phase=="running" and self.required_policy is None and not self.activity_incomplete)
+    def state(self):
+        return ExecutionState(
+            thread=self.thread_id, turn=self.turn_id,
+            phase="unverified" if self.phase=="uncertain" else self.phase,
+            live=not self.verification_required, checking=self.operation is not None,
+            launching=self.awaiting_launch, unresolved=bool(
+                self.verification_required or self.unbound_activity or self.pending_turns
+                or self.awaiting_history or self.evidence.requests or self.provisional_turn),
+            policy_verified=self.required_policy is None,
+            activity_complete=not self.activity_incomplete,
+            assignment=self.assignment_turn, adopted=self.assignment_turn is None,
+        )
+
+    @property
+    def authority(self):return self.state.decide(self.evidence)
+
+    @property
+    def execution(self):return self.authority.execution
 
     def remember_page(self,thread_id,turns):
         protected=self.pending_turns | self.awaiting_history | self.evidence.requests | {self.turn_id}
@@ -134,10 +109,7 @@ class SessionController:
                 if ident and ident not in self.finished:self.evidence.requests.add(ident)
 
     @property
-    def busy(self):
-        return bool(self.evidence.interrupt or self.verification_required or self.awaiting_launch or self.awaiting_history
-                    or self.evidence.requests or self.unbound_activity or self.operation is not None
-                    or self.phase in {"starting","running","interrupting","uncertain","archived"})
+    def busy(self):return self.authority.occupied
 
     def select(self, thread_id):
         self.thread_id = thread_id
@@ -362,12 +334,23 @@ class SessionController:
         self.excluded_turns.update(identities)
         self.require_recheck()
 
-    def can_checkpoint(self,turn,*,assigned=False):
+    def checkpoint(self,turn,*,assigned,activity,complete):
+        # Live completion clears the active binding. The exact persisted
+        # association, when present, is the only source of task ownership.
         ident=turn["id"]
-        verified=(not self.verification_required and not self.awaiting_launch
-                  and not self.unbound_activity and ident not in self.awaiting_history
-                  and not self.evidence.requests and ident!=self.turn_id and self.operation not in ("resume","reconcile"))
-        return self.evidence.record(ident,turn["status"],verified=verified,assigned=assigned).can_checkpoint
+        terminal=ExecutionState(
+            thread=self.thread_id, turn=ident, phase=turn["status"], live=False,
+            checking=self.operation in ("resume","reconcile"), launching=self.awaiting_launch,
+            unresolved=self.state.unresolved or self.turn_id is not None,
+            policy_verified=False, activity_complete=complete, assignment=ident if assigned else None,
+            linked_task=bool(assigned),
+        ).decide(self.evidence)
+        return terminal.checkpoint(self.thread_id,turn,assigned,activity=activity,complete=complete)
+
+    def can_checkpoint(self,turn,*,assigned=False):
+        """Eligibility only. Storage must also supply the actual activity binding."""
+        return self.checkpoint(turn,assigned=assigned,activity=(self.thread_id,turn["id"]),
+                               complete=True) is Capture.SAVE
 
     def observe_runtime(self,status):
         if status not in ("idle","systemError","active"):return

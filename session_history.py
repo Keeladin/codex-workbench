@@ -1,5 +1,7 @@
 """Conversation history paging, independent of agent lifecycle and GTK."""
 from dataclasses import dataclass
+from functools import partial
+from reconciliation import inspect_execution_history as inspect_history
 import hashlib
 import json
 from private_state import read_json, write_json
@@ -361,3 +363,8 @@ def page_messages(turns):
             if key in seen:continue
             seen.add(key)
             yield key,pair[0],pair[1]
+
+
+# Bind the item reader outside the execution model. Both adapters use
+# this boundary, while pure state tests have no dependency on local storage.
+inspect_execution_history = partial(inspect_history, read_page=request_turn_page)

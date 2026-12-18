@@ -11,6 +11,8 @@ For any review or fix, read [the findings register](FINDINGS_REGISTER.md), [rele
 
 ## Developer
 
+For execution changes, use the [shared supervision model](SUPERVISION.md). Define the permitted effects in the core, test both adapters and keep callbacks free of independent policy decisions. Retain the failing trace and its passing control. Check intermediate privileges and outgoing requests as well as the final display.
+
 - Read open findings before planning work. Reproduce the smallest failing case with matched controls on trusted builds. Inspect requested actions as well as final state. Preserve prior reproductions.
 - Record the investigation, fix commit and regression test against the same ID. Update the findings index, durable defect history and verification matrix with sanitised evidence. Leave verification and closure to the reviewer.
 - Run the [release checklist](RELEASE_ACCEPTANCE.md) before sign-off. Only the project owner approves distribution.

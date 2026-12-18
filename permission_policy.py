@@ -158,15 +158,24 @@ class FilePreviews:
             self.expected[key]=requested
         return preview
 
-    @staticmethod
-    def cache_command(cache,key,item):
-        operation=_Operation.from_item(item)
-        if operation is None or operation.method!=COMMAND_APPROVAL:
-            cache.pop(key,None)
-            return
-        if key not in cache and len(cache)>=512:
-            cache.pop(next(iter(cache)))
-        cache[key]={"command":operation.command,"cwd":operation.cwd}
+    def _command(self,key):
+        operation=self.observed.get(key)
+        if key in self.conflicts or operation is None or operation.method!=COMMAND_APPROVAL:
+            return None
+        return {"command":operation.command,"cwd":operation.cwd}
+
+    def command(self,params):
+        key=self.key(params)
+        if all(isinstance(k,str) for k in key):
+            return self._command(key)
+
+    @property
+    def commands(self):
+        """A detached diagnostic view. Controllers never use it for approval."""
+        return {key:value for key in self.observed if (value:=self._command(key)) is not None}
+
+    def preview(self,method,params):
+        return self.review(method,params,self.command(params))
 
     def can_accept(self,method,params,command,shown,token,current_token):
         """Validate the actual click against the same evidence as the card."""

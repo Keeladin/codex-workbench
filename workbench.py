@@ -37,17 +37,19 @@ import time
 import uuid
 from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
 from rpc_protocol import ProtocolError,HistoryOverflow
-from execution_evidence import valid_live_item,ResolvedRequests,validated_page,validate_turns,unresolved_events,complete_activity
+from execution_evidence import valid_live_item,Admission,InterruptResult,RequestLedger,ResolvedRequests,validated_page,validate_turns,unresolved_events,complete_activity
 from private_state import read_json, write_json, private_directory
 from session_controller import (SessionController, DraftStore, PendingRequest, is_reference_slash_command,
-                                archived_resume_error, writer_resume_error, disputed_outcomes, execution_identity, TERMINAL)
-from session_history import HistoryLimits, HistoryPager, PAGE_SIZE, page_messages, message_text, request_turn_page
+                                archived_resume_error, writer_resume_error, TERMINAL)
+from session_history import inspect_execution_history, HistoryLimits, HistoryPager, PAGE_SIZE, page_messages, message_text, request_turn_page
 from interaction import (QUESTION_METHOD,attachment,validate_attachments,build_input,display_input,parse_questions,question_response)
 from interaction_ui import AttachmentBar,QuestionCard
 from integrations_ui import IntegrationsPanel
 from workflow_ui import WorkflowPanel
 from agent_pool_ui import AgentPool
-from agent_pool_model import inspect_turn_history, inspect_execution_history, reconcile_agent, terminal_conflict
+from supervision import Controls, missing_review
+from reconciliation import (inspect_turn_history, classify_history,
+                            terminal_conflict, disputed_outcomes, execution_identity)
 from workflow_model import report_text
 from integrations_model import INTEGRATION_METHODS,MAX_SELECTED_SKILLS
 from agent_activity import TurnActivity
@@ -213,8 +215,7 @@ class Workbench(Adw.ApplicationWindow):
         self.efforts=[]
         self.updating_picker=False
         self.approvals={}
-        self.resolved_requests=ResolvedRequests()
-        self.review_items={}
+        self.resolved_requests=RequestLedger()
         self.file_previews=FilePreviews()
         self.active_approval_policy="never"
         self.active_sandbox_mode="read-only"
@@ -239,6 +240,21 @@ class Workbench(Adw.ApplicationWindow):
 
     @property
     def busy(self):return self.session.busy or self.pending_steer is not None or bool(getattr(self,"integrations",None) and self.integrations.blocking) or bool(getattr(self,"workflow",None) and self.workflow.blocking) or bool(getattr(self,"agents",None) and self.agents.blocking)
+
+    @property
+    def review_items(self):
+        return self.file_previews.commands
+
+    def controls(self):
+        blocked=(
+            not self.workspace_selected or self.git_inspector.operation
+            or (hasattr(self,"workflow") and self.workflow.review_running())
+            or bool(self.approvals) or any(r["blocking"] for r in self.questions.values()))
+        return Controls(
+            authority=self.session.authority, connected=bool(self.ready and self.rpc),
+            generation=self.transport_generation, sandbox=self.active_sandbox_mode,
+            approval=self.active_approval_policy, steering=self.pending_steer is not None,
+            blocked=bool(blocked))
 
     def draft_key(self):
         return self.drafts.key(self.project,self.thread_id)
@@ -1072,7 +1088,8 @@ class Workbench(Adw.ApplicationWindow):
         self.new_btn.set_sensitive(available)
         prompt_buffer=self.prompt.get_buffer()
         has_text=bool(prompt_buffer.get_text(prompt_buffer.get_start_iter(),prompt_buffer.get_end_iter(),False).strip())
-        steering=bool(self.ready and self.session.execution.can_interact
+        controls=self.controls()
+        steering=bool(controls.interactive
                       and not (hasattr(self,"workflow") and self.workflow.review_running()))
         if steering!=self.steer_mode:
             self.steer_mode=steering
@@ -1088,26 +1105,25 @@ class Workbench(Adw.ApplicationWindow):
         self.prompt_placeholder.set_text("Steer the running agent…" if steering else "Agents active · draft retained" if getattr(self,"agents",None) and self.agents.blocking else "Ask Codex…")
         self.attach_btn.set_sensitive(self.can_edit_attachments())
         self.attachment_bar.set_sensitive(self.can_edit_attachments())
-        self.approval_rows.set_sensitive(self.ready and self.session.execution.can_interact)
+        self.approval_rows.set_sensitive(controls.interactive)
         for record in self.questions.values():record["card"].changed()
-        self.stop_btn.set_sensitive(self.ready and self.rpc is not None and self.session.execution.can_stop)
+        self.stop_btn.set_sensitive(controls.can_stop)
         self.stop_btn.set_visible(self.session.phase in ("starting","running","interrupting","uncertain"))
-        self.stop_btn.set_tooltip_text("Interrupt current turn" if self.session.execution.can_stop else "Waiting for server to confirm the turn identity")
+        self.stop_btn.set_tooltip_text("Interrupt current turn" if controls.can_stop else "Waiting for server to confirm the turn identity")
         self.prompt.set_editable(self.pending_steer is None and self.session.phase!="starting" and self.session.operation not in ("start","resume","reconcile","snapshot"))
         if hasattr(self,"reconnect_btn"):
             incomplete=bool(self.thread_id and not self.session.busy and hasattr(self,"workflow")
                             and self.workflow.pending_outcomes(self.thread_id))
-            uncertain=(incomplete or self.session.activity_incomplete or self.session.phase in ("uncertain","archived") or self.session.required_policy is not None
-                       or any(self.file_previews.blocked(r["params"]) or
-                              (r["method"]==FILE_APPROVAL and not self.file_previews.available(r["params"]))
-                              for r in self.approvals.values()))
+            missing=missing_review(self.file_previews,self.approvals.values())
+            uncertain=incomplete or controls.authority.needs_recheck or missing
             self.reconnect_btn.set_label(("Retry checkpoint" if incomplete else "Recheck session") if self.ready else "Reconnect")
             writer=self.ready and self.session.writer_target is not None
             self.writer_retry_btn.set_visible(writer)
             self.writer_retry_btn.set_sensitive(self.can_retry_writer())
             self.reconnect_btn.set_visible((uncertain and self.ready and not writer) or (not self.ready and self.rpc is None and self.workspace_selected))
-            self.reconnect_btn.set_sensitive(self.session.operation is None and not self.session.evidence.interrupt
-                                             and self.auth_state!="checking")
+            self.reconnect_btn.set_sensitive(self.auth_state!="checking" and (
+                controls.can_recheck(pending=incomplete,missing=missing) if self.ready else
+                self.session.operation is None and not self.session.evidence.interrupt))
         self.settings_btn.set_sensitive(not self.busy)
         self.project_list.set_sensitive((not self.busy or not self.workspace_selected) and not git_busy)
         self.session_list.set_sensitive(not self.busy and not git_busy)
@@ -1128,11 +1144,7 @@ class Workbench(Adw.ApplicationWindow):
         if self.settings_window:self.settings_window.update_live()
 
     def can_steer(self):
-        return bool(self.ready and self.rpc and self.workspace_selected and self.thread_id and self.turn_id
-                    and self.session.execution.can_interact and self.active_sandbox_mode!="unknown"
-                    and self.pending_steer is None and not self.git_inspector.operation
-                    and not (hasattr(self,"workflow") and self.workflow.review_running())
-                    and not self.approvals and not any(r["blocking"] for r in self.questions.values()))
+        return self.controls().can_steer
 
     def can_edit_attachments(self):
         return bool(self.workspace_selected and self.pending_steer is None and self.session.phase!="starting"
@@ -1259,8 +1271,7 @@ class Workbench(Adw.ApplicationWindow):
         for record in self.approvals.values():
             if key and key!=record["item_key"]:continue
             params=record["params"]
-            title,preview,allow,warning=self.file_previews.review(
-                record["method"],params,self.review_items.get(record["item_key"]))
+            title,preview,allow,warning=self.file_previews.preview(record["method"],params)
             if (key and record["method"]==COMMAND_APPROVAL and allow and
                     (title,preview,allow,warning)==(record["title"],record["preview"],record["accept"],record["warning"])):
                 continue
@@ -1306,14 +1317,10 @@ class Workbench(Adw.ApplicationWindow):
         if not record or decision not in ("accept","decline","cancel"):return
         if reviewed_token is not None and reviewed_token is not record["token"]:
             self.set_status("Approval changed · review the latest request");return
-        if decision=="accept":
-            shown=record["title"],record["preview"],record["accept"],record["warning"]
-            if not self.file_previews.can_accept(record["method"],record["params"],
-                    self.review_items.get(record["item_key"]),shown,reviewed_token,record["token"]):
-                return
-        if record["threadId"]!=self.thread_id or record["turnId"]!=self.turn_id or not self.busy:return
-        if not self.ready or not self.session.execution.can_interact:return
-        if decision=="accept" and (self.active_approval_policy=="never" or self.active_sandbox_mode=="unknown"):return
+        shown=record["title"],record["preview"],record["accept"],record["warning"]
+        if not self.controls().allows_decision(self.file_previews, record["method"], record["params"],
+                                               decision, shown, reviewed_token, record["token"]):
+            return
         # Remove before sending to make the callback one-shot; never replay an uncertain result.
         self.approvals.pop(request_id,None)
         self.file_previews.retire(record["params"],self.approvals.values())
@@ -1339,20 +1346,10 @@ class Workbench(Adw.ApplicationWindow):
 
     def can_answer_questions(self,ident):
         record=self.questions.get(ident)
-        return bool(record and self.ready and self.rpc and self.session.operation is None
-                    and self.session.execution.can_interact and self.active_sandbox_mode!="unknown" and record["threadId"]==self.thread_id
-                    and record["turnId"]==self.turn_id)
+        return bool(record and self.controls().can_answer(record["threadId"],record["turnId"]))
 
     def can_queue_request(self,params):
-        # A confirmed Stop-only turn can retain a decision during a detail
-        # outage. The decision buttons still require full execution authority.
-        session=self.session
-        execution=session.execution
-        held=(session.activity_incomplete and execution.can_stop and session.phase=="running"
-              and session.required_policy is None and self.turn_id not in session.excluded_turns)
-        return bool(self.ready and self.thread_id and self.turn_id and self.active_sandbox_mode!="unknown"
-                    and params.get("threadId")==self.thread_id and params.get("turnId")==self.turn_id
-                    and (execution.can_interact or held))
+        return self.controls().can_queue(params)
 
     def receive_questions(self,ident,params):
         if self.resolved_requests.matches(ident,params) or ident in self.questions or ident in self.approvals:return
@@ -1455,7 +1452,7 @@ class Workbench(Adw.ApplicationWindow):
     def clear_turn_reviews(self):
         for ident in list(self.questions):self.remove_questions(ident)
         self.approvals.clear()
-        self.review_items.clear();self.file_previews.clear()
+        self.file_previews.clear()
         self.render_approvals()
 
     def resolve_server_request(self,params):
@@ -1509,7 +1506,7 @@ class Workbench(Adw.ApplicationWindow):
                 self.log("Approval declined by policy or inactive turn")
             elif ident not in self.approvals:
                 key=(params.get("threadId"),params.get("turnId"),params.get("itemId"))
-                title,preview,allow,warning=self.file_previews.review(method,params,self.review_items.get(key))
+                title,preview,allow,warning=self.file_previews.preview(method,params)
                 self.approvals[ident]={"token":object(),"title":title,"preview":preview,"accept":allow,"warning":warning,
                                        "threadId":params["threadId"],"turnId":params["turnId"],
                                        "method":method,"params":dict(params),"item_key":key}
@@ -2254,7 +2251,7 @@ class Workbench(Adw.ApplicationWindow):
         if self.rpc or not self.executable or self.auth_state!="authenticated" or self.closing:return
         self.set_status("Connecting to local app-server…")
         self.transport_generation+=1;generation=self.transport_generation
-        self.resolved_requests=ResolvedRequests()
+        self.resolved_requests=RequestLedger()
         try:
             slots=threading.BoundedSemaphore(16)
             def enqueue(message):
@@ -2289,7 +2286,7 @@ class Workbench(Adw.ApplicationWindow):
     def disconnected(self,generation=None):
         if self.closing or (generation is not None and generation!=self.transport_generation):return False
         self.transport_generation+=1
-        self.resolved_requests=ResolvedRequests()
+        self.resolved_requests=RequestLedger()
         was_busy=self.busy
         self.finish_streams();self.save_draft()
         if self.pending_steer:
@@ -2826,7 +2823,7 @@ class Workbench(Adw.ApplicationWindow):
                     if any(t["status"]=="inProgress" and t["id"] in self.session.finished for t in history.turns):
                         return "retry",None
                     pending=self.session.pending_turns | self.session.evidence.requests
-                    return reconcile_agent(status,history.turns,history.cursor,events,round_start,known,pending,retired)
+                    return classify_history(status,history.turns,history.cursor,events,round_start,known,pending,retired)
                 def commit(state,turn,history):
                     original=self.session.provisional_turn
                     held=set(guards)
@@ -2903,9 +2900,7 @@ class Workbench(Adw.ApplicationWindow):
                     if p.get("threadId")==ident and p.get("turnId")==self.turn_id:
                         self.file_previews.observe(event.get("method"),p,checking=True)
                 current=next((t for t in thread.get("turns",[]) if t.get("id")==self.turn_id),None)
-                restored=self.file_previews.reconcile(ident,current or {"id":self.turn_id},started=approval_check)
-                for command_key,item in restored.items():
-                    self.file_previews.cache_command(self.review_items,command_key,item)
+                self.file_previews.reconcile(ident,current or {"id":self.turn_id},started=approval_check)
                 self.refresh_item_reviews()
             preserve=recover and self.history_view_context==self.draft_key()
             if not preserve:
@@ -3173,20 +3168,22 @@ class Workbench(Adw.ApplicationWindow):
         self.update_controls()
 
     def stop_turn(self,*_):
-        if not self.ready or not self.rpc or not self.session.execution.can_stop:return
+        if not self.controls().can_stop:return
         session=self.session
         ticket=session.evidence.begin_interrupt(self.turn_id,self.transport_generation)
         session.phase="interrupting";self.update_controls()
         def settle(accepted):
-            if not session.evidence.finish_interrupt(ticket,self.transport_generation):return
-            if (not accepted or ticket.conflict or session.verification_required
-                    or self.turn_id!=ticket.turn_id or session.unbound_activity):
+            outcome=session.evidence.settle_interrupt(
+                ticket,self.transport_generation,accepted,target=self.turn_id,
+                unresolved=session.state.unresolved)
+            if outcome is InterruptResult.STALE:return
+            if outcome is InterruptResult.RECHECK:
                 if ticket.completion:
                     session.retain_terminal(ticket.turn_id,ticket.completion["status"])
                 if ticket.conflict:session.dispute({ticket.turn_id})
                 session.suspend_execution()
                 self.set_status("Interrupt not confirmed · Recheck session")
-            elif ticket.completion:
+            elif outcome is InterruptResult.COMPLETE:
                 self.complete_turn(ticket.completion)
             elif session.phase=="interrupting":
                 session.phase="running"
@@ -3239,7 +3236,33 @@ class Workbench(Adw.ApplicationWindow):
         self.say("Codex error",message);self.log(message)
         self.set_status("Agent error · "+("retrying" if will_retry else "see conversation"))
 
+    def withdraw_disputed_request(self,ident):
+        # The connection ledger has already revoked all callbacks, including
+        # queued ones. Discard any visual copy before attempting one rejection.
+        record=self.approvals.pop(ident,None)
+        if record:self.file_previews.retire(record["params"],self.approvals.values())
+        self.remove_questions(ident)
+        if hasattr(self,"agents"):
+            for job in self.agents.jobs.values():
+                if ident in job.requests:
+                    self.agents.remove_request(job,ident)
+                    self.agents.changed()
+        self.render_approvals();self.update_controls()
+        try:self.rpc.reject(ident)
+        except Exception:
+            self.log("Conflicting request rejection uncertain. No retry.")
+        self.set_status("Conflicting request ID · approval withheld")
+
     def handle_message(self,m,*,replayed=False):
+        # There is one app-server connection. Bind a request before either
+        # supervisor can queue, deduplicate, display, or defer it.
+        if not replayed and "id" in m and "method" in m:
+            admission=self.resolved_requests.admit(m["id"],m["method"],m.get("params") or {})
+            if admission is Admission.REPEATED:return False
+            if admission is Admission.CONFLICT:
+                self.withdraw_disputed_request(m["id"])
+            # Even an unanswerable request may be evidence of a new turn.
+            # Keep normal execution tracking while the ledger vetoes replies.
         if hasattr(self,"agents") and self.agents.message(m):return False
         p=m.get("params") or {}
         deferred=(self.session.operation in ("resume","reconcile") and p.get("threadId")==self.session.target)
@@ -3249,7 +3272,6 @@ class Workbench(Adw.ApplicationWindow):
             if deferred or (self.thread_id and p.get("threadId")==self.thread_id and
                             (p.get("turnId")==self.turn_id or self.session.awaiting_launch)):
                 for disputed in self.file_previews.invalidate(p):
-                    self.review_items.pop(disputed,None)
                     self.refresh_item_reviews(disputed)
                 model=self.agent_activity
                 if model and model.context[1]==p.get("threadId") and model.turn_id==p.get("turnId"):
@@ -3282,10 +3304,7 @@ class Workbench(Adw.ApplicationWindow):
         if (not replayed and self.thread_id and p.get("threadId")==self.thread_id
                 and (deferred or (self.turn_id and p.get("turnId")==self.turn_id))):
             key=self.file_previews.observe(method,p,checking=deferred or not self.session.execution.can_interact)
-            if key:
-                item=p.get("item") if method=="item/started" else None
-                self.file_previews.cache_command(self.review_items,key,item or {})
-                self.refresh_item_reviews(key)
+            if key:self.refresh_item_reviews(key)
         # Inspect identity before dispatch, including a question or approval
         # which precedes both the turn/start notice and the runtime edge.
         if self.thread_id and p.get("threadId")==self.thread_id and (request or deferred):
