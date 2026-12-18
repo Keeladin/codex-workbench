@@ -417,15 +417,18 @@ class ExecutionLedger:
         if type(action) is not Action:
             raise ValueError("Expected an action")
         with self._store.transaction() as db:
+            # An existing ID is bound to the original intent even when a
+            # conflicting caller supplies a run that has never existed.
+            existing = db.execute("SELECT * FROM actions WHERE id=?", (action.action_id,)).fetchone()
+            prior_status = _status(db, existing, action) if existing is not None else None
             execution = _run(db, action.run_id)
             if action.kind in STARTS and expected_attempt is not _ADMITTED:
                 plan = db.admission.plans.get(execution.run.objective_id)
                 admitted = plan.attempts[action.run_id] if plan else None
                 if admitted != expected_attempt:
                     raise Conflict("Expected the admitted attempt on a planned start")
-            existing = db.execute("SELECT * FROM actions WHERE id=?", (action.action_id,)).fetchone()
-            if existing is not None:
-                return _status(db, existing, action)
+            if prior_status is not None:
+                return prior_status
             key = action.effect_key(execution.run)
             # Retiring a pending answer releases its slot for a new selection
             # on this same run. It cannot transfer the request to another run.
