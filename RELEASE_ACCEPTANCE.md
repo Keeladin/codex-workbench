@@ -2,11 +2,32 @@
 
 Use this checklist for every release candidate. Record the exact Git commit, target OS, CLI version, package version, test environment and results. Mark each gate PASS, FAIL, BLOCKED or NOT RUN. Never count a blocked check as passing; repeat it on a supported unrestricted desktop. Test with disposable workspaces, accounts/fixtures and package roots wherever possible. Never change production work or send actual prompts merely to run an automated test.
 
+## Release decision
+
+Run two separate parts of the review. **Acceptance** repeats the required checks below on the exact candidate. **Exploratory testing** challenges assumptions and searches for new failure modes. Record each finding in the [findings register](FINDINGS_REGISTER.md). Judge severity by the observed impact and safe recovery options. Record how the issue was reproduced, including any simulated conditions.
+
+| Severity | Meaning | Release decision |
+| --- | --- | --- |
+| Critical | Data loss, unauthorised execution or a security compromise | Block distribution until independently verified and closed. |
+| High | Wrong execution ownership, an unrecoverable workspace, or another failure of a core safety guarantee | Block distribution until independently verified and closed. |
+| Medium | Recoverable disruption or incomplete functionality with a safe path forward | Schedule a fix. Record impact, workaround, owner and target in the handover. |
+| Low | Presentation issue, minor inconvenience or small usability defect | Keep in the prioritised backlog. |
+| Improvement | Proposed enhancement with no broken promise | Consider in future planning. |
+
+A failed mandatory check always blocks sign-off, regardless of the severity assigned to an associated finding. A blocked or unrun check remains unverified. Retest unavailable checks in a suitable environment. Keep an issue detected during exploration in the backlog when it is Medium, Low or Improvement and all required checks still pass. Promote a newly discovered failure of a required guarantee to the corresponding acceptance check and preserve its reproduction.
+
+### Sign-off
+
+1. Record the candidate version, full Git revision, artifact hashes, test environment and pass, fail, blocked or unrun counts. Verify the immutable candidate even if review documentation advances on the development branch.
+2. Run `/usr/bin/python3 -B packaging/findings.py check` in the primary checkout. Report each open blocker ID, all deferrals and any findings that could not be saved. Include previous builds' unresolved findings. A fix awaiting independent verification stays open.
+3. Report **HOLD** for open blockers or failed required checks. Report **PENDING EVIDENCE** for missing checks, unavailable register, outstanding independent review or untriaged findings. When both apply, report HOLD and list missing evidence too.
+4. Report **ELIGIBLE FOR OWNER REVIEW** only when required checks pass, independent review is complete, all findings are accounted for and no blockers remain. Include manual desktop upgrade and launch evidence for public distribution. Only the project owner authorises publication. A passing register check alone never grants approval.
+
 ## Review and release procedure
 
 Use the [architectural guarantees, defect register and verification matrix](RECOVERY_GUARANTEES.md) together. For every finding, record the rule ID, affected paths, last passing and first failing builds when known, reproduction and control, and the test that protects the correction. Report changes in passing cases by rule. Keep the original cases when broadening the matrix.
 
-Run the candidate's comparison tool on the previous and candidate source archives. Capture the `--json` result for the handover. Missing or unclassified cases make the comparison incomplete. Repeat all other acceptance checks separately.
+Use the primary checkout for the findings check. Run build and application checks from the pinned candidate in an isolated checkout with its original release artifacts available. Run the candidate's comparison tool on the previous and candidate source archives. Capture the `--json` result for the handover. Missing or unclassified cases make the comparison incomplete. Repeat all other acceptance checks separately.
 
 ## Gates
 
@@ -59,7 +80,7 @@ Run the candidate's comparison tool on the previous and candidate source archive
 | Archived drafts | Confirm/cancel restore; external archive during disconnection; copy text, attachments and skills without moving original or automatically sending; preserve another new-session draft; previously active/uncertain source remains locked until reconciled. |
 | Isolated real app-server | Run loopback integration against the supported installed CLI without live model, GitHub or MCP account changes. Include actual protocol history pagination, archive APIs, native inputs and exact-turn interruption. |
 | Installation lifecycle | Disposable package root install/reinstall/remove, separate fresh-user profile, correct application launcher and runtime dependencies, data preserved. After source launcher removal, verify that GTK resolves and decodes the packaged icon and check the GNOME dock and app grid. Manually verify the supported system package upgrade and ordinary desktop launch before public distribution. |
-| Independent review | Reproduce earlier findings, investigate adjacent cases and record any remaining limitation. No unresolved critical reliability/security finding at release sign-off. |
+| Independent review | Reproduce earlier findings, investigate adjacent cases and record any remaining limitation. Record findings by ID. Any open Critical or High issue blocks distribution, including a fix awaiting independent confirmation. |
 
 ## Linux commands
 
@@ -73,8 +94,12 @@ git diff --check
 WORKBENCH_TEST_REAL_TIMEOUT=1 /usr/bin/python3 smoke_ui.py
 /usr/bin/python3 test_app_server_lifecycle.py
 version=$(/usr/bin/python3 -c 'from release_info import VERSION; print(VERSION)')
-/usr/bin/python3 packaging/build_release.py --output "dist/v$version"
-(cd "dist/v$version" && sha256sum --check SHA256SUMS)
+# Rebuild a pinned candidate in a fresh directory. Preserve the original artifacts.
+rebuilt=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$rebuilt"' EXIT
+/usr/bin/python3 packaging/build_release.py --output "$rebuilt"
+(cd "$rebuilt" && sha256sum --check SHA256SUMS)
+diff -qr "dist/v$version" "$rebuilt"
 ```
 
 The release command enables a real 45-second GLib timeout with a deliberately unanswered fixture request. Omit the variable for faster local iterations with simulated deadlines. The GTK suite requires a functioning desktop display (for example the logged-in session's Wayland display). The app-server suite requires a local loopback listener and the installed Codex CLI. Do not use the real user's project or configuration for test fixtures.

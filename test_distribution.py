@@ -14,6 +14,96 @@ ROOT=Path(__file__).resolve().parent
 spec=importlib.util.spec_from_file_location("workbench_packager",ROOT/"packaging/build_release.py")
 builder=importlib.util.module_from_spec(spec);spec.loader.exec_module(builder)
 
+class FindingsRegisterTests(unittest.TestCase):
+    def setUp(self):
+        self.scratch=tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+        self.root=Path(self.scratch.name)
+        (self.root/"packaging").mkdir()
+        self.script=self.root/"packaging/findings.py"
+        shutil.copy(ROOT/"packaging/findings.py",self.script)
+        shutil.copy(ROOT/"private_state.py",self.root)
+        shutil.copy(ROOT/".gitignore",self.root)
+        self.book=self.root/"FINDINGS_REGISTER.md"
+        self.book.write_text("# Test register\n")
+        self.folder=self.root/".workbench-findings"
+        self.call("init")
+
+    def call(self,*args,data=None,code=0):
+        import json
+        result=subprocess.run([sys.executable,"-IB",str(self.script),*args],
+                              input=json.dumps(data),text=True,capture_output=True,cwd=self.root)
+        self.assertEqual(result.returncode,code,result.stdout+result.stderr)
+        return result.stdout
+
+    def finding(self,title="Example",severity="high",source="exploratory"):
+        return dict(role="reviewer",state="reproduced",build="1111111",title=title,severity=severity,
+                    rule="G01",source=source,repro="Fixture",expected="Locked",actual="Released",
+                    control="Held",evidence="Fixture control",next="Developer investigates")
+
+    def update(self,state,role="reviewer",build="2222222",code=0,**extra):
+        data=dict(role=role,build=build,state=state,evidence="Fixture result",next="Next action",**extra)
+        return self.call("update","D09",data=data,code=code)
+
+    def test_block_until_independent_verification_and_exact_closure(self):
+        import json
+        self.call("add",data=self.finding())
+        self.call("add",data=self.finding(),code=2)
+        self.call("check",code=1)
+        self.update("investigated","developer")
+        self.update("fixed","developer")
+        self.call("check",code=1)
+        self.update("verified","developer",code=2)
+        self.update("closed",code=2)
+        self.update("verified")
+        self.update("closed",build="3333333",code=2)
+        self.call("check",code=1)
+        self.update("closed")
+        self.call("check")
+        self.update("reopened")
+        self.assertIn("D09",self.call("check",code=1))
+        rows=json.loads(self.call("show","D09"))
+        self.assertEqual([e["state"] for e in rows],["reproduced","investigated","fixed","verified","closed","reopened"])
+
+    def test_exploration_and_required_failures_are_distinct(self):
+        for severity in ("medium","low","improvement"):
+            self.call("add",data=self.finding(severity,severity))
+        self.call("check")
+        self.update("reclassified",severity="critical",source="exploratory")
+        self.update("note","developer")
+        self.call("check",code=1)
+        self.update("dismissed","developer",code=2)
+        self.update("dismissed")
+        self.call("check")
+        self.call("add",data=self.finding("Gate","medium","acceptance"))
+        self.assertIn("D12",self.call("check",code=1))
+        self.book.write_text("| D09 | fixture |\n| D13 | missing |\n")
+        self.call("check",code=2)
+        self.assertIn("D14",self.call("add",data=self.finding("New","low")))
+        self.call("check",code=2)
+
+    def test_private_register_integrity_and_git_isolation(self):
+        subprocess.run(["git","init","-q"],cwd=self.root,check=True)
+        self.call("add",data=self.finding())
+        record=self.folder/"D09.json"
+        self.assertEqual(record.stat().st_mode&0o777,0o600)
+        self.assertEqual(self.folder.stat().st_mode&0o777,0o700)
+        subprocess.run(["git","check-ignore","-q",str(record)],cwd=self.root,check=True)
+        self.call("init")
+        self.assertIn("D09",self.call("list"))
+        record.write_text("invalid")
+        self.call("check",code=2)
+        self.call("add",data=self.finding("New"),code=2)
+        self.assertEqual(record.read_text(),"invalid")
+        record.unlink()
+        record.symlink_to(self.script)
+        self.call("check",code=2)
+        record.unlink()
+        self.folder.rmdir()
+        self.call("check",code=2)
+        self.assertFalse(self.folder.exists())
+
+
 class RecoveryCoverageTests(unittest.TestCase):
     def test_recovery_register_and_required_comparison_cases(self):
         spec=importlib.util.spec_from_file_location("recovery_comparison",ROOT/"packaging/compare_releases.py")
@@ -89,8 +179,10 @@ class DistributionTests(unittest.TestCase):
             members=archive.getmembers()
             self.assertTrue(all(m.isfile() and m.uid==0 and m.gid==0 for m in members))
             names={m.name.split("/",1)[1] for m in members};self.assertEqual(names,set(builder.SOURCE))
-            self.assertTrue({"AGENTS.md","RECOVERY_GUARANTEES.md","packaging/compare_releases.py",
+            self.assertTrue({"AGENTS.md","FINDINGS_REGISTER.md","packaging/findings.py",
+                             "RECOVERY_GUARANTEES.md","packaging/compare_releases.py",
                              "packaging/compare_agent_recovery.py"}<=names)
+            self.assertFalse(any(".workbench-findings" in name or name.startswith("reviews/") for name in names))
             self.assertTrue(all("__pycache__" not in name and not name.endswith(".key") and ".git/" not in name for name in names))
     def test_launcher_without_display_or_state(self):
         home=self.root/"fresh-home";home.mkdir()

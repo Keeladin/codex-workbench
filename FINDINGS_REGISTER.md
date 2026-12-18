@@ -1,0 +1,96 @@
+# Workbench findings register
+
+Use this register for independent reviews of the Linux project. The [release criteria](RELEASE_ACCEPTANCE.md#release-decision) define severity and the [recovery guarantees](RECOVERY_GUARANTEES.md) preserve previous defects, tests and controls. Refer to historical IDs D01–D08 when relevant. They predate this register and do not count as new open findings.
+
+## Review index
+
+This is the original intake for each issue. Use `list` for the current disposition. Keep one ID throughout investigation, verification, closure and recurrence. During development add sanitised rows to this index for new findings. Never copy private evidence into the versioned table. The release check detects missing indexed records.
+
+| ID | First review | Rule | Reported impact | Initial disposition |
+| --- | --- | --- | --- | --- |
+| D09 | 1.0.16 | G01, G02 | Incomplete active recovery can restore interaction | High · hold |
+| D10 | 1.0.16 | G02 | Conflicting live item ownership can affect previews | High · hold |
+| D11 | 1.0.16 | G03 | Foreground retry reads unrelated details | Medium · schedule |
+| D12 | 1.0.16 | G01, G03 | Recheck can remain disabled after a retry race | Medium · schedule |
+
+The independent review of `f9efc63` found the same failures on `29d05c4`. Their introduction is unknown. The original 48 comparisons all passed on the candidate. Another 21 of 38 exploratory cases passed. Keep these groups separate and preserve the original fixtures for the next correction.
+
+## Where findings live
+
+The primary development checkout holds one private JSON file per finding in `.workbench-findings/`. Run the [register tool](packaging/findings.py) there. The directory is ignored by Git and excluded from the Debian package and source archive. It survives branch switches in that checkout. Clones, linked worktrees and extracted releases do not share these files.
+
+Back up this directory privately with the project before cleaning ignored files or replacing the checkout. The maintainer initialises the primary directory once with `/usr/bin/python3 -B packaging/findings.py init`. If records disappear, restore the backup before sign-off. Never initialise a replacement just to get a passing result.
+
+## Review workflow
+
+1. Pin the candidate commit and artifact hashes. Run `/usr/bin/python3 -B packaging/findings.py list` before testing. Check for matching symptoms, rules and IDs across versions.
+2. Repeat mandatory acceptance cases first. Explore other scenarios independently. Classify a defect as a regression only after the same fixture passes on an earlier build. Distinguish observed failures, injected conditions and proposals. A blocked test belongs in the acceptance report.
+3. A reviewer with permission to write logs findings here while leaving tracked files untouched. Use the command below once for each new issue. The tool reserves indexed IDs even if the local evidence is missing. Reuse the assigned ID for later observations or a recurrence. Confirm it with `show` and include the ID, severity, affected build and next action in the review.
+4. In read-only mode, outside the primary checkout or after a write failure, include the prepared JSON and intended ID in the review under **Unsaved findings**. Do not claim it was recorded. The maintainer can enter it with the original reviewer attribution. Respect the reviewer's permissions.
+5. Report release blockers and deferrals separately from the decision on required checks. If there are no new findings, record that in the review handover only.
+
+## Log a finding
+
+Replace the placeholders before running the example from the project root. Use a 7–40 character Git revision, preferably the full commit. Never save credentials, transcripts, raw payloads, private paths or sensitive exploit details. Store only a short redacted account and safe references to evidence.
+
+```sh
+/usr/bin/python3 -B packaging/findings.py add <<'JSON'
+{
+  "title": "<short distinct symptom>",
+  "role": "reviewer",
+  "state": "discovered",
+  "build": "<tested commit>",
+  "severity": "medium",
+  "source": "exploratory",
+  "rule": "<G01–G07, named gate or proposed new guarantee>",
+  "repro": "<minimal steps and relevant component>",
+  "expected": "<required behaviour>",
+  "actual": "<observed result and impact>",
+  "control": "<matched control, prior build result or untested>",
+  "evidence": "<test name, environment, evidence and limitations>",
+  "next": "<owner, next action, workaround and target if deferred>"
+}
+JSON
+```
+
+Reserve `acceptance` for a failed mandatory check. Use `exploratory` for additional findings, including incidental observations during a required test. Allowed severity values are `critical`, `high`, `medium`, `low` and `improvement`. A reviewer who has already reproduced a finding may start it at `reproduced`. Record a suspected issue as `discovered` and explain what remains uncertain. Search existing records before adding one.
+
+## Update the same ID
+
+Substitute the assigned ID. The example assumes a newly discovered issue.
+
+```sh
+/usr/bin/python3 -B packaging/findings.py show D13
+/usr/bin/python3 -B packaging/findings.py update D13 <<'JSON'
+{
+  "role": "reviewer",
+  "state": "reproduced",
+  "build": "<tested commit>",
+  "evidence": "<reproduction, matched control and result>",
+  "next": "<developer and next action>"
+}
+JSON
+```
+
+| State | Who records it | Evidence |
+| --- | --- | --- |
+| Discovered | Reviewer | Initial report and affected build |
+| Reproduced | Reviewer | Minimal failing case and a matched control |
+| Investigated | Developer | Cause, affected callers and shared rule |
+| Fixed | Developer | Fix commit and permanent regression test |
+| Verified | Independent reviewer | Retest of the original case and control on the corrected build |
+| Closed | Independent reviewer | Confirmation on the exact commit recorded in Verified |
+| Reopened | Independent reviewer | Failed retest or recurrence after a fix, verification or closure. Repeat reproduction under this ID. |
+
+A reviewer may use `dismissed` for a demonstrated false positive or duplicate. Document the counterexample or link the original ID. A blocked test or failed reproduction alone is insufficient. Use `reopened` if new evidence reverses the dismissal. For a changed impact, append a reviewer update with `state` set to `reclassified` and include both `severity` and `source` alongside the normal update fields. Explain the change in `evidence`. This preserves the current workflow state and updates the release decision. If impact changes on recurrence, reopen and then reclassify.
+
+Use lower-case states. Either role may append a `note` without changing the state. Every write adds a UTC timestamp and retains previous evidence. Roles are recorded by the operator, with independence enforced through review practice. A developer cannot use the developer role to close a fix.
+
+## Check the backlog
+
+```sh
+/usr/bin/python3 -B packaging/findings.py list
+/usr/bin/python3 -B packaging/findings.py check
+```
+
+The check lists open items. Exit 1 means an unresolved Critical or High finding or a failed mandatory acceptance case. Exit 2 means unavailable or invalid evidence. Exit 0 means no recorded blockers. The full release checklist and owner approval still apply. Carry sanitised conclusions, permanent cases and rule changes into the versioned [defect register](RECOVERY_GUARANTEES.md#defect-register) during development.

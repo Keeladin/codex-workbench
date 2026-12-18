@@ -92,6 +92,10 @@ The integrated terminal uses GTK4 VTE (`gir1.2-vte-3.91` and `libvte-2.91-gtk4-0
 - No persistent or broad permissions or full-access sandbox in this GUI. Configured tools/MCP may have their own capabilities and access controls.
 - CLI install via npm is explicitly user-initiated. System prerequisites are not installed by the app.
 
+## Project library
+
+Read the [review workflow and findings register](FINDINGS_REGISTER.md) before starting a review or choosing a fix. It links open issues to the [recovery guarantees](RECOVERY_GUARANTEES.md) and the [release criteria](RELEASE_ACCEPTANCE.md#release-decision). Reviewer evidence stays in the primary checkout's private register. The development history records sanitised conclusions and permanent tests.
+
 ## Tests
 
 Consult the [recovery guarantees](RECOVERY_GUARANTEES.md) before changing supervision or history. For each release, run `/usr/bin/python3 -B packaging/compare_releases.py --baseline PREVIOUS_COMMIT` from the checkout with the previous release revision. The comparison groups cases by guarantee and supports `--json` for review reports. The full [release checklist](RELEASE_ACCEPTANCE.md) covers desktop, CLI and packaging tests.
