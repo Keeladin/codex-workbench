@@ -20,9 +20,26 @@ The owner accepted `1e32bc0` on 18 December 2026. Independent review closed D29�
 
 Counts overlap. The reviewer repeated the history checks on the Git export, source archive and extracted Debian runtime. The desktop still used Phase 3 paths in this review. The ledger detects internal contradictions. It cannot authenticate a consistently replaced profile. Earlier schemas record the effective capacity only. Preserve each known input when explaining a capacity decision and leave missing inputs unknown.
 
+## Phase 4.2 acceptance
+
+The owner accepted `9e361748d643fa668f35cde841f79061949536e2` on `architecture/orchestration` on 18 December 2026. This is the engineering baseline for Phase 4.3. Independent review verified and closed D35 and D36. D32–D34 remained closed and the register reported zero blockers.
+
+| Independent check | Accepted evidence |
+| --- | --- |
+| Dispatch and recovery | 77/77 earlier controls and 68/68 corrective cases, up from 60/68. All three build formats agreed. |
+| Concurrent worktrees | 28/28 packed-branch controls. A peer commit permitted one valid launch under the original reservation. Changes to the target or loss of monitoring blocked the affected send. |
+| Decision history | Both callers distinguished a withheld reply, a withdrawal after reservation and a safer replacement after reopening. All eight status checks passed. |
+| Additional scenarios | 16/16 fresh authority checks and 4/4 chained decision histories passed per format. |
+| Automated and native checks | 424/424 offline, 89/89 orchestration and recovery, 82/82 ledger, 90/90 native GTK, 7/7 native orchestration and 43/43 installed CLI. |
+| Fixed comparisons | 544/544 launches with unchanged effects against the previous build, Phase 4.1 and Phase 3. Replay covered 16,260 frames without drops. Source and Debian packages rebuilt byte for byte. |
+
+These groups overlap. With 500 prior actions, the median longest interval of a 10 ms UI timer was about 10.6 ms in each caller during simulated steering. Tests used isolated Linux profiles and simulated provider responses. The worktree guard covers local filesystem notifications through the final send check. Live providers, remote writes, Windows and a public desktop upgrade were outside this review. Linux v1.1.0 remains the distribution reference. D20 and D21 remain deferred.
+
+**Earlier build observation.** The first source run of the packed-branch comparison on `b15effa` passed 15/28 instead of the usual 16/28. The extra failure involved a peer commit followed by a target change at prompt dispatch. Its cause remains unknown. Sixteen focused repetitions on each revision passed. The accepted build passed every run of that case.
+
 ## Phase 4.2 integration
 
-The following checks define the next engineering review. Compare outgoing calls, saved effects and permissions with the accepted baselines. Keep raw receipts and private review data outside version control.
+Retain the following checks for subsequent engineering reviews. Compare outgoing calls, saved effects and permissions with the accepted baselines. Keep raw receipts and private review data outside version control.
 
 | Stage | Required exercise | Evidence to inspect |
 | --- | --- | --- |
@@ -31,6 +48,15 @@ The following checks define the next engineering review. Compare outgoing calls,
 | 4.2.3 · Recovery | Restart after a lost launch reply while another agent finishes. Repeat with a lost decision receipt, a saved checkpoint and conflicting history. | Reconcile runs separately. Uncertainty never causes automatic resubmission. Establish original ownership before writing a checkpoint and verify the stored result. Preserve contradictory records for investigation. Measure responsiveness during actual desktop use. |
 
 In the independent scheduling simulation with 500 prior actions, a whole action took about 96 ms inline. A 10 ms GLib timer showed a median longest gap of 95.6 ms inline and 10.3 ms with a worker. Repeat this comparison with both desktop callers. Report timer gaps separately from action duration and provider latency.
+
+## Phase 4.3 acceptance plan
+
+The owner authorised work on `architecture/cycles` from `9e36174`. The following are acceptance requirements. Phase 4.3 remains subject to independent verification and an owner decision.
+
+1. Bind failed attempts and remaining limits to the same objective across renames, delegation, replacement and restart. Reject dependency cycles and a return to an ancestor for the same unresolved work.
+2. Try a failed remedy twice and then alternate remedies A → B → A. Compare the same failed criterion and evidence across agents. Test a genuinely new diagnostic or changed evidence while budget remains. Exhausting a hard limit must stop another attempt even with new evidence.
+3. Restart near the limit and again after exhaustion. Compare the UI and API decisions, actual sends, persisted history and remaining budget. Reconcile uncertain delivery before considering another attempt. Preserve exact Stop and Recheck for verified work.
+4. On escalation, identify the unmet criterion, attempted remedies, observed effects, available artifacts, remaining limits and the specific decision needed. Keep unrelated eligible work independent.
 
 ## Phase 4 foundation
 
