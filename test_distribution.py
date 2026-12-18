@@ -198,6 +198,7 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual({p.name for p in installed.glob("*.py")},set(builder.MODULES))
         for relative in ("usr/share/applications/"+APP_ID+".desktop","usr/share/metainfo/"+APP_ID+".metainfo.xml","usr/share/icons/hicolor/scalable/apps/codex-workbench.svg","usr/share/doc/codex-workbench/LICENSE"):
             self.assertTrue((self.extracted/relative).is_file())
+        self.assertEqual((self.extracted/"usr/share/doc/codex-workbench/ROADMAP.md").read_bytes(),(ROOT/"ROADMAP.md").read_bytes())
         self.assertFalse((self.extracted/"home").exists())
         self.assertFalse(any(p.name.startswith(".") for p in self.extracted.rglob("*")))
     def test_debian_changelog_matches_current_release(self):

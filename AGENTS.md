@@ -1,5 +1,7 @@
 # Codex Workbench development
 
+Consult the [official roadmap](ROADMAP.md) when planning a phase or proposing a scope change. Record owner decisions there and keep live finding status in the private register.
+
 For any review or fix, read [the findings register](FINDINGS_REGISTER.md), [release criteria](RELEASE_ACCEPTANCE.md) and [recovery guarantees](RECOVERY_GUARANTEES.md). Run `/usr/bin/python3 -B packaging/findings.py list` in the primary checkout. Match related findings and shared rules before changing code. Check the affected paths in both supervisors.
 
 ## Independent reviewer

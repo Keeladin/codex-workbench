@@ -95,6 +95,8 @@ The integrated terminal uses GTK4 VTE (`gir1.2-vte-3.91` and `libvte-2.91-gtk4-0
 
 ## Project library
 
+The [official roadmap](ROADMAP.md) sets the phase sequence, acceptance evidence and limits on agent authority.
+
 Read the [review workflow and findings register](FINDINGS_REGISTER.md) before starting a review or choosing a fix. It links open issues to the [recovery guarantees](RECOVERY_GUARANTEES.md) and the [release criteria](RELEASE_ACCEPTANCE.md#release-decision). Reviewer evidence stays in the primary checkout's private register. The development history records sanitised conclusions and permanent tests.
 
 ## Tests
