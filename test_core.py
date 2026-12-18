@@ -609,6 +609,16 @@ class PermissionPolicyTests(unittest.TestCase):
                       ({**revised,"type":"commandExecution"},),({**revised,"status":"completed"},)):
             reconcile(*items)
             self.assertIsNone(cache.item(p))
+        # D18. The exact revision ended. Neither active history nor a late
+        # start can restore it, even without a pending approval request.
+        reconcile(revised)
+        cache.observe("item/started",{**p,"item":original})
+        self.assertIsNone(cache.item(p))
+        cache.clear()
+        # A completion for an older revision cannot retire the new patch.
+        cache.observe("item/fileChange/patchUpdated",{**p,"changes":revised["changes"]},checking=True)
+        reconcile({**original,"status":"completed"})
+        self.assertIsNone(cache.item(p))
         reconcile(revised)
         cache.observe("item/started",{**p,"item":original})
         self.assertEqual(cache.item(p)["changes"],revised["changes"])

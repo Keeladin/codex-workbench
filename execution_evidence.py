@@ -1,5 +1,8 @@
 """Thread-scoped execution evidence. Requests and transcript pages never assign work."""
 from dataclasses import dataclass
+from enum import Enum, auto
+from hashlib import sha256
+import json
 from rpc_protocol import valid_id
 
 TERMINAL = {"completed", "interrupted", "failed"}
@@ -106,6 +109,13 @@ class ExecutionRecord:
         return self.verified and self.assigned and self.status in TERMINAL
 
 
+class InterruptResult(Enum):
+    STALE = auto()
+    RECHECK = auto()
+    COMPLETE = auto()
+    WAIT = auto()
+
+
 @dataclass(eq=False)
 class PendingInterrupt:
     """One local RPC attempt. Never serialize the buffered notification."""
@@ -155,6 +165,16 @@ class ExecutionEvidence:
         self.interrupt = None
         return True
 
+    def settle_interrupt(self, ticket, generation, accepted, *, target, unresolved):
+        """Consume one callback. Acknowledgement alone never ends execution."""
+        if not self.finish_interrupt(ticket, generation):
+            return InterruptResult.STALE
+        if not accepted or ticket.conflict or unresolved or target != ticket.turn_id:
+            return InterruptResult.RECHECK
+        if ticket.completion:
+            return InterruptResult.COMPLETE
+        return InterruptResult.WAIT
+
     def remember(self, ident, status):
         """A different terminal label never overwrites the first observation."""
         if not ident or status not in TERMINAL:
@@ -183,22 +203,61 @@ class ExecutionEvidence:
                                bool(assigned and ident not in self.excluded))
 
 
-class ResolvedRequests:
-    """Connection-local request identities. Keep no question or command payloads."""
+class Admission(Enum):
+    NEW = auto()
+    REPEATED = auto()
+    CONFLICT = auto()
+    RETIRED = auto()
+
+
+class RequestLedger:
+    """One connection, one binding per outstanding server RPC ID.
+
+    A response carries only the RPC ID. Compare the complete method and JSON
+    parameters before routing, including during launch or history verification.
+    Keep a digest, never the original command, question, response or attachment.
+    """
 
     def __init__(self):
         self.keys = set()
+        self._pending = {}
+        self._ambiguous = set()
+
+    def admit(self, ident, method, params):
+        if self.matches(ident, params):
+            return Admission.RETIRED
+        encoded = json.dumps([method, params], sort_keys=True, separators=(",", ":"),
+                             allow_nan=False, ensure_ascii=True)
+        binding = (params.get("threadId"), params.get("turnId"),
+                   sha256(encoded.encode("ascii")).digest())
+        prior = self._pending.get(ident)
+        if prior is None:
+            self._pending[ident] = binding
+            return Admission.NEW
+        if prior == binding:
+            return Admission.REPEATED
+        # Invalidate both old and new callbacks BEFORE asking the adapter
+        # to reject. Delivery may be uncertain or may re-enter the UI.
+        del self._pending[ident]
+        self._ambiguous.add(ident)
+        return Admission.CONFLICT
+
+    def _retire(self, thread, turn, ident):
+        self.keys.add((thread, turn, ident))
+        binding = self._pending.get(ident)
+        if binding and binding[0] == thread and (turn is None or binding[1] == turn):
+            del self._pending[ident]
 
     def remember(self, params):
         thread, turn, ident = params.get("threadId"), params.get("turnId"), params.get("requestId")
         if thread and valid_id(ident):
-            self.keys.add((thread, turn, ident))
+            self._retire(thread, turn, ident)
 
     def reply_once(self, rpc, ident, params, payload=None):
         """Reserve a response before sending. A send error can mean delivery was uncertain."""
         if self.matches(ident, params):
             return False
-        self.keys.add((params.get("threadId"), params.get("turnId"), ident))
+        self._retire(params.get("threadId"), params.get("turnId"), ident)
         if payload is None:
             rpc.reject(ident)
         else:
@@ -209,7 +268,12 @@ class ResolvedRequests:
         thread, turn = params.get("threadId"), params.get("turnId")
         # The server may omit turnId. Request IDs then apply within this
         # connection and thread, never to a different conversation.
-        return ((thread, turn, ident) in self.keys or (thread, None, ident) in self.keys)
+        return (ident in self._ambiguous or (thread, turn, ident) in self.keys
+                or (thread, None, ident) in self.keys)
+
+
+# The archived independent fixtures construct the original public name.
+ResolvedRequests = RequestLedger
 
 
 def unresolved_events(events, reviewed=None, *, resolutions=None):

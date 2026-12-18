@@ -3,47 +3,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from execution_evidence import ExecutionEvidence, TERMINAL, validate_turns, complete_activity
+from execution_evidence import ExecutionEvidence, TERMINAL, complete_activity
 
-def execution_identity(event):
-    """Requests and starts both identify work. Telemetry and RPC replies do not."""
-    params=event.get("params") or {}
-    if event.get("method")=="turn/started":
-        return (params.get("turn") or {}).get("id")
-    if "id" in event and event.get("method"):
-        return params.get("turnId")
-    return None
-
-
-def disputed_outcomes(turns,events=(),retained=None,*,fresh=True,withheld=()):
-    """A withheld outcome stays terminal even after a later manual check.
-
-    Once checkpoint attribution is excluded, inconsistent terminal labels
-    need not strand another execution. The same ID can never resume running.
-    An old launch acknowledgement, unlike fresh history, can lag completion.
-    """
-    retained=retained or {}
-    outcomes={i:status for i,status in retained.items() if i not in withheld}
-    disputed=set()
-    for event in events:
-        if event.get("method")!="turn/completed":continue
-        turn=(event.get("params") or {}).get("turn") or {}
-        ident,status=turn.get("id"),turn.get("status")
-        if isinstance(ident,str) and status in TERMINAL and outcomes.setdefault(ident,status)!=status:
-            disputed.add(ident)
-    for turn in turns:
-        ident,status=turn.get("id"),turn.get("status")
-        if status in TERMINAL:
-            if outcomes.setdefault(ident,status)!=status:disputed.add(ident)
-        elif fresh and status=="inProgress" and (ident in outcomes or ident in retained):
-            disputed.add(ident)
-    return disputed
-
-
-def new_runtime_activity(previous,status,already_active,initial=False):
-    """An idle-to-active edge can precede the identity of the next turn."""
-    return (status=="active" and not initial and
-            (previous in ("idle","systemError") or (previous!="active" and not already_active)))
+from reconciliation import new_runtime_activity, execution_identity
+from execution_flow import ExecutionFlow, Phase, assignment_status, candidates, classify_launch, validated_ack
+from supervision import Capture, ExecutionState
 
 
 def writer_resume_error(message,thread_id):
@@ -77,6 +41,7 @@ class PendingRequest:
 
 class SessionController:
     def __init__(self):
+        self.flow = None
         self.thread_id = None
         self.turn_id = None
         self.phase = "idle"
@@ -115,12 +80,24 @@ class SessionController:
     def excluded_turns(self):return self.evidence.excluded
 
     @property
-    def execution(self):
-        verified=(not self.verification_required and not self.awaiting_launch
-                  and self.operation is None and self.phase in ("running","uncertain")
-                  and not self.unbound_activity and not self.awaiting_history and not self.evidence.requests)
-        return self.evidence.record(self.turn_id,"inProgress",verified=verified,
-                                    assigned=self.phase=="running" and self.required_policy is None and not self.activity_incomplete)
+    def state(self):
+        return ExecutionState(
+            thread=self.thread_id, turn=self.turn_id,
+            phase="unverified" if self.phase=="uncertain" else self.phase,
+            live=not self.verification_required, checking=self.operation is not None,
+            launching=self.awaiting_launch, unresolved=bool(
+                self.verification_required or self.unbound_activity or self.pending_turns
+                or self.awaiting_history or self.evidence.requests or self.provisional_turn),
+            policy_verified=self.required_policy is None,
+            activity_complete=not self.activity_incomplete,
+            assignment=self.assignment_turn, adopted=self.assignment_turn is None,
+        )
+
+    @property
+    def authority(self):return self.state.decide(self.evidence)
+
+    @property
+    def execution(self):return self.authority.execution
 
     def remember_page(self,thread_id,turns):
         protected=self.pending_turns | self.awaiting_history | self.evidence.requests | {self.turn_id}
@@ -134,12 +111,12 @@ class SessionController:
                 if ident and ident not in self.finished:self.evidence.requests.add(ident)
 
     @property
-    def busy(self):
-        return bool(self.evidence.interrupt or self.verification_required or self.awaiting_launch or self.awaiting_history
-                    or self.evidence.requests or self.unbound_activity or self.operation is not None
-                    or self.phase in {"starting","running","interrupting","uncertain","archived"})
+    def busy(self):return self.authority.occupied
 
     def select(self, thread_id):
+        if self.flow and (self.flow.phase is Phase.LAUNCH or self.flow.thread != thread_id):
+            self.flow.close()
+            self.flow=None
         self.thread_id = thread_id
         self.turn_id = None
         self.phase = "idle"
@@ -225,56 +202,33 @@ class SessionController:
         self.active_hint = False
         return self.generation
 
-    def begin_submission(self):
+    def begin_submission(self,connection=0):
         """Ordinary turn/start has an exact RPC reply. Native reviews use a separate alias."""
         generation=self.begin_turn()
+        self.flow=ExecutionFlow(Phase.LAUNCH,self.thread_id,connection,128)
         self.awaiting_launch=True
         return generation
 
     def launch_candidates(self,ident,events):
         """An RPC decision and the execution it refers to have separate lifetimes."""
-        candidates=set()
-        for event in events:
-            if (event.get("params") or {}).get("threadId")!=self.thread_id:continue
-            other=execution_identity(event)
-            if other and other!=ident and other not in self.finished:
-                candidates.add(other)
-        return candidates
+        return candidates(self.thread_id,ident,events,self.finished)
 
     def defer_launch(self,events):
         """Carry IDs, never request payloads, across a lost launch or history reply."""
         self.defer_requests(events)
         self.pending_turns.update(self.launch_candidates(None,events))
 
-    @staticmethod
-    def assignment_status(ident,history,required):
-        """Before or after acknowledgement, only proven older turns are harmless."""
-        if not history.turns or history.turns[0]["id"]!=ident:
-            return "mixed"
-        if any(t["status"] not in TERMINAL for t in history.turns[1:]):
-            return "mixed"
-        if required-history.ids:return "scan" if history.cursor else "incomplete"
-        return "verified"
+    assignment_status=staticmethod(assignment_status)
 
     def classify_launch(self,turn,events,history):
-        ident=turn["id"]
-        required=self.launch_candidates(ident,events) | self.pending_turns | {ident}
-        state=self.assignment_status(ident,history,required)
-        if state!="verified":return state,None
-        retained=dict(self.terminal_outcomes)
-        if turn["status"] in TERMINAL:retained[ident]=turn["status"]
-        if disputed_outcomes(history.turns,events,retained):return "retry",None
-        head=history.turns[0]
-        return "verified",head if head["status"] in TERMINAL else turn
+        return classify_launch(self.thread_id,turn,events,history,self.pending_turns,self.terminal_outcomes)
 
     def acknowledge_submission(self,generation,turn,events=(),*,policy=None):
         """Only a scoped RPC result can own input. Inspect the entire batch first."""
         if (generation!=self.generation or not self.awaiting_launch or self.verification_required
                 or self.unbound_activity or self.operation is not None):
             return False
-        validate_turns([turn],self.thread_id)
-        if turn["id"] in self.finished:
-            raise ValueError("Submission refers to an already finished turn")
+        validated_ack({"turn":turn},self.thread_id,self.finished)
         outstanding=self.launch_candidates(turn["id"],events)
         if outstanding:
             self.require_recheck(turn["id"],*outstanding)
@@ -362,12 +316,23 @@ class SessionController:
         self.excluded_turns.update(identities)
         self.require_recheck()
 
-    def can_checkpoint(self,turn,*,assigned=False):
+    def checkpoint(self,turn,*,assigned,activity,complete):
+        # Live completion clears the active binding. The exact persisted
+        # association, when present, is the only source of task ownership.
         ident=turn["id"]
-        verified=(not self.verification_required and not self.awaiting_launch
-                  and not self.unbound_activity and ident not in self.awaiting_history
-                  and not self.evidence.requests and ident!=self.turn_id and self.operation not in ("resume","reconcile"))
-        return self.evidence.record(ident,turn["status"],verified=verified,assigned=assigned).can_checkpoint
+        terminal=ExecutionState(
+            thread=self.thread_id, turn=ident, phase=turn["status"], live=False,
+            checking=self.operation in ("resume","reconcile"), launching=self.awaiting_launch,
+            unresolved=self.state.unresolved or self.turn_id is not None,
+            policy_verified=False, activity_complete=complete, assignment=ident if assigned else None,
+            linked_task=bool(assigned),
+        ).decide(self.evidence)
+        return terminal.checkpoint(self.thread_id,turn,assigned,activity=activity,complete=complete)
+
+    def can_checkpoint(self,turn,*,assigned=False):
+        """Eligibility only. Storage must also supply the actual activity binding."""
+        return self.checkpoint(turn,assigned=assigned,activity=(self.thread_id,turn["id"]),
+                               complete=True) is Capture.SAVE
 
     def observe_runtime(self,status):
         if status not in ("idle","systemError","active"):return
@@ -404,7 +369,9 @@ class SessionController:
             self.observe_activity()
             return False
         self.observe_activity()
-        if not self.turn_id:self.runtime_status="active"
+        if not self.turn_id:
+            launching=self.flow and self.flow.open and self.flow.phase is Phase.LAUNCH
+            self.runtime_status=self.flow.launch_runtime(ident)[0] if launching else "active"
         self.turn_id = ident
         self.active_hint = True
         if self.phase != "interrupting":
@@ -475,6 +442,7 @@ class SessionController:
         return self.phase=="archived" and self.recovery_was_idle and not self.turn_id and not self.active_hint
 
     def disconnected(self):
+        flow,self.flow=self.flow,None
         self.writer_target = None
         interrupt=self.evidence.interrupt
         self.evidence.interrupt=None
@@ -489,6 +457,10 @@ class SessionController:
         if self.target and self.target != self.thread_id:
             self.select(self.target)
         self.end_operation()
+        if flow:
+            queued=flow.close()
+            if flow.phase is Phase.LAUNCH:self.defer_launch(queued)
+            else:self.defer_requests(queued)
         if self.thread_id and not self.replacement_required:self.suspend_execution()
         else:self.phase="idle"
         self.active_hint = False

@@ -13,6 +13,9 @@
   <launchable type="desktop-id">za.co.jacomvp.CodexWorkbench.desktop</launchable>
   <url type="homepage">https://github.com/Keeladin/codex-workbench</url>
   <releases>
+    <release version="1.1.0" date="2026-12-18" type="stable">
+      <description><p>Chat and Agents share execution and recovery checks. Workbench verifies the current patch before approval, keeps completed file changes closed and explains when review limits prevent approval.</p></description>
+    </release>
     <release version="1.0.18" date="2026-12-18" type="stable">
       <description><p>Check the command and working directory before approving an operation. Keep conflicting requests disabled until Recheck verifies the exact operation in chat or Agents.</p></description>
     </release>

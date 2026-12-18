@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 — 2026-12-18
+
+- Apply the same execution and permission checks in Chat and Agents during launch, interruption and reconnection. Keep workspace locks and task checkpoints tied to the correct turn.
+- Check each approval request against the operation shown to the user. Repeated or resolved requests cannot authorise a second action.
+- Keep the latest file revision through failed verification. A stale history response cannot replace it, and a confirmed completion keeps the operation closed.
+- Free completed file previews for new work. When evidence limits prevent verification, disable approval, explain why and keep Decline available.
+
 ## 1.0.18 — 2026-12-18
 
 - Verify command approvals in chat and Agents against the operation type, command text and working directory. Recheck cannot restore a command approval from an unrelated file change with the same ID.

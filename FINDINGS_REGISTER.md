@@ -13,12 +13,26 @@ This is the original intake for each issue. Use `list` for the current dispositi
 | D11 | 1.0.16 | G03 | Foreground retry reads unrelated details | Medium · schedule |
 | D12 | 1.0.16 | G01, G03 | Recheck can remain disabled after a retry race | Medium · schedule |
 | D13 | 1.0.17 | G02 | A late command or directory change can leave an old approval actionable | High · hold |
+| D14 | 1.0.18 | G02 | A changed pending RPC request can leave the original approval actionable | High · hold |
+| D15 | Phase 2 | G01, G03 | A delayed acknowledgement can restore an earlier turn after renewed activity | High · hold |
+| D16 | Phase 2 | G02 | Inline launch operations can contradict an actionable approval | High · hold |
+| D17 | Phase 2.2 | G02 | Conflicting history received during Recheck could enable approval of an older file revision | High · hold |
+| D18 | Phase 2.2 | G02 | Completed changes occupied all 512 preview slots and prevented review of fresh work | Medium · schedule |
+| D19 | Phase 2.3 | G02 | A command approval button stayed enabled after the operation evidence limit made the command unverifiable | Low · backlog |
 
 The independent review of `f9efc63` found the same failures on `29d05c4`. Their introduction is unknown. The original 48 comparisons all passed on the candidate. Another 21 of 38 exploratory cases passed. Keep these groups separate and preserve the original fixtures for the next correction.
 
 The [1.0.17 candidate matrix](RECOVERY_GUARANTEES.md#linux-1017-candidate) records the developer retest. The independent reviewer closed D09, D11 and D12 on `6797036`. D10 reopened as a failed acceptance check because a command could recover from a file change with the same ID. D13 records a separate ordering failure. Both affected 1.0.16 and 1.0.17.
 
-Use [the 1.0.18 matrix](RECOVERY_GUARANTEES.md#linux-1018-candidate) for developer results and the private register for current status. Retest D10 and D13 separately before closing either ID.
+Use [the 1.0.18 matrix](RECOVERY_GUARANTEES.md#linux-1018-candidate) for developer results and the private register for current status. The independent reviewer closed D10 and D13 on `8a5385e`. D14 concerns a second request with changed content. See the [architecture comparison](RECOVERY_GUARANTEES.md#supervision-branch) for developer evidence. The reviewer closed D14 on `2348389` only. Recheck the actual release candidate before distribution.
+
+The [Phase 2.1 comparison](RECOVERY_GUARANTEES.md#phase-21-execution-evidence-consistency) tracks D15 and D16 separately. D15 regressed in Chat and already affected Agents. D16 affected both interfaces on all three reviewed builds. Keep both findings open for independent verification on the corrected commit.
+
+Independent review reopened D15 and D16 on `5149b41`. D15 includes the resolution-before-request order in Agents. D16 includes repeated starts after acknowledgement and reappearance of evicted operations. These cases also failed on older controls. The [Phase 2.2 matrix](RECOVERY_GUARANTEES.md#phase-22-evidence-ingestion-and-retention) records the fixed benchmark. The independent reviewer verified and closed both on `6b77ef8` after all 544 cases passed.
+
+D17 and D18 also reproduced on `5149b41`. The first affected revision is unknown. Keep the [Phase 2.3 comparison](RECOVERY_GUARANTEES.md#phase-23-file-revision-integrity-and-preview-retention) separate from the fixed benchmark. Recheck an established turn with conflicting revisions, then confirm the correct revision. Exercise a fresh request after 511, 512 and 513 completions. Until the independent reviewer verifies the candidate, decline disputed changes and use a fresh turn when the review limit is reached.
+
+Independent review closed D17 on `9c50d7c` and confirmed the D18 capacity fix. The reviewer reopened D18 as a High acceptance failure when a completed file operation reopened after a failed read. D19 covers a separate display inconsistency at the retention limit. The [Phase 2.4 comparison](RECOVERY_GUARANTEES.md#phase-24-operation-lifecycle-finality) records both controls and the developer retest. The reviewer verified and closed D18 and D19 on `59f7e65`. The Linux 1.1.0 package requires its own acceptance checks.
 
 ## Where findings live
 

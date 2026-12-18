@@ -7,6 +7,7 @@ from gi.repository import Adw, Gtk, GLib
 from inspector_views import column, row, label, action, scrolled, clear_list, expanded_preview
 from agent_activity import TurnActivity
 from execution_evidence import complete_activity
+from supervision import Capture
 from workflow_model import (WorkflowStore, STATES, TERMINAL, record, active_task, link_task, valid_guard,
                             review_target, report_text, checkpoint, add_checkpoint, refresh_checkpoint,
                             transfer_replacement_task, pending_tasks, retire_pending)
@@ -538,9 +539,19 @@ class WorkflowPanel(Gtk.Box):
         if expected and expected!=turn["status"]:
             self.retire_disputed(self.owner.thread_id,ident)
             return
-        if not self.owner.session.can_checkpoint(turn,assigned=bool(task)):return
-        if (model and model.checkpoint_details_pending
-                and not (turn.get("itemsView")=="full" and complete_activity(turn,self.owner.thread_id))):
+        if not task:return
+        # A fast Stop may complete before the live inspector binds. An
+        # explicit, validated item list can supply the missing model.
+        if model is None and complete_activity(turn,self.owner.thread_id):
+            model=TurnActivity(self.owner.draft_key(),observed=False)
+            model.bind(turn,turn["status"])
+            model.hydrate_items(turn)
+        activity=(model.context[1],model.turn_id) if model else None
+        complete=bool(model and (not model.checkpoint_details_pending or
+                      (turn.get("itemsView")=="full" and complete_activity(turn,self.owner.thread_id))))
+        capture=self.owner.session.checkpoint(turn,assigned=bool(task),activity=activity,complete=complete)
+        if capture is Capture.WITHHOLD:return
+        if capture is Capture.PENDING:
             # Reconnected with lifecycle evidence only. Keep the original task
             # pending until a verified read can recover the entire execution.
             if self.retain_outcome(key[0],ident,turn["status"]):
@@ -598,13 +609,7 @@ class WorkflowPanel(Gtk.Box):
             elif entry and turn.get("status") == "inProgress":
                 self.mark_review(entry["id"], turn=ident, status="running")
             elif verified and not entry and turn.get("status") in TERMINAL and self.pending_task(ident):
-                if not complete_activity(turn,self.owner.thread_id):
-                    self.retain_outcome(self.owner.thread_id,ident,turn["status"])
-                    self.message("Checkpoint incomplete · retry to verify saved activity.")
-                    return
-                model=TurnActivity(self.owner.draft_key(),observed=False)
-                model.bind(turn,turn["status"]);model.hydrate_items(turn)
-                self.save_task_checkpoint(turn,model,recovery=True)
+                self.save_task_checkpoint(turn,None,recovery=True)
 
     def disconnected(self):
         if self.board:

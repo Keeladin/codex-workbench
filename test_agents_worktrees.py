@@ -152,7 +152,7 @@ class AgentTests(unittest.TestCase):
             ("no-header",header,"rpc"),
         ]
         for label,reply,expected in variants:
-            with self.subTest(label=label),patch("agent_pool_model.time.monotonic") as clock:
+            with self.subTest(label=label),patch("reconciliation.time.monotonic") as clock:
                 clock.return_value=0
                 callbacks=[];outcomes=[];current=True
                 def classify(history):

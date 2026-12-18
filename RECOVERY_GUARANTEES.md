@@ -8,8 +8,8 @@ Each independent review starts with this table. Each row describes an observable
 
 | ID | Rule | Where to check |
 | --- | --- | --- |
-| G01 | Foreground and background recovery must verify execution independently of activity size or task linkage. A fresh, matching idle observation releases the workspace. Incomplete active recovery permits only exact Stop and Recheck. | `inspect_execution_history` in [agent_pool_model.py](agent_pool_model.py), [workbench.py](workbench.py) and [agent_pool_ui.py](agent_pool_ui.py) |
-| G02 | Validate live item ownership before rendering, caching or enabling decisions. Bind decisions to their operation type and exact command and directory or current patch. Revalidate on click in both supervisors. Only a fresh check can settle a conflict. Require explicit complete activity and matching thread, turn and item identities for a recovered checkpoint. A missing list is unknown. An explicit full empty list can establish zero activity. | `validate_item`, `validate_activity` and `complete_activity` in [execution_evidence.py](execution_evidence.py), [session_history.py](session_history.py), [workflow_ui.py](workflow_ui.py) and Agents |
+| G01 | A matching request is execution evidence even after resolution. Require Recheck after renewed activity makes a launch reply ambiguous. Foreground and background recovery must verify execution independently of activity size or task linkage. A fresh, matching idle observation releases the workspace. Incomplete active recovery permits only exact Stop and Recheck. | [ExecutionFlow](execution_flow.py), `inspect_execution_history` in [reconciliation.py](reconciliation.py), [supervision.py](supervision.py) and the two UI adapters |
+| G02 | Apply equivalent launch and live operation evidence before any approval. Validate live item ownership before rendering, caching or enabling decisions. Bind decisions to their operation type and exact command and directory or current patch. Revalidate on click in both supervisors. Fresh verification can settle conflicting item evidence. Contradictory pending request content permanently retires that RPC ID for the connection. Require explicit complete activity and matching thread, turn and item identities for a recovered checkpoint. A missing list is unknown. An explicit full empty list can establish zero activity. | `validate_item`, `validate_activity` and `complete_activity` in [execution_evidence.py](execution_evidence.py), [session_history.py](session_history.py), [workflow_ui.py](workflow_ui.py) and Agents |
 | G03 | A retry reads details only for the confirmed original assignment. Withhold superseded handovers and preserve the task link for manual review. Never resend a prompt. | `request_turn_page` and `AgentPool.retry_checkpoint` |
 | G04 | Recognise a competing writer only for the target of the failed resume. Keep uncertain work locked and retry manually after the other client releases the conversation. | `writer_resume_error` in [session_controller.py](session_controller.py), foreground Retry and agent Recheck |
 | G05 | Retrying details can replace the selected placeholder only. Pagination must preserve message order. | `HistoryPager` and `Workbench.render_history` |
@@ -35,6 +35,144 @@ The first observed version is evidence of a failure by that version. A regressio
 | D11 | G03 | Main chat's Retry checkpoint reads the newest turn's items before checking whether the pending task still owns the head. Revalidating page one can repeat that read. The stale checkpoint is withheld. | Independently closed on 1.0.17. For an idle checkpoint retry in `Workbench.open_thread`, verify ownership from headers before fetching any details. Keep ordinary transcript loading separate. |
 | D12 | G01, G03 | A new turn arriving during an agent checkpoint retry invalidates the read. `AgentPool.retry_checkpoint.current` clears the ticket without refreshing the disabled Recheck button. The workspace stays locked. | Independently closed on 1.0.17. Refresh actions when the matching ticket is retired for a still registered job. Discard stale results without changing a newer ticket or granting control of the new turn. |
 | D13 | G02 | A command or directory mismatch arriving after the request updated the cache without changing the pending approval. The old callbacks accepted it on 1.0.16 and 1.0.17. | 1.0.18 binds the requested operation, retires contradicted buttons and repeats the shared preview check on click. |
+| D14 | G02 | A repeat with a different command, directory, item ID or method was discarded before either adapter compared the content. The old button could approve an ambiguous request. | The [supervision branch](SUPERVISION.md) binds requests in the shared connection ledger before buffering. Independently closed on architecture commit `2348389`. Repeat for release. |
+| D15 | G01, G03 | A request preceded idle, renewed activity and a delayed reply for the same turn. Chat passed these orders on `a275a4b` and regressed on `2348389`. Agents already failed on `8a5385e`. | Record execution identity before filtering decisions, even if the resolution preceded the request in Agents. Require fresh verification. Keep initial idle and uninterrupted launches as controls. |
+| D16 | G02 | Activity saw the operation in the launch reply, but approval checks only saw live notices. The same injected command, directory, type and completion conflicts failed on all three reviewed builds. Introduction unknown. | Stage launch evidence once. Validate later start snapshots through the same path and retain uncertainty across eviction. Only fresh matching verification can settle a dispute. Protect newer patches and stale controls. |
+| D17 | G02 | An in-flight read could overwrite live patch B with stale A. The operation check compared the file type after replacing the revision. | Phase 2.3 compares exact immutable revisions before replacement, keeps conflicts across reads and applies resume notices once in order. |
+| D18 | G02 | Completed file operations exhausted 512 preview slots. A separate path ignored a fresh completion for a pinned patch after a failed read. | Phase 2.3 frees payloads. Phase 2.4 retires the exact completed revision even if it never became actionable. Test late active replay and a racing older completion separately. |
+| D19 | G02 | When retention filled, the click guard rejected a command that still looked actionable. | Refresh requests without item evidence at the transition. Show why acceptance is unavailable, preserve decline and keep observed commands usable. |
+
+## Supervision branch
+
+The 1.0.18 independent reviewer closed D10 and D13. D14 exercises a separate path under G02. The developer used the same 120 cases in `packaging/check_request_replay.py` on the trusted 1.0.18 archive and the architecture branch. Both builds use the same version string. Identify builds by revision and archive digest.
+
+| D14 delivery | 1.0.18 baseline | Architecture branch |
+| --- | ---: | ---: |
+| During ordinary interaction | 8/40 | 40/40 |
+| Pending before Recheck, repeated during verification | 8/40 | 40/40 |
+| Both deliveries during verification | 8/40 | 40/40 |
+| Native buttons, two separate controls per supervisor | 2/4 | 4/4 |
+
+All 24 identical controls remained answerable once. All 96 conflicting cases on the branch withheld acceptance. These are deliberately injected requests to a mock transport. There was no live approval. The introduction version is unknown. For shared execution and decision tests see [the design](SUPERVISION.md). These results are developer evidence only.
+
+## Phase two event ordering
+
+Use the same mock callbacks and temporary profiles with both revisions.
+Phase one is `a275a4b`. Phase two is the architecture branch containing
+`execution_flow.py`. Both use the 1.0.18 version string. These are
+developer comparisons, separate from independent release verification.
+
+| G01, G02 and G03 checks | Phase one | Phase two |
+| --- | ---: | ---: |
+| Paired launch, reconnect and decision ordering | 320/320 | 320/320 |
+| Acknowledgement scope, malformed or duplicate items | 8/16 | 16/16 |
+| Completion before a rejected start reply | 2/4 | 4/4 |
+| New activity before acknowledgement, active or terminal reply | 4/8 | 8/8 |
+| Initial idle followed by normal launch | 4/4 | 4/4 |
+| Old history callbacks during a later check | 0/4 | 4/4 |
+
+The first group has 80 ordered traces across both supervisors and both
+task modes, giving 2,784 intermediate observations. The other 36 cases
+inject individual adverse conditions and matched controls. A stale callback
+is invoked directly, bypassing normal transport filtering. This checks the
+controller boundary and does not establish the frequency of such events in
+the installed CLI. The first failing release is unknown.
+
+Keep the original 48 recovery comparisons, the 38 D09–D12 checks, 76 D10
+and D13 checks, and all 120 D14 cases as separate acceptance groups.
+The four groups passed on each architecture snapshot using the candidate's
+runners. The independent reviewer subsequently closed D14 on `2348389`.
+
+## Phase 2.1 execution evidence consistency
+
+Keep the two launch suites separate from the original comparisons. All
+revisions use the 1.0.18 version string. Pin the Git revision and archive
+digest. The first three columns are independent results. The last column
+records developer checks on the Phase 2.1 source.
+
+| Controller fixture | Main `8a5385e` | Phase 1 `a275a4b` | Phase 2 `2348389` | Phase 2.1 |
+| --- | ---: | ---: | ---: | ---: |
+| D15 request first, including resolved | 8/16 | 8/16 | 0/16 | 16/16 |
+| D15 start first | 4/8 | 4/8 | 8/8 | 8/8 |
+| D15 initial idle or uninterrupted | 16/16 | 16/16 | 16/16 | 16/16 |
+| D16 inline launch items | 8/40 | 8/40 | 8/40 | 40/40 |
+| D16 matching notification fixtures | 40/40 | 40/40 | 40/40 | 40/40 |
+
+Run `/usr/bin/python3 -B -m unittest test_launch_consistency test_execution_flow`.
+The [controller suite](test_launch_consistency.py) crosses both supervisors
+with both task modes. Its 40 D15 cases include eight follow-up verifications
+where Stop must target only the replacement. Its 80 D16 cases include 32
+follow-ups where stale clicks stay inert and one fresh approval succeeds.
+These are mock responses and deliberately ordered events. They do not
+establish how often these events occur with a live provider.
+
+The [core tests](test_execution_flow.py) also cover four request methods,
+system errors, scoped evidence, summary and completed items, delayed patches,
+and eviction at the 512-entry cache boundary. Keep the [GTK cases](smoke_ui.py)
+for the replacement Stop target and old and current buttons in both panels.
+Independent review confirmed the original cases and reopened both IDs on additional event orders.
+
+## Phase 2.2 evidence ingestion and retention
+
+The [fixed benchmark](test_launch_boundaries.py) reproduces the 544 independent cases from the review of `5149b41`. Its fixture crosses Chat and Agents, with and without an assigned task. The original launch tests, native smoke checks and long-turn tests remain separate. Keep this matrix fixed and add new controls outside it. Compare each named result before rounding or adding totals.
+
+| Rule and observation | Main `8a5385e` | Phase 2 `2348389` | Phase 2.1 `5149b41` | Phase 2.2 developer run |
+| --- | ---: | ---: | ---: | ---: |
+| D15 activity order and Stop target | 160/256 | 128/256 | 224/256 | 256/256 |
+| D16 approval and notification orders | 144/240 | 144/240 | 192/240 | 240/240 |
+| D16 retained and reintroduced identities | 26/48 | 24/48 | 40/48 | 48/48 |
+| Total | 330/544 | 296/544 | 456/544 | 544/544 |
+
+The first three columns are independent results. In the developer comparison the same driver reproduced every recorded outcome on `5149b41`. All 88 previous failures also occurred on the two older controls. The 32 activity failures were in Agents. The 48 late snapshot failures and eight eviction failures affected both supervisors. These are deliberately ordered, synthetic cases with mock transport. The figures measure coverage of those scenarios, not production incidence.
+
+- **G01 and G03.** Resolve a thread-scoped request before its delayed arrival. Test four request types with idle or error followed by renewed activity. Prevent stale interruption, release and checkpoint attribution. Recheck must target only the replacement. Keep initial-idle controls.
+- **G02.** Permute request, acknowledgement and item or turn notification. Check the current and detached callbacks against exact and conflicting command, directory, type and completion evidence. Only fresh verified controls may answer a dispute once.
+- **G02 retention.** Test 511 and 512 intervening items with and without replay. Separately exhaust the marker set, retain pinned approvals and recover actions through fresh, matching history in [extended tests](test_evidence_retention.py).
+
+Run `/usr/bin/python3 -IB test_launch_boundaries.py` from the checkout or extracted source. The driver checks a digest of the sorted case names and all three counts. Use the [acceptance procedure](RELEASE_ACCEPTANCE.md#linux-commands) for archive comparisons. Developer results do not close findings.
+
+## Phase 2.3 file revision integrity and preview retention
+
+The independent review closed D15 and D16 on `6b77ef8`. The two new findings also occurred on `5149b41`. Neither has a known passing earlier revision. The same independent driver runs against both pinned Git trees with isolated sessions, schema-checked synthetic events and mock replies. Compare named cases, callback effects and checkpoint ownership. Store case-level output privately.
+
+| Suite | Phase 2.2 control | Phase 2.3 developer |
+| --- | ---: | ---: |
+| Fixed D15 and D16 benchmark | 544/544 | 544/544 |
+| D17 established turn, inline and paged | 32/48 | 48/48 |
+| D17 after launch | 16/24 | 24/24 |
+| D17 rejected Stop and pending preview | 20/28 | 28/28 |
+| D18 file capacity and command controls | 32/48 | 48/48 |
+| Replacement and Stop ordering | 128/128 | 128/128 |
+| Explicit revision order | 48/48 | 48/48 |
+| Evidence saturation | 48/48 | 48/48 |
+| Live file notifications | 16/16 | 16/16 |
+| Separate exploratory total | 340/388 | 388/388 |
+
+The [revision tests](test_file_revisions.py) cover failed and incomplete reads, a new item and a repeated turn start during the same read, conflicting retries, retention limits, terminal replay and request resolution after completion. The [GTK tests](smoke_ui.py) exercise detached and freshly rendered buttons in both panels. No real operation is authorised. Review the [shared rules](SUPERVISION.md#file-revisions-during-verification) before changing cache bounds or approval handling. Developer results require independent verification.
+
+## Phase 2.4 operation lifecycle finality
+
+The independent review of `9c50d7c` closed D17 and confirmed that capacity recovered at 512 previews. It reopened D18 because an operation with a pinned patch could reappear after fresh history confirmed completion. D19 affected the command button at the retirement limit. Both findings also occurred on `6b77ef8`. The first affected revision is unknown.
+
+| Separate suites and lifecycle groups | Phase 2.3 control | Phase 2.4 developer |
+| --- | ---: | ---: |
+| Fixed benchmark | 544/544 | 544/544 |
+| Previous exploratory suite | 388/388 | 388/388 |
+| Completion after failed verification | 20/32 | 32/32 |
+| Completion after retry | 24/48 | 48/48 |
+| Completion racing a new patch | 12/12 | 12/12 |
+| Retirement limit and command controls | 12/16 | 16/16 |
+| Resolution order | 16/16 | 16/16 |
+| Revision retries | 192/192 | 192/192 |
+| Mixed notification sources | 16/16 | 16/16 |
+| Retired identity replay | 48/48 | 48/48 |
+| Separate lifecycle suite total | 340/380 | 380/380 |
+
+Compare the same named cases and simulated callback effects on both revisions. All 1,272 previously passing cases retained their recorded effects. The [policy tests](test_file_revisions.py) cover exact and stale completions, fresh disputes, request resolution, overflow and reset. The [native tests](smoke_ui.py) check both supervisors with detached and current buttons. Expect zero accepts for ended work and exactly one decline. These developer results require independent verification before sign-off.
+
+### Independent review of Phase 2.4
+
+The reviewer verified and closed D18 and D19 on `59f7e65`. All three suites above passed. A separate set of 296 checks improved from 112 passes on `9c50d7c` to 296 on `59f7e65`. These included retention warnings, one-shot decline, pending approvals for unrelated operations and replay after resolution. Preserve these cases separately. The Linux 1.1.0 candidate has its own build and acceptance record.
 
 ## Verification matrix
 

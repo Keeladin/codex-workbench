@@ -40,6 +40,17 @@ Use the primary checkout for the findings check. Run build and application check
 | D10 • Live item ownership | Test both supervisors before and after a request. Inject a conflicting thread, turn or item ID. Verify no foreign rendering or caching, no actionable preview, and no approval from a stale callback after a successful Recheck. |
 | D10 and D13 • Command approvals | Run the candidate's `packaging/check_approvals.py` on both source archives, covering 40 recovery cases and 36 command update cases. Save the two JSON results. Require every case to run and the candidate to pass all 76. Use simulated requests and a mock transport. |
 | D10 • Recheck scope | A command cannot recover from a file change, message, different command, wrong directory, completed operation or missing details with the same ID. Test the reverse type mismatch too. Recheck must begin after the last conflict. |
+| Launch and reconnect | Run `test_execution_flow` and `test_transition_replay`. Require all 320 paired traces and 36 boundary cases, including obsolete callbacks during the next attempt, initial idle, new activity and malformed acknowledgements. Test both task modes. |
+| D15 • Launch activity | Run `test_launch_consistency`. Require 40/40, including the eight replacement Stop checks. On native GTK, resolve the first request before idle and renewed activity. Keep the draft and lock through the delayed reply. Recheck must target only the replacement with no disputed checkpoint. |
+| D16 • Launch evidence | Require all 80 operation cases, including both delivery methods and request orders. Keep all 32 fresh verification checks. In both GTK panels an old button must remain inert after Recheck. Only the current exact approval can respond once. |
+| D15 and D16 • Fixed benchmark | Use the [same 544 cases](RECOVERY_GUARANTEES.md#phase-22-evidence-ingestion-and-retention) on both source archives. Require the candidate to pass 256 activity, 240 notification and 48 retention cases. Check the exact case names, outcomes and effects. Missing, skipped or substituted cases leave acceptance incomplete. Require native checks for a resolution before a delayed request in Agents and conflicting post-acknowledgement buttons in both panels. |
+| D16 • Extended retention | Run `test_evidence_retention` separately. Cross the 512 observation and 512 marker limits. Unverified replay cannot enable a decision. Retain pinned controls, reject stale history, recover exact actions after fresh verification and reset on retirement. |
+| D17 • Exact file revision | Run `test_file_revisions` and the native Chat and Agents button checks. Return stale A after live B during a read. Neither old nor new controls may accept A. Require a complete matching B before one response. Repeat with paginated history, a failed read and mixed sources. |
+| D18 • Preview retention | Compare 511, 512 and 513 completed changes with equivalent commands. A new exact preview remains usable. Closed IDs stay closed. Repeat with completion before request resolution and at the retirement limit. Verify decline remains available. |
+| D18 • Finality after a failed read | Observe a patch during a failing Recheck. Confirm its exact completion with fresh inline or paged history. Replay it as active. Both new and old buttons must refuse acceptance in Chat and Agents. Repeat for failed and declined items. A completion from a read that predates a new patch must leave that patch recoverable. |
+| D19 • Retention feedback | Keep a command request open through 8,192 distinct file completions and one more. A request without an observed item must immediately show why approval is disabled. Verify one decline, no stale acceptance and an unchanged observed command control in both panels. |
+| Shared supervision | Run `test_supervision` and `test_supervision_sequences`. Require matching effects in chat and Agents, linked and unlinked. Check intermediate authority and stale callbacks. |
+| D14 • Request identity | Use the same candidate-owned `packaging/check_request_replay.py` on both trusted source archives. Require all 24 identical controls and all 96 conflicting cases on the candidate. Verify old and new native callbacks, failed rejection delivery and all three delivery timings. Keep independent verification separate. |
 | D13 • Decision freshness | Deliver changed commands and directories before, after and repeatedly around a request in both supervisors with and without tasks. Use real GTK controls to click old and current buttons before and after a fresh Recheck. Expect no stale approvals and one response to the current valid decision. Verify a change to cached details at click time also prevents acceptance. |
 | D11 • Foreground checkpoint | Count verification requests before transcript loading. An exact pending assignment reads its own activity. With 1, 11, 12 or 13 newer turns require zero unrelated item reads, no stale handover and a retained task link. |
 | D12 • Agent retry race | Start the next turn during a passive read. Click Recheck before and after a late success or error. Confirm that no stale result can unlock or replace the new operation. |
@@ -109,6 +120,19 @@ trap 'rm -rf -- "$rebuilt"' EXIT
 (cd "$rebuilt" && sha256sum --check SHA256SUMS)
 diff -qr "dist/v$version" "$rebuilt"
 ```
+
+The offline suite includes the fixed launch benchmark. For comparable per-case JSON, run the candidate's driver once per trusted build in a fresh process. Define `previous` and `candidate` as source archive paths and `evidence` as a private directory outside the checkout. Keep the control result even when the previous revision has known failures.
+
+```sh
+/usr/bin/python3 -IB test_launch_boundaries.py "$previous" > "$evidence/previous.json"
+/usr/bin/python3 -IB test_launch_boundaries.py "$candidate" > "$evidence/candidate.json"
+```
+
+Exit 0 requires all 544 cases. Exit 1 means the matrix completed with a failure. Exit 2 means the driver could not complete. Verify both JSON reports before comparing. Use `--schema DIR` with an installed CLI schema export to validate the injected inputs. Keep the independent reviewer's original harness and the 40 and 80 case launch suites as separate controls.
+
+For Phase 2.3 also compare the [388 exploratory cases](RECOVERY_GUARANTEES.md#phase-23-file-revision-integrity-and-preview-retention) on the same revisions with the private review driver. Keep their names and outcomes separate from the fixed 544 cases. A new violation of a required guarantee still blocks sign-off.
+
+For Phase 2.4 repeat the [380 lifecycle and retention cases](RECOVERY_GUARANTEES.md#phase-24-operation-lifecycle-finality) separately from the 544 and 388 suites. Compare the exact named cases and mock responses on the pinned control and candidate. Run the native button checks in both supervisors. Leave independent verification to the reviewer.
 
 The release command enables a real 45-second GLib timeout with a deliberately unanswered fixture request. Omit the variable for faster local iterations with simulated deadlines. The GTK suite requires a functioning desktop display (for example the logged-in session's Wayland display). The app-server suite requires a local loopback listener and the installed Codex CLI. Do not use the real user's project or configuration for test fixtures.
 

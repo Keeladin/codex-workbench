@@ -227,9 +227,12 @@ for line in sys.stdin:
         owner.approvals={11:scope};owner.questions={}
         owner.resolved_requests.remember({**scope,"requestId":12})
         for attempt in range(2):
-            owner.deferred_events=batch*2+[dict(batch[0],id=11),dict(batch[0],id=12)]
+            from execution_flow import ExecutionFlow, Phase
+            owner.session.flow=ExecutionFlow(Phase.RESUME,"thread",1,500)
+            for event in batch*2+[dict(batch[0],id=11),dict(batch[0],id=12)]:
+                owner.session.flow.collect(event)
             Workbench.reject_deferred_requests(owner)
-            self.assertFalse(owner.deferred_events)
+            self.assertFalse(owner.session.flow.events or owner.session.flow.open)
             self.assertEqual(owner.session.evidence.requests,{"turn"})
             self.assertEqual(list(owner.unresolved_requests(batch)),[])
             for msg in batch:Workbench.handle_server_request(owner,msg)
