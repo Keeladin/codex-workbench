@@ -160,11 +160,14 @@ class Attempt:
 class ExecutionFlow:
     """Bounded, single-use event window. Rechecks share evidence, never callbacks."""
 
-    def __init__(self, phase, thread, connection, limit):
+    def __init__(self, phase, thread, connection, limit, *, previews=None):
         self.phase = phase
         self.thread = thread
         self.connection = connection
         self.limit = limit
+        # Capture operation evidence once, before reducing resume events to
+        # lifecycle headers. A pending thread switch owns a separate cache.
+        self.previews = previews
         self.attempt = 0
         self.open = True
         self._events = []
@@ -175,6 +178,11 @@ class ExecutionFlow:
 
     def matches(self, thread, connection):
         return self.open and self.thread == thread and self.connection == connection
+
+    def observe_resume(self, event):
+        if self.phase is not Phase.RESUME or not self.open or self.previews is None:
+            return ()
+        return observe_review_event(self.previews, event, self.thread, event_turn(event), checking=True)
 
     def collect(self, event):
         p = event.get("params") or {}

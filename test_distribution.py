@@ -218,7 +218,7 @@ class DistributionTests(unittest.TestCase):
             self.assertTrue(all(m.isfile() and m.uid==0 and m.gid==0 for m in members))
             names={m.name.split("/",1)[1] for m in members};self.assertEqual(names,set(builder.SOURCE))
             self.assertTrue({"AGENTS.md","FINDINGS_REGISTER.md","packaging/findings.py",
-                             "RECOVERY_GUARANTEES.md","test_launch_boundaries.py","test_evidence_retention.py",
+                             "RECOVERY_GUARANTEES.md","test_launch_boundaries.py","test_evidence_retention.py","test_file_revisions.py",
                              "packaging/compare_releases.py",
                              "packaging/compare_agent_recovery.py","packaging/check_recovery.py","packaging/check_approvals.py"}<=names)
             self.assertFalse(any(".workbench-findings" in name or name.startswith("reviews/") for name in names))

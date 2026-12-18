@@ -2697,11 +2697,15 @@ class Workbench(Adw.ApplicationWindow):
                 self.update_controls();return
         self.save_draft()
         self.session.begin_operation("reconcile" if recover else "resume",ident)
-        flow=self.session.flow=ExecutionFlow(Phase.RESUME,ident,self.transport_generation,500)
+        previews=self.file_previews if ident==self.thread_id else FilePreviews()
+        flow=self.session.flow=ExecutionFlow(Phase.RESUME,ident,self.transport_generation,500,previews=previews)
+        def select_target():
+            self.switch_thread(ident)
+            self.file_previews=previews
         def valid():
             return (self.ready and self.session.flow is flow
                     and flow.matches(self.session.target,self.transport_generation))
-        approval_check=self.file_previews.start_check()
+        approval_check=previews.start_check()
         def need_file_history():
             return (any(r["method"]==FILE_APPROVAL or self.file_previews.blocked(r["params"])
                         for r in self.approvals.values())
@@ -2714,7 +2718,7 @@ class Workbench(Adw.ApplicationWindow):
                 # A reconnect cannot release an uncertain execution or replace
                 # a supposedly unsent draft just because another client owns it.
                 if recover or ident==self.thread_id or flow.events:
-                    self.switch_thread(ident)
+                    select_target()
                     self.session.suspend_execution()
                 self.session.end_operation()
                 self.reject_deferred_requests()
@@ -2733,7 +2737,7 @@ class Workbench(Adw.ApplicationWindow):
                 self.say("Workbench","The empty or rejected-first-prompt session could not be resumed. Your draft and attachments are retained; Send or New session will create a replacement. Nothing was replayed.")
                 return
             if recover or kind!="rpc" or flow.events:
-                self.switch_thread(ident)
+                select_target()
                 self.session.suspend_execution()
             self.session.end_operation()
             self.reject_deferred_requests()
@@ -2748,7 +2752,7 @@ class Workbench(Adw.ApplicationWindow):
             saved=self.workflow.pending_outcomes(ident)
             guards=self.workflow.pending_verifications(ident)
             if saved or guards:
-                self.switch_thread(ident)
+                select_target()
                 self.session.begin_operation("reconcile",ident)
                 for assignment,others in guards.items():
                     self.session.pending_turns.update(others | {assignment})
@@ -2769,7 +2773,7 @@ class Workbench(Adw.ApplicationWindow):
                     if self.session.guard_assignment(observed):self.hold_foreground()
             if not plan.inspect:
                 finish(result,thread);return
-            self.switch_thread(ident)
+            select_target()
             self.session.begin_operation("reconcile",ident)
             # We have joined the target thread. A failed listing is never
             # equivalent to a rejected resume of an unopened conversation.
@@ -2847,9 +2851,7 @@ class Workbench(Adw.ApplicationWindow):
                 retry_on_change=completion_during_read,capture_scope=scope)
         def finish(result,thread):
             self.archived_draft_keys.discard(key)
-            conflicts={k:v for k,v in self.file_previews.conflicts.items() if k[0]==ident}
-            self.switch_thread(ident)
-            self.file_previews.conflicts.update(conflicts)
+            select_target()
             self.session.hydrate(thread)
             limited=self.session.activity_incomplete
             actual=verified_resume_policy(result,self.project)
@@ -2861,12 +2863,8 @@ class Workbench(Adw.ApplicationWindow):
             if not self.session.busy:self.clear_turn_reviews()
             elif self.turn_id:
                 self.prune_turn_requests()
-                # Pending assignments may have switched the thread before
-                # finish. Include revisions buffered before that switch too.
-                for event in flow.events:
-                    p=event.get("params") or {}
-                    if p.get("threadId")==ident and p.get("turnId")==self.turn_id:
-                        self.file_previews.observe(event.get("method"),p,checking=True)
+                # Resume notifications were applied in order on arrival.
+                # Replaying only item messages here would skip inline starts.
                 current=next((t for t in thread.get("turns",[]) if t.get("id")==self.turn_id),None)
                 self.file_previews.reconcile(ident,current or {"id":self.turn_id},started=approval_check)
                 self.refresh_item_reviews()
@@ -3219,7 +3217,8 @@ class Workbench(Adw.ApplicationWindow):
         if not valid_live_item(m.get("method"),p):
             if deferred or (self.thread_id and p.get("threadId")==self.thread_id and
                             (p.get("turnId")==self.turn_id or self.session.awaiting_launch)):
-                for disputed in self.file_previews.invalidate(p):
+                previews=flow.previews if deferred else self.file_previews
+                for disputed in previews.invalidate(p):
                     self.refresh_item_reviews(disputed)
                 model=self.agent_activity
                 if model and model.context[1]==p.get("threadId") and model.turn_id==p.get("turnId"):
@@ -3254,13 +3253,11 @@ class Workbench(Adw.ApplicationWindow):
                 return False
         # A failed history lookup must never roll back a revision. Process
         # updates before buffering and do not replay them over verified history.
-        if not replayed and self.thread_id and method in REVIEW_EVENTS:
-            # Keep item updates during recovery even before a binding is known.
-            # A start snapshot may only amend an already identified execution.
-            ident=p.get("turnId") if deferred and method!="turn/started" else self.turn_id
-            for key in observe_review_event(self.file_previews,m,self.thread_id,ident,
-                                            checking=deferred or not self.session.execution.can_interact):
-                self.refresh_item_reviews(key)
+        if not replayed and method in REVIEW_EVENTS:
+            touched=(flow.observe_resume(m) if deferred else
+                     observe_review_event(self.file_previews,m,self.thread_id,self.turn_id,
+                                          checking=not self.session.execution.can_interact))
+            for key in touched:self.refresh_item_reviews(key)
         # Inspect identity before dispatch, including a question or approval
         # which precedes both the turn/start notice and the runtime edge.
         if self.thread_id and p.get("threadId")==self.thread_id and (request or deferred):

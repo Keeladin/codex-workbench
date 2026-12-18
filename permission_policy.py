@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from rpc_protocol import ProtocolError, valid_id
 from execution_evidence import complete_activity, valid_live_item
+import hashlib
 import json
 
 SANDBOX_MODES = ("read-only", "workspace-write")
@@ -29,7 +30,8 @@ class _FileRevision:
     text: str | None
     updated: bool
     verified: bool
-    closed: bool = False
+    # An in-flight observation must match a complete read, even after failure.
+    must_match: bool = False
 
 
 @dataclass(frozen=True)
@@ -62,6 +64,8 @@ def _active_item(item):
 
 
 _EVIDENCE_LIMIT=512
+# Match the activity summary horizon without retaining paths or patches.
+_RETIRED_FILE_LIMIT=8192
 
 
 class FilePreviews:
@@ -73,6 +77,8 @@ class FilePreviews:
     """
     def __init__(self):
         self.files={}
+        self.retired_files=set()
+        self.retirement_full=False
         self.conflicts={}
         # A request can arrive on either side of its item. Keep the requested
         # operation separate from what the server most recently reported.
@@ -88,6 +94,8 @@ class FilePreviews:
 
     def clear(self):
         self.files.clear()
+        self.retired_files.clear()
+        self.retirement_full=False
         self.conflicts.clear()
         self.expected.clear()
         self.observed.clear()
@@ -95,6 +103,44 @@ class FilePreviews:
         self.unverified.clear()
         self._loss_epoch=object()
         self.truncated=False
+
+    @staticmethod
+    def _file_id(key):
+        # Length and character set are bounded by valid_id. JSON preserves
+        # component boundaries, including punctuation inside opaque IDs.
+        return hashlib.sha256(json.dumps(key).encode()).digest()
+
+    def _retire_file(self,key):
+        """Drop the payload but veto reuse of this identity until turn reset."""
+        self.files.pop(key,None)
+        # A final completion is stronger than a reversible dispute. Do not
+        # accumulate conflicts when completion precedes request resolution.
+        self.conflicts.pop(key,None)
+        self.observed.pop(key,None)
+        self.unverified.discard(key)
+        marker=self._file_id(key)
+        if marker in self.retired_files:return
+        if len(self.retired_files)<_RETIRED_FILE_LIMIT:
+            self.retired_files.add(marker)
+        else:
+            self.retirement_full=True
+
+    def _retired(self,key):
+        # After saturation a new identity is indistinguishable from an
+        # omitted completion. Existing active reviews retain their evidence.
+        if self.retirement_full and key not in self.files and key not in self.observed:
+            return True
+        return bool(self.retired_files and self._file_id(key) in self.retired_files)
+
+    def _admit_file(self,key):
+        if key in self.files:return True
+        if self._retired(key):return False
+        if len(self.files)>=_EVIDENCE_LIMIT:
+            # All slots still represent live work. Losing a possible newer
+            # revision must never make an older history response sufficient.
+            self._retire_file(key)
+            return False
+        return True
 
     def _forget(self,key):
         self.truncated=True
@@ -111,6 +157,7 @@ class FilePreviews:
         return self.evicted is None or key in self.evicted
 
     def _record(self,key,operation,*,verified=False):
+        if self._retired(key):return
         known=key in self.observed
         if not known:
             # Move an existing marker back into the live set before taking
@@ -156,7 +203,8 @@ class FilePreviews:
 
     def start_check(self):
         """A history request can settle only evidence known when it began."""
-        return self.conflicts.copy(),self.observed.copy(),self._loss_epoch
+        # Immutable revisions are shared, never copied or compared by type alone.
+        return self.conflicts.copy(),self.observed.copy(),self._loss_epoch,self.files.copy()
 
     def retire(self,params,remaining):
         """Release the binding after the last request for this item leaves."""
@@ -179,6 +227,9 @@ class FilePreviews:
         key=self.key(params)
         if method not in REVIEWABLE or not all(isinstance(k,str) and valid_id(k) for k in key):
             return approval_preview(method,params,None)
+        if self._retired(key):
+            return ("Unavailable operation","This operation ended or its review limit was reached.",
+                    False,"Decline this request and use a new turn if the change is still needed.")
         observed=self.observed.get(key)
         if method==COMMAND_APPROVAL:
             # Only fill missing fields from a known command. Pin those values
@@ -242,7 +293,7 @@ class FilePreviews:
         key=self.key(params)
         if not all(isinstance(k,str) for k in key):return False
         entry=self.files.get(key)
-        return bool(not self.blocked(params) and entry and entry.verified and entry.text and not entry.closed)
+        return bool(not self.blocked(params) and entry and entry.verified and entry.text)
 
     def item(self,params):
         if not self.available(params):return None
@@ -284,23 +335,30 @@ class FilePreviews:
             relevant=item["type"]=="commandExecution" or key in self.expected or key in self.observed
             self._record(key,_Operation.from_item(item) if live else None)
             return key if relevant else None
+        if not live:
+            self._retire_file(key)
+            return key
+        if not self._admit_file(key):return key
         self._record(key,_Operation(FILE_APPROVAL))
         prior=self.files.get(key)
-        if prior is None and len(self.files)>=512:return key
-        if not live:
-            self.files[key]=_FileRevision(None,False,False,True)
-        elif prior and (prior.closed or (not updated and prior.updated)):
-            # Late starts do not undo patch updates or reopen finished items.
+        if prior and not updated and prior.updated:
+            # A delayed start never supersedes an explicit patch update.
             return key if key in self.conflicts else None
-        else:
-            text=_patch_text(changes)
-            if prior and not updated and prior.text!=text:
-                text=None
-            self.files[key]=_FileRevision(text,updated,bool(text and not checking))
+        text=_patch_text(changes)
+        repeated=prior is not None and not updated
+        if repeated and prior.must_match and prior.text!=text:
+            # Two incompatible starts during verification require another
+            # read. Outside verification a replay cannot change the pin.
+            self._block(key)
+            if not checking:return key
+        changed=repeated and (prior.text!=text or not prior.verified)
+        verified=bool(text and not checking and not changed)
+        pending=checking or (repeated and prior.must_match)
+        self.files[key]=_FileRevision(text,updated,verified,pending)
         return key
 
     def reconcile(self,thread,turn,*,started=None):
-        disputes,observations,epoch=started if started is not None else self.start_check()
+        disputes,observations,epoch,revisions=started if started is not None else self.start_check()
         # The read can settle earlier losses only. Loading the verified
         # history itself may rotate the cache, so take this snapshot first.
         lost_during_read=epoch is not self._loss_epoch
@@ -313,28 +371,35 @@ class FilePreviews:
             for item in items:
                 if not isinstance(item,dict) or not isinstance(item.get("id"),str) or not valid_id(item["id"]):continue
                 key=(*scope,item["id"])
-                if key in current:
-                    current[key]=None
-                elif item.get("type")=="fileChange" and _active_item(item):
+                if item.get("type")!="fileChange":continue
+                if item.get("status")=="inProgress" and _active_item(item):
                     current[key]=_patch_text(item.get("changes"))
-                else:current[key]=None
-        # Matching IDs and lifecycle status do not establish patch freshness.
+                elif ((item.get("status") in ("completed","failed","declined") or item.get("completedAtMs") is not None)
+                      and key not in self.conflicts and self.files.get(key) is revisions.get(key)
+                      and (key not in self.files or not self.files[key].must_match)):
+                    # Uncontested completed history also retires an identity.
+                    # Never overwrite live evidence that raced the read.
+                    self._retire_file(key)
         for key,entry in list(self.files.items()):
-            if key[:2]!=scope or entry.closed:continue
+            if key[:2]!=scope:continue
             text=current.pop(key,None)
-            if entry.updated and entry.text!=text:
-                self.files[key]=_FileRevision(entry.text,True,False)
+            # This must run before replacing any live entry. A failed read,
+            # an incomplete page or a second old reply cannot roll back B to A.
+            require=entry.updated or entry.must_match or revisions.get(key) is not entry
+            disputed=self.conflicts.get(key) is not disputes.get(key)
+            if require and (entry.text!=text or disputed):
+                self.files[key]=_FileRevision(entry.text,entry.updated,False,True)
             else:
                 self.files[key]=_FileRevision(text,entry.updated,bool(text))
         for key,text in current.items():
-            if text and key not in self.files and len(self.files)<512:
+            if text and self._admit_file(key):
                 self.files[key]=_FileRevision(text,False,True)
         # A matching ID alone never resolves a conflict. Verify the active
         # operation and its exact command or current complete patch first.
         restored={}
         for item in items or ():
             key=(*scope,item["id"])
-            if self.conflicts.get(key) is not disputes.get(key):
+            if self._retired(key) or self.conflicts.get(key) is not disputes.get(key):
                 continue
             # A pinned record with identical evidence can be verified while
             # unrelated operations keep rotating through the cache.
@@ -352,7 +417,7 @@ class FilePreviews:
             if (key in self.conflicts or self._uncertain(key)) and item.get("status")!="inProgress":active=False
             if operation and operation.method==FILE_APPROVAL:
                 entry=self.files.get(key)
-                active=active and bool(entry and entry.verified and not entry.closed)
+                active=active and bool(entry and entry.verified)
             elif operation and active:
                 restored[key]=item
             if not active or not operation:

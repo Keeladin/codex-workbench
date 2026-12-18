@@ -38,6 +38,8 @@ The first observed version is evidence of a failure by that version. A regressio
 | D14 | G02 | A repeat with a different command, directory, item ID or method was discarded before either adapter compared the content. The old button could approve an ambiguous request. | The [supervision branch](SUPERVISION.md) binds requests in the shared connection ledger before buffering. Independently closed on architecture commit `2348389`. Repeat for release. |
 | D15 | G01, G03 | A request preceded idle, renewed activity and a delayed reply for the same turn. Chat passed these orders on `a275a4b` and regressed on `2348389`. Agents already failed on `8a5385e`. | Record execution identity before filtering decisions, even if the resolution preceded the request in Agents. Require fresh verification. Keep initial idle and uninterrupted launches as controls. |
 | D16 | G02 | Activity saw the operation in the launch reply, but approval checks only saw live notices. The same injected command, directory, type and completion conflicts failed on all three reviewed builds. Introduction unknown. | Stage launch evidence once. Validate later start snapshots through the same path and retain uncertainty across eviction. Only fresh matching verification can settle a dispute. Protect newer patches and stale controls. |
+| D17 | G02 | An in-flight read could overwrite live patch B with stale A. The operation check compared the file type after replacing the revision. | Phase 2.3 compares exact immutable revisions before replacement, keeps conflicts across reads and applies resume notices once in order. |
+| D18 | G02 | Completed file operations exhausted the separate 512-entry payload cache. Rechecking could never admit the next patch. | Phase 2.3 frees terminal payloads and retains bounded identity evidence independently of pending requests and live previews. |
 
 ## Supervision branch
 
@@ -127,6 +129,25 @@ The first three columns are independent results. In the developer comparison the
 - **G02 retention.** Test 511 and 512 intervening items with and without replay. Separately exhaust the marker set, retain pinned approvals and recover actions through fresh, matching history in [extended tests](test_evidence_retention.py).
 
 Run `/usr/bin/python3 -IB test_launch_boundaries.py` from the checkout or extracted source. The driver checks a digest of the sorted case names and all three counts. Use the [acceptance procedure](RELEASE_ACCEPTANCE.md#linux-commands) for archive comparisons. Developer results do not close findings.
+
+## Phase 2.3 file revision integrity and preview retention
+
+The independent review closed D15 and D16 on `6b77ef8`. The two new findings also occurred on `5149b41`. Neither has a known passing earlier revision. The same independent driver runs against both pinned Git trees with isolated sessions, schema-checked synthetic events and mock replies. Compare named cases, callback effects and checkpoint ownership. Store case-level output privately.
+
+| Suite | Phase 2.2 control | Phase 2.3 developer |
+| --- | ---: | ---: |
+| Fixed D15 and D16 benchmark | 544/544 | 544/544 |
+| D17 established turn, inline and paged | 32/48 | 48/48 |
+| D17 after launch | 16/24 | 24/24 |
+| D17 rejected Stop and pending preview | 20/28 | 28/28 |
+| D18 file capacity and command controls | 32/48 | 48/48 |
+| Replacement and Stop ordering | 128/128 | 128/128 |
+| Explicit revision order | 48/48 | 48/48 |
+| Evidence saturation | 48/48 | 48/48 |
+| Live file notifications | 16/16 | 16/16 |
+| Separate exploratory total | 340/388 | 388/388 |
+
+The [revision tests](test_file_revisions.py) cover failed and incomplete reads, a new item and a repeated turn start during the same read, conflicting retries, retention limits, terminal replay and request resolution after completion. The [GTK tests](smoke_ui.py) exercise detached and freshly rendered buttons in both panels. No real operation is authorised. Review the [shared rules](SUPERVISION.md#file-revisions-during-verification) before changing cache bounds or approval handling. Developer results require independent verification.
 
 ## Verification matrix
 

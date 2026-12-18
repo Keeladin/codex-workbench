@@ -16,6 +16,8 @@ This is the original intake for each issue. Use `list` for the current dispositi
 | D14 | 1.0.18 | G02 | A changed pending RPC request can leave the original approval actionable | High · hold |
 | D15 | Phase 2 | G01, G03 | A delayed acknowledgement can restore an earlier turn after renewed activity | High · hold |
 | D16 | Phase 2 | G02 | Inline launch operations can contradict an actionable approval | High · hold |
+| D17 | Phase 2.2 | G02 | Conflicting history received during Recheck could enable approval of an older file revision | High · hold |
+| D18 | Phase 2.2 | G02 | Completed changes occupied all 512 preview slots and prevented review of fresh work | Medium · schedule |
 
 The independent review of `f9efc63` found the same failures on `29d05c4`. Their introduction is unknown. The original 48 comparisons all passed on the candidate. Another 21 of 38 exploratory cases passed. Keep these groups separate and preserve the original fixtures for the next correction.
 
@@ -25,7 +27,9 @@ Use [the 1.0.18 matrix](RECOVERY_GUARANTEES.md#linux-1018-candidate) for develop
 
 The [Phase 2.1 comparison](RECOVERY_GUARANTEES.md#phase-21-execution-evidence-consistency) tracks D15 and D16 separately. D15 regressed in Chat and already affected Agents. D16 affected both interfaces on all three reviewed builds. Keep both findings open for independent verification on the corrected commit.
 
-Independent review reopened D15 and D16 on `5149b41`. D15 includes the resolution-before-request order in Agents. D16 includes repeated starts after acknowledgement and reappearance of evicted operations. These cases also failed on older controls. The [Phase 2.2 matrix](RECOVERY_GUARANTEES.md#phase-22-evidence-ingestion-and-retention) records the fixed benchmark. Both IDs require independent verification and closure on the corrected revision.
+Independent review reopened D15 and D16 on `5149b41`. D15 includes the resolution-before-request order in Agents. D16 includes repeated starts after acknowledgement and reappearance of evicted operations. These cases also failed on older controls. The [Phase 2.2 matrix](RECOVERY_GUARANTEES.md#phase-22-evidence-ingestion-and-retention) records the fixed benchmark. The independent reviewer verified and closed both on `6b77ef8` after all 544 cases passed.
+
+D17 and D18 also reproduced on `5149b41`. The first affected revision is unknown. Keep the [Phase 2.3 comparison](RECOVERY_GUARANTEES.md#phase-23-file-revision-integrity-and-preview-retention) separate from the fixed benchmark. Recheck an established turn with conflicting revisions, then confirm the correct revision. Exercise a fresh request after 511, 512 and 513 completions. Until the independent reviewer verifies the candidate, decline disputed changes and use a fresh turn when the review limit is reached.
 
 ## Where findings live
 

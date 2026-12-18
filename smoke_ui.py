@@ -1304,6 +1304,58 @@ def main():
                 current.emit("clicked")
                 assert rpc.responses[before:]==[(rid,{"decision":"accept"})]
 
+        def file_recheck_buttons(thread,turn,rows,recheck,resume,respond,rid):
+            scope=dict(threadId=thread,turnId=turn,itemId="revision-op")
+            live=dict(id=turn,status="inProgress",itemsView="full")
+            old=dict(patch_item("OLDER"),id=scope["itemId"])
+            current=dict(patch_item("CURRENT"),id=scope["itemId"])
+            def start_read():
+                assert recheck.get_visible() and recheck.is_sensitive()
+                recheck.emit("clicked");resume()
+                assert rpc.calls[-1][1]=="thread/turns/list"
+            def accept_once(stale,expected):
+                button=approve_once(rows)
+                view,=widgets(rows,Gtk.TextView)
+                assert button.is_sensitive() and expected in view.get_buffer().props.text
+                for prior in stale:prior.emit("clicked")
+                assert len(rpc.responses)==before
+                button.emit("clicked");button.emit("clicked")
+                assert rpc.responses[before:]==[(rid,{"decision":"accept"})]
+
+            # D17. A fresh button built from stale history must also be inert.
+            before=len(rpc.responses)
+            notification("item/started",dict(scope,item=old))
+            win.handle_message(dict(id=rid,method="item/fileChange/requestApproval",params=scope))
+            original=approve_once(rows)
+            assert original.is_sensitive()
+            if rows is win.approval_rows:win.stop_turn()
+            else:pool.stop_dialog();pool.dialog.response("apply")
+            assert rpc.calls[-1][1]=="turn/interrupt"
+            win.handle_message({"id":rpc.calls[-1][0],"error":{"message":"Active turn mismatch"}})
+            start_read()
+            notification("item/started",dict(scope,item=old))
+            notification("turn/started",dict(threadId=thread,turn=dict(live,items=[current])))
+            respond("thread/turns/list",dict(data=[dict(live,items=[old])]))
+            raced=approve_once(rows)
+            original.emit("clicked");raced.emit("clicked")
+            assert not raced.is_sensitive() and len(rpc.responses)==before
+            start_read()
+            respond("thread/turns/list",dict(data=[dict(live,items=[current])]))
+            accept_once((original,raced),"+CURRENT")
+
+            # D18. A full snapshot of finished changes must leave room for new work.
+            finished=[dict(old,id=f"finished-{i}",status="completed") for i in range(512)]
+            notification("turn/started",dict(threadId=thread,turn=dict(live,items=finished)))
+            rid+=1;before=len(rpc.responses)
+            fresh=dict(patch_item("FRESH"),id="fresh-op")
+            win.handle_message(dict(id=rid,method="item/fileChange/requestApproval",params=dict(scope,itemId=fresh["id"])))
+            pending=approve_once(rows)
+            assert not pending.is_sensitive()
+            start_read()
+            respond("thread/turns/list",dict(data=[dict(live,items=[*finished,fresh])]))
+            accept_once((pending,),"+FRESH")
+            print("PASS D17/D18 stale file approvals and full preview recovery",thread,flush=True)
+
         def launch_command(cwd):
             return dict(id="inline-command",type="commandExecution",status="inProgress",command="echo other",cwd=cwd)
 
@@ -1344,6 +1396,7 @@ def main():
                         win.reconnect_btn,main_command_reply,19600)
         replay_command_request(win.thread_id,active["id"],str(project),win.approval_rows,win.approvals,19620)
         print("PASS D14 main chat keeps exact duplicates and retires conflicting approval callbacks",flush=True)
+        file_recheck_buttons(win.thread_id,active["id"],win.approval_rows,win.reconnect_btn,resume_active,result,19700)
         close_approval_turn(active)
         print("PASS D10/D13 main chat command buttons require current operation, command and directory",flush=True)
         # The target may switch while resuming a stored task. An update
@@ -2557,6 +2610,8 @@ def main():
             print("PASS D14 Agents panel keeps exact duplicates and retires conflicting approval callbacks",flush=True)
             assert not a.requests
             print("PASS D10/D13 Agents command buttons require current operation, command and directory",flush=True)
+            file_recheck_buttons(a.data["thread"],"agent-turn-a",pool.request_box,pool.buttons["recheck"],
+                                 lambda:pool_result("thread/resume",a_recovered),pool_result,19710)
             # A different effective policy is not eligible to present or accept approvals.
             pool.disconnected();select_agent(a);pool.recheck()
             win.handle_message({**request,"id":2206})

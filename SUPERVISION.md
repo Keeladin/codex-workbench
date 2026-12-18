@@ -61,6 +61,14 @@ The launch buffer and the live adapters both use `observe_review_event` for oper
 
 Retain up to 512 live observations and 512 evicted keys without payloads. Never displace a pending binding. When a lost key returns, mark its observation unverified. If the keys overflow, require verification of every new admission until the scope is cleared. A read begun before loss cannot validate the replay. An unchanged, pinned operation can still recover while unrelated observations rotate.
 
+### File revisions during verification
+
+Chat and Agents apply each scoped file notification once in arrival order, before reducing a resume event to a lifecycle header. While Chat opens a different thread, it holds incoming previews separately until the selection changes. These observations cannot assign a turn or change permissions.
+
+A Recheck snapshots immutable revisions alongside the command observations. Compare the exact path, diff, change metadata and file order before replacing a preview. If live B arrives while a read of A is pending, the reply cannot approve A. Retain B through failure or missing data. A fresh complete read must agree with B. A matching first reply may confirm an uncontested B. Explicit patch updates outrank delayed starts. The click must still match the current request, policy and button token.
+
+A live preview uses one of 512 payload slots. An observed completion or uncontested terminal history releases the payload immediately, even if the server has yet to resolve the decision. Preserve the request binding until resolution. Remember up to 8,192 SHA-256 digests of scoped thread, turn and item identities, with no file content. A retired identity cannot reopen through a start, patch update, history read or change of operation type. If every payload slot is live, withhold the unretained file identity. If retirement evidence fills, withhold unfamiliar operations until reset. Existing reviews keep their evidence. The operator can decline and start a new turn.
+
 Run the [fixed benchmark](test_launch_boundaries.py) and [long-turn controls](test_evidence_retention.py) in addition to the original [launch tests](test_launch_consistency.py). Keep new adversarial traces separate from the original benchmark.
 
 ## Decision boundary

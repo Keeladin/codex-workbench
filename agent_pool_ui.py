@@ -596,9 +596,10 @@ class AgentPool(Gtk.Box):
         if changed:
             job.data["pending_turns"]=pending;self.save()
         if not replayed and not job.launch_pending and job.active and method in REVIEW_EVENTS:
-            for key in observe_review_event(job.file_previews,m,job.data["thread"],job.data["turn"],
-                                            checking=job.reconciling or not job.assignment_verified):
-                self.refresh_item_reviews(job,key)
+            touched=(job.flow.observe_resume(m) if job.reconciling else
+                     observe_review_event(job.file_previews,m,job.data["thread"],job.data["turn"],
+                                          checking=not job.assignment_verified))
+            for key in touched:self.refresh_item_reviews(job,key)
         if (job.reconciling or job.launch_pending) and method:
             job.flow.collect(m)
             if changed:self.changed()
@@ -922,7 +923,8 @@ class AgentPool(Gtk.Box):
         previously_disputed=d.get("outcome_conflict",False)
         job.writer_blocked=False
         approval_check=job.file_previews.start_check()
-        flow=job.flow=ExecutionFlow(Phase.RESUME,thread_id,self.owner.transport_generation,200)
+        flow=job.flow=ExecutionFlow(Phase.RESUME,thread_id,self.owner.transport_generation,200,
+                                    previews=job.file_previews)
         job.reconciling=True;d["status"]="unverified"
         job.live=False;job.policy_verified=False;self.changed(True)
         def current():
