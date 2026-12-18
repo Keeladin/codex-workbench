@@ -36,6 +36,13 @@ This is the original intake for each issue. Use `list` for the current dispositi
 | D34 | Phase 4.2 | Worktree eligibility | A queued writable launch could reach transport after the worktree became locked or detached | High · failed acceptance |
 | D35 | Phase 4.2 | Worktree eligibility | A peer commit recreated a shared branch directory and cancelled another valid launch | Medium · failed acceptance |
 | D36 | Phase 4.2 | Decision diagnostics | Status hid the difference between a withheld, withdrawn and superseded reply | Low · maintenance |
+| D37 | Phase 4.3 | Owner authority | Pending callbacks could send after withdrawal | Critical · hold |
+| D38 | Phase 4.3 | Amendment | Unsent work blocked a successor | High · hold |
+| D39 | Phase 4.3 | Client lease | Queued session conflicted after reconnect | High · hold |
+| D40 | Phase 4.3 | Action identity | Collisions consumed a correction | Medium · hold |
+| D41 | Phase 4.3 | Baseline | Chat withheld an exact Git pin | Medium · hold |
+| D42 | Phase 4.3 | Identifiers | Derived IDs could exceed the supported length | Low · exploratory |
+| D43 | Phase 4.3 | Usage | Desktop prompts lacked an explicit charge | High · hold |
 
 Independent review of `b15effa` closed D32–D34. Keep the [peer worktree and status comparisons](RECOVERY_GUARANTEES.md#phase-42-peer-worktrees-and-retired-decisions) separate from those original cases.
 

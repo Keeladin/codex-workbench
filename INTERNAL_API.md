@@ -25,7 +25,7 @@ A trusted adapter can opt an objective into a plan before its first assignment. 
 
 1. Register the contract. Call `define_plan(workspace, objective_id, version, dependencies, caller=owner, ...)`. For three numbered criteria, `((), (1,), (1, 2))` means build first, test after build, then package after both checks pass. Cycles, missing entries, duplicate edges and unknown criteria are invalid.
 2. Supply a frozen `Attempt` to `assign` or to `dispatch` with the run. Include the same run and attempt on every planned start. Use the opaque input revision as the launch reference. Session creation has its own lease. Admission consumes an assignment once even if dispatch is delayed.
-3. Use `PlannedStart(contract, run, attempt)` as the `planned` argument to the desktop RPC adapter. Chat needs a selected thread. A planned Agent carries the same context from session creation to launch. A pinned Git baseline requires a verified worktree. The adapter checks live identity, permissions and unchanged input again before transport.
+3. Use `PlannedStart(contract, run, attempt, prompt_units=cost)` as the `planned` argument to the desktop RPC adapter. Chat needs a selected thread. A planned Agent carries the same context from session creation to launch. A pinned Git baseline requires a verified worktree. The adapter checks live identity, permissions and unchanged input again before transport.
 4. Reconcile the precise terminal result, then use `assess(workspace, assessment, caller=owner, ...)`. The trusted adapter must verify the evidence, including any claimed progress. A worker report, output reference or ordinary turn completion cannot certify success. Preserve a dispute and resolve it with a fresh assessment.
 5. Read `plan_status` for the outstanding checks, specific next decisions, run lineage, reports, partial artifact references and remaining budgets. It returns a detached snapshot. A later launch still needs fresh admission, supervision and capacity checks.
 
@@ -69,3 +69,14 @@ dbus-run-session -- /usr/bin/python3 -B smoke_orchestration.py
 ```
 
 Inspect actual transport calls, workflow records, one-shot decisions and replayed effects. Measure UI timer gaps separately from dispatch time. Repeat with two independent workers, changed limits, lost replies, an unbound creation, a replaced transport and a stale idle result. Retain the [acceptance checklist](RELEASE_ACCEPTANCE.md) and [recovery comparisons](RECOVERY_GUARANTEES.md).
+
+
+### Phase 4.3 corrective candidate
+
+The trusted adapter supplies a nonnegative integer charge per prompt. A positive objective unit ceiling requires an explicit charge, including zero for free prompts. Session creation is free. The ledger binds the charge to the queued launch and debits it at reservation. This convention cannot infer provider prices or token counts.
+
+Assignment and action binding share one writer transaction. A successor contract invalidates earlier starts. Replay marks a pending attempt with no reservation as `obsolete_unsent` at the amendment and restores its prior criterion predecessor. No assignment, correction or retry is refunded. Submit a fresh run explicitly. A reserved action still requires reconciliation.
+
+A new Agent lease may supersede only the exact queued creation after the old client is fenced. The original action remains in history. Chat verifies pinned Git targets on the worker and uses the same change watch as Agents. Derived desktop IDs over 512 characters are withheld.
+
+Owner changes take an exclusive per-objective lock and invalidate outstanding generations before committing. Each actual non-protective send holds a shared lock and checks its generation and deadline, including after worktree refresh. A busy lock refuses the competing operation. Recheck before retrying an unacknowledged owner change. Pending sends fail closed and can retain an uncertain reservation. Stop and checkpoint remain protective. This requires cooperating updated workers using the same private profile.

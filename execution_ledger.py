@@ -4,11 +4,13 @@ An internal boundary for trusted adapters. No imports from replay, GTK or CLI.
 All inputs are scoped references. Prompts, answers and patch bodies stay with
 the originating adapter. Only an exact receipt can resolve uncertain delivery.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 import fcntl
+import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 import time
 import uuid
@@ -206,6 +208,46 @@ class ExecutionLedger:
         self.workspace = _path(workspace)
         self._store = LedgerStore(directory, self.workspace, lambda db: verify_records(db, Action))
 
+    @contextmanager
+    def _authority(self, oid, *, change=False):
+        """Serialize owner changes with actual writes, never with the UI queue.
+
+        Each objective has a private generation. Rotate before the owner
+        transaction commits. A rollback can conservatively veto a pending
+        write but cannot restore a stale generation. Never wait on GTK.
+        """
+        name = hashlib.sha256(_id(oid).encode()).hexdigest()
+        path = self._store.path.parent / ("authority-" + name)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_size not in (0, 16)):
+                raise Restricted("Unsafe authority record")
+            try:
+                mode = fcntl.LOCK_EX if change else fcntl.LOCK_SH
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Restricted("Authority transition in progress. Recheck before retrying.") from None
+            yield fd
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _invalidate(fd):
+        if os.pwrite(fd, uuid.uuid4().bytes, 0) != 16:
+            raise Restricted("Incomplete authority change")
+
+    def _send_gate(self, policy, action, epoch, deadline):
+        def guarded(callback, reserved):
+            if action.kind in ("stop", "checkpoint"):
+                return callback(reserved)
+            with self._authority(policy.objective_id) as fd:
+                if os.pread(fd, 16, 0) != epoch or time.time_ns() >= deadline:
+                    raise Restricted("Owner authority changed before transport")
+                return callback(reserved)
+        return guarded
+
     def register(self, contract, *, caller):
         return self._save_contract(contract, caller, initial=True)
 
@@ -220,7 +262,7 @@ class ExecutionLedger:
         oid, version = contract.objective_id, contract.version
         if initial != (version == 1):
             raise Conflict("Invalid initial version or amendment")
-        with self._store.transaction() as db:
+        with (nullcontext() if initial else self._authority(oid, change=True)) as fd, self._store.transaction() as db:
             row = db.execute("SELECT * FROM objectives WHERE id=?", (oid,)).fetchone()
             if row is not None and row["owner"] != caller:
                 raise Restricted("Owner authority required")
@@ -237,6 +279,7 @@ class ExecutionLedger:
                 if row is None or row["mode"] == "revoked":
                     raise Restricted("Unknown or revoked objective")
                 _contract(db, oid, row["version"]).validate_successor(contract)
+                self._invalidate(fd)
                 db.execute("UPDATE objectives SET version=? WHERE id=?", (version, oid))
             db.execute("INSERT INTO contracts VALUES(?,?,?)", (oid, version, contract.to_json()))
             seq = _log(db, oid, version, caller, "registered" if initial else "amended", observed=observed)
@@ -256,12 +299,13 @@ class ExecutionLedger:
     def set_mode(self, objective_id, version, mode, *, caller):
         if mode not in ("active", "paused", "revoked") or type(version) is not int:
             raise ValueError("Invalid mode or version")
-        with self._store.transaction() as db:
+        with self._authority(objective_id, change=True) as fd, self._store.transaction() as db:
             row = _require(db, "SELECT * FROM objectives WHERE id=?", _id(objective_id))
             if (_id(caller) != row["owner"] or version != row["version"]
                     or row["mode"] == "revoked" and mode != "revoked"):
                 raise Restricted("Owner, current version and live delegation required")
             if row["mode"] != mode:
+                self._invalidate(fd)
                 db.execute("UPDATE objectives SET mode=? WHERE id=?", (mode, objective_id))
                 _log(db, objective_id, version, caller, mode)
 
@@ -328,32 +372,35 @@ class ExecutionLedger:
         if type(run) is not Run:
             raise ValueError("Expected a run")
         with self._store.transaction() as db:
-            plan = db.admission.plans.get(run.objective_id)
-            if attempt is not None and (type(attempt) is not Attempt or plan is None):
-                raise Restricted("Register an owner plan before attempting work")
-            if db.execute("SELECT 1 FROM runs WHERE id=?", (run.run_id,)).fetchone():
-                old = _run(db, run.run_id)
-                if old.run != run or attempt is not None and plan.attempts[run.run_id] != attempt:
-                    raise Conflict("Run identity already assigned")
-                return old
-            _path(run.worktree)
-            policy = _contract(db, run.objective_id, run.version)
-            if db.execute("SELECT 1 FROM runs WHERE assignment=?", (run.assignment_id,)).fetchone():
-                raise Conflict("Assignment already has a run")
-            observed = time.time_ns()
-            depth = db.admission.assign(policy, run.run_id, run.parent, run.worktree, observed)
-            if plan is not None:
-                plan.assign(policy, run.run_id, run.parent, attempt)
-            db.execute("""INSERT INTO runs(id,objective,version,assignment,caller,worktree,task,parent,depth,phase)
-                          VALUES(?,?,?,?,?,?,?,?,?,'created')""",
-                       (run.run_id, run.objective_id, run.version, run.assignment_id, run.caller,
-                        run.worktree, run.task_id, run.parent, depth))
-            if plan is None:
-                _record(db, run, "assigned", observed=observed)
-            else:
-                seq = _record(db, run, "planned-assignment", observed=observed)
-                cycle_records.save(db, seq, attempt)
-            return _run(db, run.run_id)
+            return self._create_run(db, run, attempt)
+
+    def _create_run(self, db, run, attempt):
+        plan = db.admission.plans.get(run.objective_id)
+        if attempt is not None and (type(attempt) is not Attempt or plan is None):
+            raise Restricted("Register an owner plan before attempting work")
+        if db.execute("SELECT 1 FROM runs WHERE id=?", (run.run_id,)).fetchone():
+            old = _run(db, run.run_id)
+            if old.run != run or attempt is not None and plan.attempts[run.run_id] != attempt:
+                raise Conflict("Run identity already assigned")
+            return old
+        _path(run.worktree)
+        policy = _contract(db, run.objective_id, run.version)
+        if db.execute("SELECT 1 FROM runs WHERE assignment=?", (run.assignment_id,)).fetchone():
+            raise Conflict("Assignment already has a run")
+        observed = time.time_ns()
+        depth = db.admission.assign(policy, run.run_id, run.parent, run.worktree, observed)
+        if plan is not None:
+            plan.assign(policy, run.run_id, run.parent, attempt)
+        db.execute("""INSERT INTO runs(id,objective,version,assignment,caller,worktree,task,parent,depth,phase)
+                      VALUES(?,?,?,?,?,?,?,?,?,'created')""",
+                   (run.run_id, run.objective_id, run.version, run.assignment_id, run.caller,
+                    run.worktree, run.task_id, run.parent, depth))
+        if plan is None:
+            _record(db, run, "assigned", observed=observed)
+        else:
+            seq = _record(db, run, "planned-assignment", observed=observed)
+            cycle_records.save(db, seq, attempt)
+        return _run(db, run.run_id)
 
     def get_run(self, run_id):
         with self._store.transaction(write=False) as db:
@@ -412,49 +459,71 @@ class ExecutionLedger:
         require_target(action, execution.phase, execution.thread, execution.turn, run.task_id)
         return policy
 
+    def admit_action(self, run, attempt, action, replaced_session=None):
+        """Bind both identities or roll back the assignment and its debit."""
+        if type(run) is not Run or type(action) is not Action or action.run_id != run.run_id:
+            raise Conflict("Assignment does not match action")
+        with self._store.transaction() as db:
+            row = db.execute("SELECT * FROM actions WHERE id=?", (action.action_id,)).fetchone()
+            if row is not None:
+                _status(db, row, action)
+            self._create_run(db, run, attempt)
+            return self._queue(db, action, attempt, replaced_session)
+
+    def session_intent(self, rid):
+        with self._store.transaction(write=False) as db:
+            row = db.execute("SELECT * FROM actions WHERE run=? AND effect=? AND state!='superseded'",
+                             (rid, _json(["create_session", rid]))).fetchone()
+            return _status(db, row) if row else None
+
     def queue(self, action, *, expected_attempt=_ADMITTED):
         """Record an immutable intent. This does not reserve a send or grant authority."""
         if type(action) is not Action:
             raise ValueError("Expected an action")
         with self._store.transaction() as db:
-            # An existing ID is bound to the original intent even when a
-            # conflicting caller supplies a run that has never existed.
-            existing = db.execute("SELECT * FROM actions WHERE id=?", (action.action_id,)).fetchone()
-            prior_status = _status(db, existing, action) if existing is not None else None
-            execution = _run(db, action.run_id)
-            if action.kind in STARTS and expected_attempt is not _ADMITTED:
-                plan = db.admission.plans.get(execution.run.objective_id)
-                admitted = plan.attempts[action.run_id] if plan else None
-                if admitted != expected_attempt:
-                    raise Conflict("Expected the admitted attempt on a planned start")
-            if prior_status is not None:
-                return prior_status
-            key = action.effect_key(execution.run)
-            # Retiring a pending answer releases its slot for a new selection
-            # on this same run. It cannot transfer the request to another run.
-            if action.kind == "reply" and db.execute(
-                    "SELECT 1 FROM actions WHERE effect=? AND run!=? LIMIT 1",
-                    (key, action.run_id)).fetchone():
-                raise Conflict("Decision belongs to a different execution")
-            # A claimant cannot displace another caller or execution. Validate
-            # replacements in the same writer transaction as the original slot.
-            prior = db.execute("SELECT * FROM actions WHERE effect=? AND state!='superseded'",
-                               (key,)).fetchall()
-            for row in prior:
-                previous = _status(db, row)
-                if (action.kind == "stop" and previous.state == "rejected"
-                        and previous.action.input_ref != action.input_ref):
-                    continue
-                if previous.state != "queued" or not can_supersede(previous.action, action):
-                    raise Conflict("Effect already bound to another action")
-                db.execute("UPDATE actions SET state='superseded' WHERE id=?", (row["id"],))
-                _record(db, execution.run, "superseded", row["id"])
-            observed = time.time_ns()
-            self._eligible(db, execution, action, observed)
-            db.execute("INSERT INTO actions(id,run,intent,effect,state) VALUES(?,?,?,?,'queued')",
-                       (action.action_id, action.run_id, _json(asdict(action)), key))
-            _record(db, execution.run, "queued", action.action_id, observed=observed)
-            return _action(db, action)
+            return self._queue(db, action, expected_attempt)
+
+    def _queue(self, db, action, expected_attempt, replaced_session=None):
+        # An existing ID is bound to the original intent even when a
+        # conflicting caller supplies a run that has never existed.
+        existing = db.execute("SELECT * FROM actions WHERE id=?", (action.action_id,)).fetchone()
+        prior_status = _status(db, existing, action) if existing is not None else None
+        execution = _run(db, action.run_id)
+        if action.kind in STARTS and expected_attempt is not _ADMITTED:
+            plan = db.admission.plans.get(execution.run.objective_id)
+            admitted = plan.attempts[action.run_id] if plan else None
+            if admitted != expected_attempt:
+                raise Conflict("Expected the admitted attempt on a planned start")
+        if prior_status is not None:
+            return prior_status
+        key = action.effect_key(execution.run)
+        # Retiring a pending answer releases its slot for a new selection
+        # on this same run. It cannot transfer the request to another run.
+        if action.kind == "reply" and db.execute(
+                "SELECT 1 FROM actions WHERE effect=? AND run!=? LIMIT 1",
+                (key, action.run_id)).fetchone():
+            raise Conflict("Decision belongs to a different execution")
+        # A claimant cannot displace another caller or execution. Validate
+        # replacements in the same writer transaction as the original slot.
+        prior = db.execute("SELECT * FROM actions WHERE effect=? AND state!='superseded'",
+                           (key,)).fetchall()
+        for row in prior:
+            previous = _status(db, row)
+            if (action.kind == "stop" and previous.state == "rejected"
+                    and previous.action.input_ref != action.input_ref):
+                continue
+            if action.kind == "create_session" and previous.action != replaced_session:
+                raise Conflict("Session lease changed")
+            if previous.state != "queued" or not can_supersede(previous.action, action):
+                raise Conflict("Effect already bound to another action")
+            db.execute("UPDATE actions SET state='superseded' WHERE id=?", (row["id"],))
+            _record(db, execution.run, "superseded", row["id"])
+        observed = time.time_ns()
+        self._eligible(db, execution, action, observed)
+        db.execute("INSERT INTO actions(id,run,intent,effect,state) VALUES(?,?,?,?,'queued')",
+                   (action.action_id, action.run_id, _json(asdict(action)), key))
+        _record(db, execution.run, "queued", action.action_id, observed=observed)
+        return _action(db, action)
 
     def withhold_queued_reply(self, action, *, connection):
         """Retire only this connection's exact, never-reserved reply.
@@ -473,7 +542,7 @@ class ExecutionLedger:
             _record(db, _run(db, action.run_id).run, "withheld", action.action_id)
             return _action(db, action)
 
-    def dispatch(self, action, *, authorise, send, capacity=None, connection=None):
+    def dispatch(self, action, *, authorise, send, capacity=None, connection=None, _ui_transport=None):
         """Claim once under the writer lock. Call external code only after commit.
 
         authorise must be a synchronous, side-effect-free policy check. The adapter
@@ -484,10 +553,10 @@ class ExecutionLedger:
         """
         if type(action) is Action and action.kind in STARTS:
             with self._launch_guard():
-                return self._dispatch(action, authorise, send, capacity, connection)
-        return self._dispatch(action, authorise, send, capacity, connection)
+                return self._dispatch(action, authorise, send, capacity, connection, _ui_transport)
+        return self._dispatch(action, authorise, send, capacity, connection, _ui_transport)
 
-    def _dispatch(self, action, authorise, send, capacity, connection):
+    def _dispatch(self, action, authorise, send, capacity, connection, _ui_transport):
         if not callable(send) or not callable(authorise):
             raise ValueError("A supervisor and an adapter are required")
         with self._store.transaction() as db:
@@ -505,6 +574,11 @@ class ExecutionLedger:
             # Supervision can straddle the deadline. Bind the admission and its
             # historical evidence to exactly the same post-check instant.
             observed = time.time_ns()
+            epoch = None
+            deadline = db.admission.starts[policy.objective_id][0] + policy.max_seconds * 10**9
+            if action.kind not in ("stop", "checkpoint"):
+                with self._authority(policy.objective_id) as fd:
+                    epoch = os.pread(fd, 16, 0)
             effective = db.admission.reserve(policy, action, execution.run.worktree, observed,
                                              project_limit=capacity)
             if action.kind in STARTS:
@@ -513,7 +587,8 @@ class ExecutionLedger:
                        (effective, action.units, action.action_id))
             _record(db, execution.run, "reserved", action.action_id, observed=observed)
         try:
-            result = send(action)
+            gate = self._send_gate(policy, action, epoch, deadline)
+            result = gate(send, action) if _ui_transport is None else _ui_transport(action, gate)
         except Exception:
             self._written(action, "uncertain")
             raise

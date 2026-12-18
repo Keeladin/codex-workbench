@@ -60,6 +60,13 @@ The first observed version is evidence of a failure by that version. A regressio
 | D34 | Worktree eligibility | The approved Git identity could change between worker validation and transport. | Repeat Git validation on the worker and check for intervening changes at the final UI send for session creation and launch. |
 | D35 | Concurrent worktrees | A peer agent on a packed branch recreated a shared directory and blocked a valid launch. | Extend the watch and verify the approved branch on the worker. Check UI authority again under the original reservation before any send. |
 | D36 | Decision diagnostics | The status summary lost the cause of a reply's retirement. | Match the last event for the exact action in the ordered ledger before and after reopening. Keep the retired state. |
+| D37 | Owner authority | Pending callbacks could send after withdrawal | Hold both UI hops and change authority. Compare Stop and unchanged controls. |
+| D38 | Amendment | Unsent work blocked a successor | Reopen after amendment. Replace only unreserved attempts without refunds. |
+| D39 | Client lease | Queued session conflicted after reconnect | Fence the old client and retry explicitly. Require one session. |
+| D40 | Action identity | Collisions consumed a correction | Race identical and distinct IDs. Count sends and debits. |
+| D41 | Baseline | Chat withheld an exact Git pin | Compare exact, incorrect and changed heads across callers. |
+| D42 | Identifiers | Derived IDs could exceed the supported length | Exercise both sides of each prefix limit. |
+| D43 | Usage | Desktop prompts lacked an explicit charge | Compare metered, free, omitted and exhausted costs after reopening. |
 
 ## Supervision branch
 
@@ -216,6 +223,16 @@ Counts overlap. Retain the independent expectations and prior passing effects. S
 D20 stays with the packaging maintainer for the next documentation pass. Use the source archive for missing references. D21 stays with the Linux desktop maintainer for the next maintenance build. One optional self-test crashed during GTK icon lookup. Ten repeats and five normal starts passed. The cause is unknown. Retest ordinary startup and the mandatory GTK suite if it recurs. Escalate a failure in normal use or a required check.
 
 ## Verification matrix
+
+### Phase 4.3 corrective checks
+
+Review of `3dc6df2` placed six acceptance issues on hold. D42 is exploratory. Keep independent closure separate from developer checks.
+
+| Tests | Required evidence |
+| --- | --- |
+| test_cycle_desktop | D37 no send after revocation, D39 one creation, D41 exact pin, D42 controlled rejection, D43 durable prompt units |
+| test_cycle_policy | D38 amended history without refunds, D40 conflicting ID without a second assignment |
+| Independent comparison | Repeat the original review across Git, rebuilt source and Debian payload. Pass explicit prompt costs for the metered comparison and retain omitted-cost controls. |
 
 ### Phase 4.1 historical admission
 

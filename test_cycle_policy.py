@@ -286,3 +286,32 @@ class CyclePolicyTests(unittest.TestCase):
                      parent="other", caller="agents")
         self.blocked("rename", 2, previous="other", kind="correction", remedy="D")
         self.assertEqual(self.db.usage("goal")["assignments"], 3)
+
+    def test_amendment_retires_queued_correction_without_refund(self):
+        self.plan()
+        self.finish(self.assign("first"))
+        self.assess("first")
+        old = self.assign("old", remedy="B", kind="correction", previous="first")
+        self.db.queue(old)
+        self.spec = replace(self.spec, version=2)
+        self.db.amend(self.spec, caller=self.spec.owner)
+        self.reopen()
+        with self.assertRaises(ValueError):
+            self.launch(old)
+        self.assertTrue(self.db.plan_status("goal")["history"][-1]["obsolete_unsent"])
+        self.launch(self.assign("new", remedy="B", kind="correction", previous="first"))
+        self.assertEqual(self.db.plan_status("goal")["remaining_corrections"], 0)
+        self.assertEqual([a.run_id for a in self.sent], ["first", "new"])
+
+    def test_conflicting_action_rolls_back_correction(self):
+        self.plan()
+        first = self.assign("first")
+        self.finish(first)
+        self.assess("first")
+        run = replace(self.db.get_run("first").run, run_id="next", assignment_id="new")
+        attempt = Attempt(1, "B", "v2", "cause", "effect", previous="first", kind="correction")
+        with self.assertRaises(ValueError):
+            self.db.admit_action(run, attempt, replace(first, run_id="next", input_ref="v2"))
+        self.reopen()
+        self.assertEqual(self.db.plan_status("goal")["corrections"], 0)
+        self.assertEqual(len(self.db.list_runs()), 1)

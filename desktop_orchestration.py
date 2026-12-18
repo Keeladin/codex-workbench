@@ -7,7 +7,7 @@ digest is used to reconstruct a send after restart.
 """
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 import os
 import re
@@ -64,8 +64,12 @@ class PlannedStart:
     contract: ObjectiveContract
     run: Run
     attempt: Attempt
+    prompt_units: int | None = None
 
     def __post_init__(self):
+        if self.prompt_units is not None and (
+                type(self.prompt_units) is not int or not 0 <= self.prompt_units < 2**63):
+            raise ValueError("Invalid planned prompt cost")
         if (type(self.contract) is not ObjectiveContract or type(self.run) is not Run
                 or type(self.attempt) is not Attempt
                 or (self.run.objective_id, self.run.version) !=
@@ -193,9 +197,8 @@ def _lost_creations(db, lease):
         if e.phase != "starting" or e.thread:
             continue
         rid = e.run.run_id
-        try:
-            status = db.status("create_session-" + rid)
-        except KeyError:
+        status = db.session_intent(rid)
+        if status is None:
             continue  # A different client owns this execution protocol.
         a = status.action
         if (a.kind != "create_session" or a.run_id != rid or a.caller != e.run.caller
@@ -323,6 +326,8 @@ def rpc(owner, job, method, params, done, failed, *, request, current, policy, t
     turn = params.get("turnId", params.get("expectedTurnId", ""))
     limit = agent_limit(getattr(owner, "preferences", {})) if kind in STARTS else None
     tree = getattr(job, "launch_tree", None) if kind in STARTS else None
+    pinned_chat = job is None and planned is not None and planned.contract.baseline is not None
+    replaced_session = None
     original = deepcopy(params) if planned is not None else None
     submitted = False
     settled = False
@@ -473,6 +478,8 @@ def rpc(owner, job, method, params, done, failed, *, request, current, policy, t
                 unavailable(DeliveryUncertain("Existing dispatch claim"))
 
         options = {"attempt": planned.attempt} if planned is not None else {}
+        if replaced_session is not None:
+            options["replaced_session"] = replaced_session
         bridge.api.dispatch(scope.workspace, action, run=assignment, contract=contract, **options,
                             authorise=_authorizer(scope, policy, assignment),
                             validate=validate, preflight=eligible, capacity=limit,
@@ -484,7 +491,10 @@ def rpc(owner, job, method, params, done, failed, *, request, current, policy, t
             rid = scope.job_id or uuid4().hex
             contract, run = _manual(scope, rid, task or "", policy, getattr(tree, "head", None))
         else:
-            if not eligible(None):
+            if planned.contract.max_units and planned.prompt_units is None:
+                unavailable(NotSent("Specify a trusted planned prompt charge, including explicit zero"))
+                return
+            if not pinned_chat and not eligible(None):
                 unavailable(NotSent("Planned launch no longer matches the desktop"))
                 return
             contract, run = planned.contract, planned.run
@@ -493,9 +503,18 @@ def rpc(owner, job, method, params, done, failed, *, request, current, policy, t
                 job._planned_start = True  # UI fence only. The worker checks the durable binding.
         lease = bridge._lease
         revision = lease.key if kind == "create_session" else params.get("clientUserMessageId") or uuid4().hex
-        action = Action(kind + "-" + rid, rid, scope.caller, kind, revision, thread)
+        if len(kind) + 1 + len(rid) > 512:
+            unavailable(NotSent("Run identifier too long for desktop action"))
+            return
+        units = (planned.prompt_units or 0) if planned and kind == "launch" else 0
+        action = Action(kind + "-" + rid, rid, scope.caller, kind, revision, thread, units=units)
 
         def prepare(db):
+            nonlocal tree, action, replaced_session
+            if pinned_chat:
+                tree = worktree_model.validate_target(scope.workspace, scope.worktree)
+                if tree.head != planned.contract.baseline:
+                    raise Restricted("Chat baseline changed")
             if planned is not None:
                 planned.verify(db, kind, thread)
             elif scope.job_id:
@@ -509,9 +528,21 @@ def rpc(owner, job, method, params, done, failed, *, request, current, policy, t
                     raise Restricted("Expected the original planned assignment")
             if kind == "create_session":
                 lease.hold()
+                prior = db.session_intent(rid)
+                if prior is not None:
+                    if prior.action.input_ref == lease.key:
+                        action = replace(action, action_id=prior.action.action_id)
+                    elif prior.state == "queued" and lease.fenced(prior.action.input_ref):
+                        replaced_session = prior.action
+                        action = replace(action, action_id="session-" + uuid4().hex)
+                    else:
+                        raise Restricted("Session belongs to another client")
             _lost_creations(db, lease)
 
         def prepared(_):
+            if pinned_chat and not eligible(None):
+                unavailable(NotSent("Planned Chat selection changed"))
+                return
             if attached():
                 issue(action, run, contract)
         bridge.api.submit(scope.workspace, prepare, done=prepared, failed=unavailable)

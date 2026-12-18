@@ -31,7 +31,10 @@ def permits_release(phase, thread, event):
 
 
 def can_supersede(old, new):
-    """Permit only a safer decision, on the very same still-unsent request."""
+    """Only a safer decision or a new lease on the same queued creation."""
+    if old.kind == new.kind == "create_session":
+        return (old.run_id == new.run_id and old.caller == new.caller
+                and old.input_ref != new.input_ref and old.action_id != new.action_id)
     if old.kind != "reply" or new.kind != "reply":
         return False
     identity = ("run_id", "caller", "thread", "turn", "connection", "request_id")
@@ -114,6 +117,7 @@ def _verify(db, action_type):
     admission = Admission()
     versions, modes = admission.versions, admission.modes
     phases, states, claims = {}, {}, {}
+    reserved_runs = set()
     stop_inputs = set()
     reply_owners = {}
     replacement = None
@@ -137,6 +141,7 @@ def _verify(db, action_type):
             elif event == "amended":
                 if oid in admission.plans:
                     admission.plans[oid].check_contract(contract)
+                    admission.plans[oid].retire_unsent(reserved_runs)
                     _check(details.pop(index) == {})
                 _check(version == versions[oid]+1 and modes[oid] != "revoked")
                 versions[oid] = version
@@ -195,13 +200,14 @@ def _verify(db, action_type):
             claims[key] = aid
         _check(claims[key] == aid)
         if event in ("superseded", "withheld", "withdrawn"):
-            _check(action.kind == "reply")
+            _check(action.kind == "reply" or event == "superseded" and action.kind == "create_session")
             if event == "superseded":
                 replacement = action
             del claims[key]
         if event == "rejected" and action.kind == "stop":
             del claims[key]
         if event == "reserved":
+            reserved_runs.add(rid)
             # The stored minimum proves an external project ceiling only
             # when it was tighter than the objective's own limit.
             capacity = row["capacity"]

@@ -193,7 +193,7 @@ class OrchestrationAPI:
 
     def dispatch(self, workspace, action, *, authorise, send, done, failed,
                  capacity=None, connection=None, contract=None, run=None,
-                 preflight=None, validate=None, dispatch_guard=None, attempt=None):
+                 preflight=None, validate=None, dispatch_guard=None, attempt=None, replaced_session=None):
         """Queue immutable intent, recheck current evidence, reserve once and send.
 
         validate(action) may perform worker-side filesystem checks. The optional
@@ -262,16 +262,20 @@ class OrchestrationAPI:
                 elif ledger.contract(contract.objective_id, contract.version) != contract:
                     raise Conflict("Unregistered contract revision")
             if run is not None:
-                ledger.create_run(run, attempt=attempt)
-            previous = ledger.queue(action, expected_attempt=attempt)
+                previous = ledger.admit_action(run, attempt, action, replaced_session)
+            else:
+                previous = ledger.queue(action, expected_attempt=attempt)
             if previous.state != "queued":
                 return previous
             withdrawn = False
 
-            def transport(reserved):
+            def transport(reserved, gate):
+                def guarded(item):
+                    return gate(send, item)
+
                 nonlocal withdrawn
                 try:
-                    attempted = self._on_ui(send, reserved)
+                    attempted = self._on_ui(guarded, reserved)
                     if attempted is RECHECK_SCOPE:
                         # No transport call yet. Renew evidence on the worker
                         # outside the SQLite transaction, never enqueue again.
@@ -280,7 +284,7 @@ class OrchestrationAPI:
                                        and recheck() is True)
                         except Exception:
                             current = False
-                        attempted = self._on_ui(send, reserved) if current else False
+                        attempted = self._on_ui(guarded, reserved) if current else False
                         if attempted is RECHECK_SCOPE:
                             attempted = False
                 except NotSent:
@@ -307,7 +311,7 @@ class OrchestrationAPI:
                             raise NotSent("Current supervision withheld dispatch")
                     if recheck is not None and recheck() is not True:
                         raise NotSent("Execution scope changed during preflight")
-                    result = ledger.dispatch(action, authorise=authorise, send=transport,
+                    result = ledger.dispatch(action, authorise=authorise, send=send, _ui_transport=transport,
                                              capacity=capacity, connection=connection)
             except Restricted as denied:
                 # A worker-side policy veto rolls back reservation. The queued

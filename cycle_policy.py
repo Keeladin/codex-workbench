@@ -106,6 +106,7 @@ class Plan:
         self.dependencies = dependencies
         self.criteria = contract.criteria
         self.scope = contract.criteria, contract.deliverables, contract.baseline
+        self.obsolete = set()
         self.latest = {}
         self.attempts = {}
         self.parents = {}
@@ -118,6 +119,20 @@ class Plan:
     def check_contract(self, contract):
         if (contract.criteria, contract.deliverables, contract.baseline) != self.scope:
             raise Conflict("A planned objective must preserve its criteria, deliverables and baseline")
+
+    def retire_unsent(self, reserved):
+        """An amendment closes only never-reserved work. Never refund a debit."""
+        for number, rid in tuple(self.latest.items()):
+            if rid in reserved or self.reports[rid]:
+                continue
+            self.obsolete.add(rid)
+            previous = self.attempts[rid].previous
+            if previous:
+                self.latest[number] = previous
+            else:
+                del self.latest[number]
+            self.remedies[number] = {normalise(a.remedy) for key, a in self.attempts.items()
+                                     if a.criterion == number and key not in self.obsolete}
 
     def next_step(self, contract, number):
         missing = set(self.dependencies[number - 1]) - self.passed
@@ -219,7 +234,7 @@ class Plan:
         for rid, attempt in self.attempts.items():
             reports = tuple(dict(**asdict(r), normalised_failure=normalise(r.failure) if r.failure else "")
                             for r in self.reports[rid])
-            history.append(dict(**asdict(attempt), **runs[rid], reports=reports))
+            history.append(dict(**asdict(attempt), **runs[rid], reports=reports, obsolete_unsent=rid in self.obsolete))
         return dict(objective_id=oid, version=contract.version, objective=contract.objective,
                     mode=admission.modes[oid], corrections=self.corrections, retries=self.retries,
                     remaining_corrections=max(0, contract.max_corrections - self.corrections),

@@ -273,3 +273,75 @@ class PlannedDesktopTests(unittest.TestCase):
                     observed.append((self.call("list_runs"), self.call("plan_status", "goal")["history"]))
             self.assertEqual(len(observed), 2)
             self.assertEqual(observed[0], observed[1])
+
+    def test_prompt_cost_requires_explicit_metered_choice_on_both_callers(self):
+        self.worktree()
+        for caller in ("chat", "agents"):
+            for cost in (None, 0, 1, 2):
+                with self.subTest(caller=caller, cost=cost):
+                    self.profile = self.profile.parent / (caller + str(cost))
+                    self.reopen()
+                    self.project(register=False)
+                    self.contract = replace(self.contract, max_units=1)
+                    self.call("register_objective", self.contract, caller="local-owner")
+                    self.call("define_plan", "goal", 1, ((),), caller="local-owner")
+                    self.prepare(caller, "one")
+                    self.start = replace(self.start, prompt_units=cost)
+                    self.sent.clear()
+                    if self.job:
+                        self.assertEqual(self.desktop(True), cost is not None)
+                    self.assertEqual(self.desktop(), cost in (0, 1))
+                    self.reopen()
+                    self.assertEqual(self.call("usage", "goal")["units"], int(cost == 1))
+                    self.assertEqual(sum(m == "turn/start" for _, m, _ in self.sent), int(cost in (0, 1)))
+
+    def test_reconnect_replaces_only_never_reserved_session(self):
+        self.worktree()
+        self.project()
+        self.prepare("agents", "one")
+        checks = iter([True, False])
+        self.assertFalse(self.desktop(True, current=lambda: next(checks)))
+        old = self.call("status", "create_session-one")
+        self.assertEqual(old.state, "queued")
+        self.owner.transport_generation += 1
+        self.assertTrue(self.desktop(True))
+        self.reopen()
+        self.assertEqual(self.call("status", old.action.action_id).state, "superseded")
+        self.assertEqual(self.call("usage", "goal")["assignments"], 1)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_chat_pin_and_desktop_identifier_boundary(self):
+        self.worktree()
+        self.project(register=False)
+        self.contract = replace(self.contract, baseline=self.tree.head)
+        self.call("register_objective", self.contract, caller="local-owner")
+        self.call("define_plan", "goal", 1, ((),), caller="local-owner")
+        self.prepare("chat", "one")
+        run = self.start.run
+        for length, allowed in ((506, False), (505, True)):
+            self.start = replace(self.start, run=replace(run, run_id="r" * length))
+            self.assertEqual(self.desktop(), allowed)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_owner_change_after_reservation_before_ui(self):
+        from execution_ledger import ExecutionLedger
+        self.project()
+        self.prepare("chat", "one")
+        peer = ExecutionLedger(self.profile, self.workspace)
+        original = self.wait
+        def intercept(results):
+            while not results:
+                callback = self.ui.get(timeout=5)
+                try:
+                    status = peer.status("launch-one")
+                except KeyError:
+                    status = None
+                if status and status.last_event == "reserved" and peer.usage("goal")["mode"] == "active":
+                    peer.set_mode("goal", 1, "revoked", caller="local-owner")
+                callback()
+            return results.pop()
+        self.wait = intercept
+        self.assertFalse(self.desktop())
+        self.wait = original
+        self.assertEqual(peer.usage("goal")["mode"], "revoked")
+        self.assertEqual(self.sent, [])
