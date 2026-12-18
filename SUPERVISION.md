@@ -1,9 +1,10 @@
 # Shared execution supervision
 
-This is an engineering branch based on Linux 1.0.18 (`8a5385e`). Its version
-string remains the baseline version. Build into a disposable directory and
-keep the signed-off release files separate. This change has no state migration
-and creates no service or database.
+The Linux 1.1.0 candidate packages the supervision changes reviewed at
+`59f7e65`. Earlier engineering builds shared the 1.0.18 version string with
+the original Linux package (`8a5385e`). Use commit IDs and artifact hashes
+when comparing those builds. This change requires no state migration,
+new service or database.
 
 ## Decision
 

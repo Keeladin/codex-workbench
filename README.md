@@ -1,8 +1,10 @@
-# Codex Workbench 1.0.18
+# Codex Workbench 1.1.0
 
 A native Ubuntu desktop client using Python 3, GTK4, Libadwaita, VTE and Codex app-server.
 
-**Install the native Ubuntu 26.04 LTS package:** see [Installation and distribution](INSTALL.md). Use the [release acceptance checklist](RELEASE_ACCEPTANCE.md) for stability validation. Build the .deb, source archive and SHA-256 checksums using `/usr/bin/python3 packaging/build_release.py`.
+Chat and Agents now share supervision rules for launching, reconnecting and stopping work. If a patch changes during Recheck, approval stays disabled until Workbench verifies the current revision. A completed file operation stays closed even when delayed history reports it as active.
+
+**Ubuntu 26.04 LTS** — see [Installation and distribution](INSTALL.md). Use the [release acceptance checklist](RELEASE_ACCEPTANCE.md) for stability validation. Build the .deb, source archive and SHA-256 checksums using `/usr/bin/python3 packaging/build_release.py`.
 
 Workbench is an independent, MIT-licensed desktop client, not an official OpenAI product. The separately installed Codex CLI provides authentication and agent execution.
 

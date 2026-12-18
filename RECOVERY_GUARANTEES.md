@@ -170,6 +170,10 @@ The independent review of `9c50d7c` closed D17 and confirmed that capacity recov
 
 Compare the same named cases and simulated callback effects on both revisions. All 1,272 previously passing cases retained their recorded effects. The [policy tests](test_file_revisions.py) cover exact and stale completions, fresh disputes, request resolution, overflow and reset. The [native tests](smoke_ui.py) check both supervisors with detached and current buttons. Expect zero accepts for ended work and exactly one decline. These developer results require independent verification before sign-off.
 
+### Independent review of Phase 2.4
+
+The reviewer verified and closed D18 and D19 on `59f7e65`. All three suites above passed. A separate set of 296 checks improved from 112 passes on `9c50d7c` to 296 on `59f7e65`. These included retention warnings, one-shot decline, pending approvals for unrelated operations and replay after resolution. Preserve these cases separately. The Linux 1.1.0 candidate has its own build and acceptance record.
+
 ## Verification matrix
 
 The desktop comparison below uses the 1.0.16 runner on both releases. Counts are passing cases out of the cases in that group. These fixtures exercise selected boundaries. Continue running the other checks below and the full [release checklist](RELEASE_ACCEPTANCE.md).

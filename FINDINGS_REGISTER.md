@@ -32,7 +32,7 @@ Independent review reopened D15 and D16 on `5149b41`. D15 includes the resolutio
 
 D17 and D18 also reproduced on `5149b41`. The first affected revision is unknown. Keep the [Phase 2.3 comparison](RECOVERY_GUARANTEES.md#phase-23-file-revision-integrity-and-preview-retention) separate from the fixed benchmark. Recheck an established turn with conflicting revisions, then confirm the correct revision. Exercise a fresh request after 511, 512 and 513 completions. Until the independent reviewer verifies the candidate, decline disputed changes and use a fresh turn when the review limit is reached.
 
-Independent review closed D17 on `9c50d7c` and confirmed the D18 capacity fix. The reviewer reopened D18 as a High acceptance failure when a completed file operation reopened after a failed read. D19 covers a separate display inconsistency at the retention limit. The [Phase 2.4 comparison](RECOVERY_GUARANTEES.md#phase-24-operation-lifecycle-finality) records both controls and the developer retest. D18 blocks distribution until independently verified and closed.
+Independent review closed D17 on `9c50d7c` and confirmed the D18 capacity fix. The reviewer reopened D18 as a High acceptance failure when a completed file operation reopened after a failed read. D19 covers a separate display inconsistency at the retention limit. The [Phase 2.4 comparison](RECOVERY_GUARANTEES.md#phase-24-operation-lifecycle-finality) records both controls and the developer retest. The reviewer verified and closed D18 and D19 on `59f7e65`. The Linux 1.1.0 package requires its own acceptance checks.
 
 ## Where findings live
 
