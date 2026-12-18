@@ -1,4 +1,5 @@
 """Direct tests of the in-process API using a deterministic UI event queue."""
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from queue import Queue
@@ -12,7 +13,7 @@ from execution_ledger import Action, Conflict, ExecutionLedger, Restricted, Run
 from ledger_integrity import InconsistentLedger
 from objective_contract import ObjectiveContract
 from orchestration_api import (
-    DeliveryUncertain, NotSent, Observation, OrchestrationAPI, Unavailable,
+    DeliveryUncertain, NotSent, Observation, OrchestrationAPI, RECHECK_SCOPE, Unavailable,
 )
 
 
@@ -124,6 +125,58 @@ class OrchestrationTests(unittest.TestCase):
         self.assertIs(seen[3][1], seen[0][1])
         for index in (1, 2, 4, 5):
             self.assertIs(seen[index][1], ui)
+
+    def test_scope_refresh_has_one_reservation_and_one_attempt(self):
+        checks, hops = [], []
+        ui = current_thread()
+
+        def check():
+            checks.append(current_thread())
+            return True
+
+        def send(action):
+            hops.append(current_thread())
+            if len(hops) == 1:
+                return RECHECK_SCOPE
+            self.sent.append(action)
+            raise TimeoutError  # Ambiguous delivery can never request another hop.
+
+        result = self.start(dispatch_guard=lambda: nullcontext(check), send=send)
+        self.assertIsInstance(result, DeliveryUncertain)
+        self.assertEqual(self.start().state, "uncertain")
+        self.assertEqual(self.sent, [self.launch])
+        self.assertEqual(hops, [ui, ui])
+        self.assertEqual(len(checks), 2)
+        self.assertNotIn(ui, checks)
+        events = [e["event"] for e in self.call("changes_since") if e["action"] == "start"]
+        self.assertEqual(events, ["queued", "reserved", "uncertain"])
+
+    def test_repeated_scope_refresh_is_a_proven_non_send(self):
+        hops = []
+        def send(action):
+            hops.append(action)
+            return RECHECK_SCOPE
+        result = self.start(dispatch_guard=lambda: nullcontext(lambda: True), send=send)
+        self.assertIsInstance(result, NotSent)
+        self.assertEqual(hops, [self.launch, self.launch])
+        self.assertEqual(self.call("status", "start").state, "rejected")
+
+    def test_worker_losing_monitor_during_refresh_cannot_send(self):
+        checks = []
+        def check():
+            checks.append(True)
+            if len(checks) == 2:
+                raise OSError("Watch unavailable")
+            return True
+        def send(action):
+            if len(checks) == 1:
+                return RECHECK_SCOPE
+            return self.send(action)
+        result = self.start(dispatch_guard=lambda: nullcontext(check), send=send)
+        self.assertIsInstance(result, NotSent)
+        self.assertEqual(len(checks), 2)
+        self.assertFalse(self.sent)
+        self.assertEqual(self.call("status", "start").state, "rejected")
 
     def test_slow_work_is_async_fifo_and_queue_has_backpressure(self):
         gate = Event()

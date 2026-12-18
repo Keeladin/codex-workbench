@@ -54,6 +54,8 @@ The first observed version is evidence of a failure by that version. A regressio
 | D32 | Artifact ownership | Recovery released a later worker's slot and erased the practical effect of its worktree use. | Consult launch reservations before and after hashing. An idle observation without a verified outcome cannot return authorship to a previous worker. |
 | D33 | Decision lifetime | A queued, obsolete reply blocked the next explicit selection. | Retire the exact unreserved intent atomically. Preserve request ownership, reservations, uncertain sends and concurrent winners. |
 | D34 | Worktree eligibility | The approved Git identity could change between worker validation and transport. | Repeat Git validation on the worker and check for intervening changes at the final UI send for session creation and launch. |
+| D35 | Concurrent worktrees | A peer agent on a packed branch recreated a shared directory and blocked a valid launch. | Extend the watch and verify the approved branch on the worker. Check UI authority again under the original reservation before any send. |
+| D36 | Decision diagnostics | The status summary lost the cause of a reply's retirement. | Match the last event for the exact action in the ordered ledger before and after reopening. Keep the retired state. |
 
 ## Supervision branch
 
@@ -453,3 +455,20 @@ The first confirmed failing build is `b1df1c1`. The original 77 independent case
 - [Worktree dispatch](test_orchestration_agents.py) covers both UI waits and both Git launch steps. Include temporary locks, replaced parents and packed branches. Unchanged worktrees and unrelated branch updates must remain usable.
 - [Artifact tests](test_orchestration_artifacts.py) include reuse during hashing and an earlier immutable receipt. Check confirmed launches and lost acknowledgements across restart. Contrast them with a queued or definitively rejected launch.
 - [Worker tests](test_orchestration_api.py) and [ledger tests](test_ledger_idle.py) check the new selection, competing claims and replay. Require zero sends for an obsolete reply, one for a valid fresh choice and no release after uncertain delivery.
+
+### Phase 4.2 peer worktrees and retired decisions
+
+The original D32–D34 comparison passed independent review on `b15effa`. That revision introduced D35. After packing and pruning the refs for `codex/review` and `codex/peer`, the peer's first commit creates a shared directory. It previously caused the reviewed launch to stop even though Git still reported an eligible worktree. Before monitoring, those four valid launches passed on `b1df1c1`, but eight actual target changes escaped detection. Require both outcomes to be correct together.
+
+| Independent driver group | b15effa | Developer correction |
+| --- | ---: | ---: |
+| Packed peer updates | 0/4 | 4/4 |
+| Other valid worktree controls | 12/12 | 12/12 |
+| Changed target or missing monitor | 12/12 | 12/12 |
+| Artifact ownership and reply controls | 32/32 | 32/32 |
+| Status and reconciliation | 4/8 | 8/8 |
+| Total | 60/68 | 68/68 |
+
+Test all three build formats. The [desktop launch tests](test_orchestration_agents.py) hold session creation and prompt launch at preflight and at the final UI callback. Repeat with a deeper prefix, simultaneous changes and a target commit at the extra callback. [Monitor tests](test_agents_worktrees.py) cover a peer update during Git validation, a new loose target ref at the same commit and a transient lock. The [API tests](test_orchestration_api.py) check the single reservation, the refresh limit, loss of monitoring and ambiguous transport.
+
+D36 affected the summary of a retired reply. The detailed history kept the original facts. The [ledger tests](test_ledger_idle.py) compare both callers before and after reopening. An old decision must retain its own last event after a fresh refusal. The underlying state remains `superseded` in all three retirement cases. Keep independent closure in the private register.

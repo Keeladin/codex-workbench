@@ -19,7 +19,7 @@ from execution_flow import validated_ack
 from execution_ledger import Action, Run, Restricted
 from ledger_admission import FINAL, STARTS
 from objective_contract import ObjectiveContract
-from orchestration_api import OrchestrationAPI, DeliveryUncertain, NotSent
+from orchestration_api import OrchestrationAPI, DeliveryUncertain, NotSent, RECHECK_SCOPE
 from supervision import agent_limit
 from workflow_model import WorkflowStore
 import event_trace
@@ -270,7 +270,7 @@ def rpc(owner, job, method, params, done, failed, *, request, current, policy, t
         return bool(attached() and current() and
                     (limit is None or limit == agent_limit(getattr(owner, "preferences", {}))))
 
-    def validate(_):
+    def validate(_=None):
         if job is not None and kind in STARTS and policy[0] == "workspace-write" and tree is None:
             return False
         if tree is not None:
@@ -375,21 +375,23 @@ def rpc(owner, job, method, params, done, failed, *, request, current, policy, t
                 abandon()  # No callback can use a late session to submit a prompt.
             failed(reason)
 
-        unchanged = None
+        watch = None
 
         @contextmanager
         def guard():
-            nonlocal unchanged
-            with worktree_model.watch_target(scope.workspace, tree) as check:
-                unchanged = check
-                yield lambda: validate(action) and check()
+            nonlocal watch
+            with worktree_model.watch_target(scope.workspace, tree) as watch:
+                yield lambda: watch.recheck(validate)
 
         def send(a):
             nonlocal submitted
             if not eligible(a):
                 return False
-            if tree is not None and (unchanged is None or not unchanged()):
-                return False
+            if tree is not None:
+                if watch is None:
+                    return False
+                if not watch.unchanged():
+                    return RECHECK_SCOPE if watch.needs_refresh else False
             submitted = True
             _transport(request, method, params, success, failure, issued)
             return True

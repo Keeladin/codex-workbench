@@ -34,6 +34,10 @@ This is the original intake for each issue. Use `list` for the current dispositi
 | D32 | Phase 4.2 | Artifact ownership | A completed assignment could register a later worker's output after idle recovery | High · failed acceptance |
 | D33 | Phase 4.2 | Decision lifetime | A reply vetoed before reservation could block an explicit correction or refusal | Medium · failed acceptance |
 | D34 | Phase 4.2 | Worktree eligibility | A queued writable launch could reach transport after the worktree became locked or detached | High · failed acceptance |
+| D35 | Phase 4.2 | Worktree eligibility | A peer commit recreated a shared branch directory and cancelled another valid launch | Medium · failed acceptance |
+| D36 | Phase 4.2 | Decision diagnostics | Status hid the difference between a withheld, withdrawn and superseded reply | Low · maintenance |
+
+Independent review of `b15effa` closed D32–D34. Keep the [peer worktree and status comparisons](RECOVERY_GUARANTEES.md#phase-42-peer-worktrees-and-retired-decisions) separate from those original cases.
 
 The [Phase 4.2 comparison](RECOVERY_GUARANTEES.md#phase-42-dispatch-and-ownership) covers the three findings on the same engineering builds. Keep independent verification separate from developer retesting.
 

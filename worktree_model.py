@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import stat
 
 from git_actions import checked, redact_git_text
 from git_repository import repo_root, local_branch, branch_tip, current_tip, require_clean, merge_branch
@@ -85,6 +86,8 @@ class _TargetWatch:
         from threading import Lock
         self._lock = Lock()
         self._entries = {}
+        self._missing = None
+        self.needs_refresh = False
         libc = ctypes.CDLL(None, use_errno=True)
         self._add = libc.inotify_add_watch
         self._add.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
@@ -105,6 +108,51 @@ class _TargetWatch:
         if wd < 0:
             raise OSError(ctypes.get_errno(), "Cannot watch worktree metadata")
         self._entries.setdefault(wd, set()).update(map(os.fsencode, names))
+        return wd
+
+    def watch_branch(self, parent, parts):
+        """Follow the loose ref path up to the first missing directory."""
+        self._missing = None
+        for i, name in enumerate(parts[:-1]):
+            wd = self.watch(parent, name)
+            parent = parent / name
+            try:
+                mode = parent.lstat().st_mode
+            except FileNotFoundError:
+                self._missing = (wd, os.fsencode(name))
+                self._suffix = (parent, parts[i + 1:])
+                return
+            if not stat.S_ISDIR(mode):
+                raise ValueError("Invalid Git branch directory")
+        self.watch(parent, parts[-1])
+
+    def recheck(self, validate):
+        """Run on the worker, including if a peer committed during validation."""
+        for _ in range(2):
+            if self.needs_refresh and not self._extend():
+                return False
+            if validate() is not True:
+                return False
+            if self.unchanged():
+                return True
+            if not self.needs_refresh:
+                return False
+        return False
+
+    def _extend(self):
+        """Retain all earlier watches while extending a packed ref path."""
+        self.needs_refresh = False
+        parent, parts = self._suffix
+        if not stat.S_ISDIR(parent.lstat().st_mode):
+            return False
+        self.watch_branch(parent, parts)
+        # A peer may have created the shared directory. The selected loose
+        # ref must still be absent, even if it would point at the same SHA.
+        try:
+            parent.joinpath(*parts).lstat()
+        except FileNotFoundError:
+            return True
+        return False
 
     def watch_path(self, directory, *names):
         # Renaming a parent leaves a watch on the leaf inode intact. Monitor
@@ -116,6 +164,8 @@ class _TargetWatch:
     def unchanged(self):
         """Final GTK check. No Git calls, path access or blocking reads."""
         import struct
+        if self.needs_refresh:
+            return False
         with self._lock:
             if self._fd < 0:
                 return False
@@ -128,14 +178,21 @@ class _TargetWatch:
         if not events or len(events) == 65536:
             return False
         offset = 0
+        extend = False
         while offset < len(events):
-            wd, _, _, size = struct.unpack_from("iIII", events, offset)
+            wd, mask, _, size = struct.unpack_from("iIII", events, offset)
             offset += 16
             # No name means a watch was lost, its directory changed, or the
             # queue overflowed. Unrelated files and peer branches are harmless.
             name = events[offset:offset + size].partition(b"\0")[0]
-            if not name or wd not in self._entries or name in self._entries[wd]:
+            if not name or wd not in self._entries:
                 return False
+            if name in self._entries[wd]:
+                # Only IN_CREATE | IN_ISDIR for a previously absent parent
+                # is ambiguous. Continue scanning so a veto always wins.
+                if (wd, name) != self._missing or mask != (0x100 | 0x40000000):
+                    return False
+                extend = True
             offset += size
         # A short read can still leave a larger event in the queue.
         with self._lock:
@@ -144,7 +201,8 @@ class _TargetWatch:
             try:
                 os.read(self._fd, 4096)
             except BlockingIOError:
-                return True
+                self.needs_refresh = extend
+                return not extend
             except OSError:
                 pass
             return False
@@ -165,15 +223,8 @@ def watch_target(anchor, expected):
         if (common / "reftable").is_dir():
             watch.watch(common / "reftable", "tables.list")
         if expected.branch:
-            # A packed branch can acquire a loose ref. Watch the first
-            # missing directory too, including on branches with slashes.
-            parent = common
-            for name in ("refs", "heads", *expected.branch.split("/")):
-                watch.watch(parent, name)
-                parent = parent / name
-                if not parent.is_dir():
-                    break
-        yield watch.unchanged
+            watch.watch_branch(common, ("refs", "heads", *expected.branch.split("/")))
+        yield watch
     finally:
         watch.close()
 

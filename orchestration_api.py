@@ -13,11 +13,14 @@ from queue import SimpleQueue
 from threading import Event, Lock, Thread, current_thread
 
 from execution_ledger import Action, Conflict, Execution, ExecutionLedger, Restricted, Run, WITHDRAW_REPLY
+from ledger_admission import STARTS
 from objective_contract import ObjectiveContract
 
 
 API_VERSION = 1
 _UI_TIMEOUT = 30.0
+# The trusted adapter can request fresh evidence only before touching transport.
+RECHECK_SCOPE = object()
 
 
 class Unavailable(RuntimeError):
@@ -200,7 +203,9 @@ class OrchestrationAPI:
         authorise(run, action, contract) is a pure worker-safe policy check under
         the lock. All three require explicit True. After commit, the UI adapter
         must recheck live authority at send(action) and return True for an attempt
-        or False for proven non-delivery. A local attempt is never a receipt.
+        or False for proven non-delivery. Before any attempt a guarded launch
+        can request one worker recheck with RECHECK_SCOPE. The fresh UI check
+        uses the same reservation. A local attempt is never a receipt.
         """
         def execute(ledger):
             if type(action) is not Action or not callable(send) or not callable(authorise):
@@ -261,6 +266,17 @@ class OrchestrationAPI:
                 nonlocal withdrawn
                 try:
                     attempted = self._on_ui(send, reserved)
+                    if attempted is RECHECK_SCOPE:
+                        # No transport call yet. Renew evidence on the worker
+                        # outside the SQLite transaction, never enqueue again.
+                        try:
+                            current = (reserved.kind in STARTS and recheck is not None
+                                       and recheck() is True)
+                        except Exception:
+                            current = False
+                        attempted = self._on_ui(send, reserved) if current else False
+                        if attempted is RECHECK_SCOPE:
+                            attempted = False
                 except NotSent:
                     attempted = False
                 if attempted is False:

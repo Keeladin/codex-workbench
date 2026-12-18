@@ -286,9 +286,9 @@ class AgentDispatchTests(unittest.TestCase):
 
 
 class WorktreeDispatchTests(unittest.TestCase):
-    """D34. Hold a UI callback while Git changes the reviewed target."""
+    """D34 and D35. Hold a UI callback while Git changes a target or peer."""
 
-    def exercise(self, method, hop, change):
+    def exercise(self, method, hop, change, *, prefix=""):
         from queue import Queue
         import subprocess
         from threading import get_ident
@@ -311,8 +311,15 @@ class WorktreeDispatchTests(unittest.TestCase):
 
             git(project, "init", "-q", "-b", "main")
             git(project, "commit", "-qm", "Fixture", "--allow-empty")
-            git(project, "worktree", "add", "-q", "-b", "review", str(path))
-            if hop == 2 and change == "commit":
+            branch = f"{prefix}/review" if prefix else "review"
+            git(project, "worktree", "add", "-q", "-b", branch, str(path))
+            if prefix:
+                peer = root / "peer"
+                git(project, "worktree", "add", "-q", "-b", f"{prefix}/peer", str(peer))
+                git(project, "pack-refs", "--all", "--prune")
+                refs = project / ".git" / "refs" / "heads" / prefix
+                self.assertFalse(refs.exists())
+            elif hop == 2 and change == "commit":
                 git(project, "pack-refs", "--all")
             tree = worktree_model.validate_target(project, str(path), writable=True)
             owner, _ = check_recovery.setup(project, True, False)
@@ -325,13 +332,13 @@ class WorktreeDispatchTests(unittest.TestCase):
             bridge = owner.orchestration = desktop_orchestration.DesktopOrchestration(
                 root / "state", ui.put, owner.set_status)
             validate = worktree_model.validate_target
-            veto = change not in ("", "unrelated")
+            veto = change not in ("", "unrelated", "peer")
 
             def validate_off_ui(*args, **kwargs):
                 worker_ids.add(get_ident())
                 return validate(*args, **kwargs)
 
-            def change_target():
+            def change_target(change):
                 if change in ("lock", "lock-unlock"):
                     git(project, "worktree", "lock", str(path))
                     if change == "lock-unlock":
@@ -345,27 +352,41 @@ class WorktreeDispatchTests(unittest.TestCase):
                     path.mkdir(parents=True)
                 elif change == "detach":
                     git(path, "switch", "-q", "--detach")
+                elif prefix:
+                    # A peer commit recreates a shared directory, but leaves
+                    # the reviewed branch packed. The branch itself can still
+                    # change in the same interval before the next UI check.
+                    if change in ("peer", "peer-then-target"):
+                        git(peer, "commit", "-qm", "Peer", "--allow-empty")
+                        self.assertTrue((refs / "peer").is_file())
+                        self.assertFalse((refs / "review").exists())
+                    if change in ("target", "peer-then-target"):
+                        git(path, "commit", "-qm", "Target", "--allow-empty")
+                        self.assertTrue((refs / "review").is_file())
                 elif change == "commit":
                     git(path, "commit", "-qm", "Moved", "--allow-empty")
-                if veto and change != "lock-unlock":
+                if change not in ("", "unrelated", "peer", "lock-unlock"):
                     with self.assertRaises(ValueError):
                         validate(project, str(path), tree, writable=True)
                 else:
                     self.assertEqual(validate(project, str(path), tree, writable=True), tree)
 
             def drain(until, pause=False):
-                # The worker posts two UI invocations per dispatch, first for
-                # preflight and then for transport after durable reservation.
+                # Preflight and transport are separate UI waits. Recreating
+                # a shared prefix at transport needs a fresh check before send.
                 seen = 0
                 while not until():
                     callback = ui.get(timeout=5)
                     if pause and callback.__name__ == "invoke":
                         seen += 1
                         if seen == hop:
-                            change_target()
+                            change_target("peer" if change == "late-target" else change)
+                        elif seen == 3 and change == "late-target":
+                            change_target("target")
                     callback()
                 if pause:
-                    self.assertGreaterEqual(seen, hop)
+                    recheck = hop == 2 and change in ("peer", "late-target")
+                    self.assertGreaterEqual(seen, 3 if recheck else hop)
 
             try:
                 with (patch("agent_pool_ui.GLib.idle_add", new=ui.put),
@@ -412,3 +433,12 @@ class WorktreeDispatchTests(unittest.TestCase):
                 for change in ("", "lock", "lock-unlock", "detach", "commit", *extra):
                     with self.subTest(method=method, hop=hop, change=change):
                         self.exercise(method, hop, change)
+
+    def test_packed_branch_ownership_during_writable_launch(self):
+        for method in ("thread/start", "turn/start"):
+            for hop in (1, 2):
+                for prefix in ("codex", "codex/team"):
+                    extra = ("late-target",) if hop == 2 else ()
+                    for change in ("peer", "target", "peer-then-target", *extra):
+                        with self.subTest(method=method, hop=hop, prefix=prefix, change=change):
+                            self.exercise(method, hop, change, prefix=prefix)
