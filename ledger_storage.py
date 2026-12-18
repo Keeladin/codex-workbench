@@ -1,0 +1,123 @@
+"""Private SQLite store for the internal execution ledger. No UI or transport imports."""
+from contextlib import closing, contextmanager
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import sqlite3
+import stat
+
+_APP_ID = 0x43574C47  # CWLG
+_VERSION = 1
+_SCHEMA = (
+    "CREATE TABLE scope(workspace TEXT PRIMARY KEY) STRICT",
+    """CREATE TABLE objectives(
+       id TEXT PRIMARY KEY, owner TEXT NOT NULL, version INTEGER NOT NULL,
+       created INTEGER NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('active','paused','revoked'))
+       ) STRICT""",
+    """CREATE TABLE contracts(
+       objective TEXT NOT NULL REFERENCES objectives(id), version INTEGER NOT NULL,
+       spec TEXT NOT NULL, PRIMARY KEY(objective,version)) STRICT""",
+    """CREATE TABLE runs(
+       id TEXT PRIMARY KEY, objective TEXT NOT NULL, version INTEGER NOT NULL,
+       assignment TEXT NOT NULL UNIQUE, caller TEXT NOT NULL, worktree TEXT NOT NULL,
+       task TEXT NOT NULL, parent TEXT REFERENCES runs(id), depth INTEGER NOT NULL,
+       phase TEXT NOT NULL, thread TEXT NOT NULL DEFAULT '', turn TEXT NOT NULL DEFAULT '',
+       FOREIGN KEY(objective,version) REFERENCES contracts(objective,version)) STRICT""",
+    "CREATE INDEX by_objective ON runs(objective,phase)",
+    """CREATE UNIQUE INDEX execution ON runs(thread,turn) WHERE turn!=''""",
+    """CREATE TABLE actions(
+       id TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id),
+       intent TEXT NOT NULL, effect TEXT NOT NULL UNIQUE, state TEXT NOT NULL,
+       thread TEXT NOT NULL DEFAULT '', turn TEXT NOT NULL DEFAULT '',
+       capacity INTEGER, units INTEGER NOT NULL DEFAULT 0 CHECK(units>=0), CHECK(state IN
+       ('queued','reserved','dispatched','uncertain','confirmed','rejected'))) STRICT""",
+    "CREATE INDEX by_run ON actions(run)",
+    """CREATE TABLE changes(
+       seq INTEGER PRIMARY KEY, observed INTEGER NOT NULL, objective TEXT NOT NULL,
+       version INTEGER NOT NULL, actor TEXT NOT NULL, event TEXT NOT NULL,
+       run TEXT REFERENCES runs(id), action TEXT REFERENCES actions(id),
+       FOREIGN KEY(objective,version) REFERENCES contracts(objective,version)) STRICT""",
+)
+
+
+def _private(path, directory=False):
+    info = path.lstat()
+    expected = stat.S_ISDIR(info.st_mode) if directory else (
+        stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+    if not expected or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("Unsafe execution storage")
+
+
+class LedgerStore:
+    """One database per canonical project in an application-owned state directory."""
+
+    def __init__(self, directory, workspace):
+        self.workspace = workspace
+        name = hashlib.sha256(workspace.encode()).hexdigest()
+        root = Path(directory).absolute()
+        if root.resolve() != root:
+            raise ValueError("Unsafe execution storage root")
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        folder = root / "executions"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _private(folder, directory=True)
+        self.path = folder / name / "ledger.sqlite3"
+        # Serialise first creation even when two independent clients start together.
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            # An existing project directory with a missing database is data loss.
+            # Never treat it as a new project and silently forget dispatch claims.
+            try:
+                self.path.parent.mkdir(mode=0o700)
+            except FileExistsError:
+                with self.transaction(write=False):
+                    pass
+            else:
+                db = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                os.close(db)
+                with self.transaction(initial=True) as connection:
+                    for statement in _SCHEMA:
+                        connection.execute(statement)
+                    connection.execute("INSERT INTO scope VALUES(?)", (workspace,))
+                    connection.execute(f"PRAGMA application_id={_APP_ID}")
+                    connection.execute(f"PRAGMA user_version={_VERSION}")
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @contextmanager
+    def transaction(self, *, write=True, initial=False):
+        if self.path.parent.resolve() != self.path.parent:
+            raise ValueError("Unsafe execution storage root")
+        _private(self.path.parent.parent, directory=True)
+        _private(self.path.parent, directory=True)
+        _private(self.path)
+        for suffix in ("-journal", "-wal", "-shm"):
+            try:
+                _private(Path(str(self.path) + suffix))
+            except FileNotFoundError:
+                pass
+        # Never silently recreate a missing database in the dispatch path.
+        uri = self.path.as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, timeout=3, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            try:
+                if not initial:
+                    if (db.execute("PRAGMA application_id").fetchone()[0] != _APP_ID
+                            or db.execute("PRAGMA user_version").fetchone()[0] != _VERSION
+                            or {r[0] for r in db.execute(
+                                "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
+                            )} != set(_SCHEMA)
+                            or [r[0] for r in db.execute("SELECT workspace FROM scope")] != [self.workspace]):
+                        raise ValueError("Wrong execution database, project or schema")
+                yield db
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise

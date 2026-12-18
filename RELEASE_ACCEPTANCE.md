@@ -154,3 +154,10 @@ Windows development stays separate from Linux maintenance until the Linux refere
 - Verify the explicit selection, current permissions and one-shot reservation against the actual RPC attempt. Exercise both supervisors with two eligible requests, all buttons, stale cards, automatic refusals and uncertain transport. Reject contradictions with and without independent expectations. Earlier development formats must fail closed.
 - Run the four explicit-null CLI checks and the 16 controls. Exercise both question buttons, resolution, late callbacks and reused IDs on both surfaces. Confirm answers never enter a trace.
 - Use the [event replay guide](EVENT_REPLAY.md) for reproduction. Report exploratory comparisons separately. Preserve the owner decision for any merge or release.
+
+## Phase 4.1 objective and execution records
+
+- Run the [ledger tests](EXECUTION_LEDGER.md#verification) on a disposable profile and pin the exact candidate. Check the external send count and persisted workflow entries, including crashes on both sides of the write. Verify that reopening alone causes zero sends.
+- Compete for one action and for the last project slot from separate processes. Check usage before and after a timeout, a rejected dispatch, a changed objective version and a restart. Verify original ownership and exact Stop targets independently of interactive access.
+- Change caller, input revision, worktree, connection, request type and decision. Verify conflicts produce no extra effect. Check missing, corrupted, foreign and insecure storage without destroying the original evidence.
+- Keep the 544-case comparison and Phase 3 replay checks unchanged. Verify that private database files, journal files and raw evidence stay out of both packages. Track UI integration and scheduling checks separately.

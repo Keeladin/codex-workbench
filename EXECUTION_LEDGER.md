@@ -1,0 +1,46 @@
+# Phase 4.1 · Objective contracts and execution records
+
+Phase 3 at `e9816ae` is the accepted engineering baseline. Linux v1.1.0 remains the release reference. This branch adds an internal Python interface and isolated tests. The desktop still uses the accepted launch and decision paths. Phase 4.2 connects Chat and Agents to the interface. No service, network endpoint, memory index or migration runs at startup.
+
+## Trust boundary
+
+A trusted local adapter supplies the authenticated caller, owner-approved contract, canonical project and worktree, immutable input references and live supervision checks. A caller name is an identifier. It cannot authenticate an external client. Never expose this interface directly to a model. A parent run groups work and confers no authority. The accepted supervision rules still decide whether a particular operation is permitted.
+
+- Register a new objective at version 1. Only the owner can amend, pause, resume or revoke it. Preserve the original objective, workspace, owner and earlier versions. Criteria are numbered in order within each version. An amendment prevents new launches, steering and replies under an earlier version.
+- Create an assignment once with a stable run ID, before the runtime returns thread or turn IDs. Each run consumes one lifetime assignment. A replacement requires a new assignment. Depth and elapsed time are checked against the original start and parent chain. The same objective retains its spending across amendments and restarts.
+- Pass an opaque immutable input revision to each action. The transport adapter must bind it to the exact submitted input. Changing that input requires a new revision. If the original input is unavailable, the adapter must withhold dispatch. The ledger cannot compare two bodies hidden behind a reused reference.
+- Keep the private owner specification in the contract table. Exclude runtime prompts, tool arguments, answers, patch contents, credentials, raw events and request-body hashes from all ledger inputs. The change feed carries identities and state transitions. Treat it as private. Diagnostic replay has no path to dispatch.
+- Use a newly minted UUID per live connection. A numeric request ID and a textual one are distinct. A response is bound to the connection, request, exact decision and revision. A recorded response can never grant permission on reconnection.
+
+## Dispatch and recovery
+
+The caller queues an immutable action, then requests dispatch explicitly. The adapter supplies a pure, synchronous `authorise(run, action, contract)` check based on current evidence. No RPC or UI waits belong inside this check. The SQLite writer transaction validates scope, checks limits, reserves the intended effect and commits before the transport or task adapter is called. Only that claimant can send.
+
+| Last durable observation | Recovery |
+| --- | --- |
+| Queued | No send was reserved. Require the original input and a new supervision check. |
+| Reserved | Delivery is uncertain, including a crash immediately before I/O. |
+| Dispatched | The local call returned. Remote delivery remains uncertain. |
+| Uncertain | An exception interrupted delivery. Never infer refusal from elapsed time. |
+| Confirmed | Return the already observed effect without executing again. |
+| Rejected | Preserve a definitive correlated refusal. A transport exception alone is insufficient. |
+
+Inspect `status` for the action and its last event, `get_run` for the execution, `usage` for objective-wide reservations and `changes_since` for ordered recovery. The cursor is project-local. Resolve an outstanding action only with its exact correlated receipt or definitive refusal. Running work in the same conversation alone cannot establish attribution. When correlation is unavailable, leave the action uncertain. At-most-once dispatch can sacrifice progress if the process died before the write.
+
+Session creation and launch are separate actions. An unlaunched session can release its reservation only with fresh idle verification. A Stop reply leaves the run occupied until a verified exact terminal observation. Independent supervision must resolve contradictory evidence before calling `finish`. Legitimate automatic checkpoints require an original task, exact terminal execution and permission to save. A trace or attempted mutation is insufficient. Read back the stable entry ID, task, thread, turn and workspace from the private workflow store. Only the origin workspace may omit its workspace field. Reconciliation never saves or recreates a checkpoint. A receipt describes what was verified at that time and does not attest that an entry still exists.
+
+## Limits and storage
+
+The contract sets an objective ceiling of 1–100 concurrent runs, default four. A lower supplied project ceiling spans objectives in this ledger. Starting, ready and running executions occupy worktrees. The caller remains responsible for machine-wide capacity, repository isolation and provider policy. Usage reservations are non-negative integer units with a common owner-defined meaning per objective. The default allowance is zero. Reservations are conservative and never automatically refunded. They do not represent measured provider charges. Time limits govern admission. No background process stops running work on expiry.
+
+Supply a trusted application data root outside any checkout. The database lives under `executions/<project hash>/ledger.sqlite3` with owner-only directories and file permissions. SQLite transactions use full synchronisation. Missing databases in known project directories, schema drift, wrong project scope and unsafe storage fail closed. Keep this state private and back it up with the profile. Losing the whole profile also loses deduplication evidence. Linux file permissions provide isolation, without encryption or protection against other code running as the owner.
+
+## Verification
+
+Run the focused suites with system Python from the source tree.
+
+```sh
+/usr/bin/python3 -B -m unittest -v test_objective_contract test_execution_ledger test_ledger_storage test_ledger_crash
+```
+
+The crash suite ends disposable child processes abruptly and reads an independent transport witness or the real task store. Repeat with two processes claiming one action and two competing for the final slot. Run the comparisons in the [acceptance checklist](RELEASE_ACCEPTANCE.md) separately. Passing these tests establishes the storage and adapter contract. UI equivalence, provider limits and cross-project admission belong to Phase 4.2. Dependency cycles, correction and retry accounting and repeated remedies belong to Phase 4.3.

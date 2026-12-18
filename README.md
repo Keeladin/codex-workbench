@@ -1,4 +1,4 @@
-# Codex Workbench · Phase 3 development
+# Codex Workbench · Phase 4.1 development
 
 The official Linux reference is **v1.1.0** at `190521e`. This development branch keeps that version string for comparison. Use the reviewed release artifacts for installation.
 
@@ -100,6 +100,8 @@ The integrated terminal uses GTK4 VTE (`gir1.2-vte-3.91` and `libvte-2.91-gtk4-0
 - CLI install via npm is explicitly user-initiated. System prerequisites are not installed by the app.
 
 ## Project library
+
+The [execution ledger guide](EXECUTION_LEDGER.md) covers the Phase 4.1 objective contract, one-shot dispatch, private storage and crash tests. Chat and Agents retain their Phase 3 behaviour while the internal interface undergoes review.
 
 [Supervision event replay](EVENT_REPLAY.md) covers opt-in recording, private export, offline verification and independent expectations for Chat and Agents.
 
