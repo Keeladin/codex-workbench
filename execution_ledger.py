@@ -1,21 +1,29 @@
-"""Phase 4.1 private contract and execution records.
+"""Phase 4 private contract and execution records.
 
 An internal boundary for trusted adapters. No imports from replay, GTK or CLI.
 All inputs are scoped references. Prompts, answers and patch bodies stay with
 the originating adapter. Only an exact receipt can resolve uncertain delivery.
 """
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+import fcntl
 import json
+import os
 from pathlib import Path
 import time
 import uuid
 
-from ledger_admission import Conflict, Restricted, STARTS, identifier as _id, require_target
-from ledger_integrity import can_supersede, verify_records
+from ledger_admission import Conflict, FINAL, Restricted, STARTS, identifier as _id, require_target
+from ledger_integrity import can_supersede, permits_release, verify_records
 from ledger_storage import LedgerStore
 from objective_contract import ObjectiveContract
 from rpc_protocol import valid_id
 from workflow_model import WorkflowStore
+
+
+# The original send adapter alone can prove it never attempted this reply.
+# A timeout, an exception or a normal transport return is not such a proof.
+WITHDRAW_REPLY = object()
 
 
 def _path(value):
@@ -128,12 +136,16 @@ def _require(db, sql, *keys):
 
 def _run(db, run_id):
     row = _require(db, "SELECT * FROM runs WHERE id=?", _id(run_id))
+    return _execution(row)
+
+
+def _execution(row):
     run = Run(row["id"], row["objective"], row["version"], row["assignment"],
               row["caller"], row["worktree"], row["task"], row["parent"])
     return Execution(run, row["phase"], row["thread"], row["turn"])
 
 
-def _status(row, expected=None):
+def _status(db, row, expected=None):
     action = Action(**json.loads(row["intent"]))
     if action.action_id != row["id"] or action.run_id != row["run"]:
         raise Conflict("Invalid action identity")
@@ -142,13 +154,16 @@ def _status(row, expected=None):
     # Neither a durable reservation nor a local write proves delivery.
     last = row["state"]
     state = "uncertain" if last in ("reserved", "dispatched") else last
+    if action.kind == "checkpoint" and state == "confirmed" and db.execute(
+            "SELECT 1 FROM changes WHERE action=? AND event='observed'", (action.action_id,)).fetchone():
+        last = "observed"
     return Status(action, state, last, row["thread"], row["turn"], row["capacity"])
 
 
 def _action(db, action):
     if type(action) is not Action:
         raise ValueError("Expected an action")
-    return _status(_require(db, "SELECT * FROM actions WHERE id=?", action.action_id), action)
+    return _status(db, _require(db, "SELECT * FROM actions WHERE id=?", action.action_id), action)
 
 
 def _contract(db, oid, version):
@@ -288,9 +303,29 @@ class ExecutionLedger:
             return tuple(dict(row) for row in db.execute(
                 "SELECT * FROM changes WHERE seq>? ORDER BY seq LIMIT ?", (cursor, limit)))
 
+    def queued_stop(self, execution):
+        """Return only a never-reserved interrupt for this exact running turn.
+
+        Stop carries no user payload. An explicit new click may reuse this
+        intent after fresh verification. Admission still arbitrates races.
+        """
+        with self._store.transaction(write=False) as db:
+            rid = execution.run.run_id
+            if _run(db, rid) != execution or execution.phase != "running":
+                raise Restricted("Stop target changed")
+            row = db.execute("SELECT * FROM actions WHERE effect=? AND state='queued'",
+                             (_json(["stop", rid]),)).fetchone()
+            if row is None:
+                return None
+            pending = _status(db, row).action
+            if (pending.kind, pending.run_id, pending.caller, pending.thread, pending.turn) != (
+                    "stop", rid, execution.run.caller, execution.thread, execution.turn):
+                raise Conflict("Wrong queued interrupt")
+            return pending
+
     def status(self, action_id):
         with self._store.transaction(write=False) as db:
-            return _status(_require(db, "SELECT * FROM actions WHERE id=?", _id(action_id)))
+            return _status(db, _require(db, "SELECT * FROM actions WHERE id=?", _id(action_id)))
 
     @staticmethod
     def _eligible(db, execution, action, observed):
@@ -309,7 +344,7 @@ class ExecutionLedger:
         with self._store.transaction() as db:
             existing = db.execute("SELECT * FROM actions WHERE id=?", (action.action_id,)).fetchone()
             if existing is not None:
-                return _status(existing, action)
+                return _status(db, existing, action)
             execution = _run(db, action.run_id)
             key = action.effect_key(execution.run)
             # A claimant cannot displace another caller or execution. Validate
@@ -317,7 +352,7 @@ class ExecutionLedger:
             prior = db.execute("SELECT * FROM actions WHERE effect=? AND state!='superseded'",
                                (key,)).fetchall()
             for row in prior:
-                previous = _status(row)
+                previous = _status(db, row)
                 if (action.kind == "stop" and previous.state == "rejected"
                         and previous.action.input_ref != action.input_ref):
                     continue
@@ -337,8 +372,16 @@ class ExecutionLedger:
 
         authorise must be a synchronous, side-effect-free policy check. The adapter
         supplies its current external ceiling and resolves only the pinned input.
-        A successful send alone never constitutes a receipt.
+        A successful send alone never constitutes a receipt. If an outstanding
+        decision failed its final check before transport, its trusted adapter
+        may explicitly return WITHDRAW_REPLY to release the unsent claim.
         """
+        if type(action) is Action and action.kind in STARTS:
+            with self._launch_guard():
+                return self._dispatch(action, authorise, send, capacity, connection)
+        return self._dispatch(action, authorise, send, capacity, connection)
+
+    def _dispatch(self, action, authorise, send, capacity, connection):
         if not callable(send) or not callable(authorise):
             raise ValueError("A supervisor and an adapter are required")
         with self._store.transaction() as db:
@@ -364,18 +407,25 @@ class ExecutionLedger:
                        (effective, action.units, action.action_id))
             _record(db, execution.run, "reserved", action.action_id, observed=observed)
         try:
-            send(action)
+            result = send(action)
         except Exception:
             self._written(action, "uncertain")
             raise
+        if action.kind == "reply" and result is WITHDRAW_REPLY:
+            return self._written(action, "withdrawn")
         return self._written(action, "dispatched")
 
     def _written(self, action, event):
         with self._store.transaction() as db:
             # A synchronous receipt or another observer may already have settled it.
             status = _action(db, action)
+            if event == "withdrawn" and (action.kind != "reply" or status.last_event != "reserved"):
+                raise Conflict("Cannot withdraw a settled or attempted reply")
             if status.last_event == "reserved":
-                db.execute("UPDATE actions SET state=? WHERE id=?", (event, action.action_id))
+                # Keep the original ID retired. Only the reserved-to-withdrawn
+                # edge in the change feed releases an unsent reply independently.
+                state = "superseded" if event == "withdrawn" else event
+                db.execute("UPDATE actions SET state=? WHERE id=?", (state, action.action_id))
                 _record(db, _run(db, action.run_id).run, event, action.action_id)
             return _action(db, action)
 
@@ -425,6 +475,68 @@ class ExecutionLedger:
             _record(db, execution.run, result, action.action_id)
             return _action(db, action)
 
+    @contextmanager
+    def _launch_guard(self, *, probe=False):
+        """Fence the gap between a committed reservation and the local write.
+
+        Launchers share a lock on this project's private directory. An exclusive
+        probe never waits for the transport, and process death drops the lock.
+        """
+        fd = os.open(self._store.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            try:
+                fcntl.flock(fd, (fcntl.LOCK_EX | fcntl.LOCK_NB) if probe else fcntl.LOCK_SH)
+            except BlockingIOError:
+                raise Restricted("Dispatch still in progress. Recheck after it settles.") from None
+            yield
+        finally:
+            os.close(fd)
+
+    def _claim(self, db, run_id):
+        execution = _run(db, run_id)
+        if execution.phase == "starting" and db.execute(
+                "SELECT 1 FROM actions WHERE run=? AND state='reserved'", (run_id,)).fetchone():
+            # This snapshot already contains a reservation. Only the original
+            # claimant can send. Ensure that claimant cannot still do so.
+            with self._launch_guard(probe=True):
+                pass
+        return execution
+
+    def expected_claim(self, run_id):
+        """Capture the exact run before requesting fresh lifecycle evidence."""
+        with self._store.transaction(write=False) as db:
+            return self._claim(db, run_id)
+
+    def observe_idle(self, run_id, *, thread, expected, verify_idle):
+        """Release a verified idle conversation with no attributed outcome.
+
+        Pass a snapshot from expected_claim taken before the authoritative
+        idle check. The verifier checks its freshness synchronously. Never
+        infer delivery, a completed turn or checkpoint authority from idle.
+        """
+        return self._release_observed(run_id, expected, _id(thread), "idle-unattributed", verify_idle)
+
+    def abandon_unbound_session(self, run_id, *, expected, verify_abandoned):
+        """Release only a session creation whose callback is permanently fenced.
+
+        The adapter must prove its old transport cannot use any eventual
+        session ID to launch work. Preserve the uncertain creation attempt.
+        """
+        return self._release_observed(run_id, expected, "", "abandoned-unbound", verify_abandoned)
+
+    def _release_observed(self, run_id, expected, thread, event, verify):
+        with self._store.transaction() as db:
+            execution = self._claim(db, run_id)
+            if (type(expected) is not Execution or expected != execution or execution.thread != thread
+                    or not permits_release(execution.phase, thread, event)):
+                raise Restricted("Observation outside the expected execution")
+            if verify(execution) is not True:
+                raise Restricted("Fresh, scoped reconciliation evidence required")
+            db.admission.release(run_id)
+            db.execute("UPDATE runs SET phase=? WHERE id=?", (event, run_id))
+            _record(db, execution.run, event)
+            return _run(db, run_id)
+
     def retire_unlaunched(self, run_id, *, thread, verify_idle):
         """Release a created session after confirming it is idle and launch never began."""
         with self._store.transaction() as db:
@@ -455,6 +567,80 @@ class ExecutionLedger:
                 _record(db, execution.run, outcome)
             return _run(db, run_id)
 
+    def _saved_checkpoint(self, execution, store, entry_id=None):
+        """Read the authoritative workflow without changing its UI revision."""
+        if type(store) is not WorkflowStore or store.workspace != self.workspace:
+            raise Conflict("Wrong checkpoint target")
+        saved = WorkflowStore(store.directory, self.workspace).load()
+        key = execution.run.task_id, execution.thread, execution.turn
+        matches = [row for row in saved["checkpoints"]
+                   if (row["task"], row["thread"], row["turn"]) == key or row["id"] == entry_id]
+        if not matches:
+            return None
+        entry = matches[0]
+        if (len(matches) != 1 or (entry_id is not None and entry["id"] != entry_id)
+                or (entry["task"], entry["thread"], entry["turn"]) != key
+                or entry.get("workspace", self.workspace) != execution.run.worktree):
+            raise Conflict("Checkpoint does not match the original assignment")
+        return _id(entry["id"])
+
+    def pending_checkpoints(self):
+        """Find linked terminal executions without a confirmed handover.
+
+        Use one verified snapshot, including across many earlier turns. Only
+        inspect workflow evidence for these candidates. Never infer a missing
+        checkpoint should be created or replayed.
+        """
+        with self._store.transaction(write=False) as db:
+            rows = db.execute("""SELECT r.* FROM runs r
+                WHERE r.task!='' AND r.phase IN (?,?,?) AND NOT EXISTS (
+                    SELECT 1 FROM actions a WHERE a.run=r.id AND a.state='confirmed'
+                    AND json_extract(a.intent,'$.kind')='checkpoint')
+                ORDER BY r.rowid""", FINAL)
+            return tuple(_execution(row) for row in rows)
+
+    def observe_checkpoint(self, run_id, store):
+        """Record a saved desktop result without inventing an outbound attempt.
+
+        The ledger only attests to an exact entry read from the workflow. A
+        missing entry never causes a write to that store or a second dispatch.
+        """
+        execution = self.get_run(run_id)
+        run = execution.run
+        if not run.task_id or execution.phase not in FINAL:
+            raise Restricted("A linked terminal execution is required")
+        entry = self._saved_checkpoint(execution, store)
+        if entry is None:
+            return None
+        thread, turn = execution.thread, execution.turn
+        with self._store.transaction() as db:
+            if _run(db, run_id) != execution:
+                raise Conflict("Checkpoint target changed")
+            effect = _json(["checkpoint", run.task_id, thread, turn])
+            rows = db.execute("SELECT * FROM actions WHERE effect=?", (effect,)).fetchall()
+            event = "observed"
+            if rows:
+                status = _status(db, rows[0])
+                action = status.action
+                if (len(rows) != 1 or action.run_id != run_id or action.input_ref != entry
+                        or status.state == "rejected"):
+                    raise Conflict("Conflicting checkpoint observation")
+                if status.state == "confirmed":
+                    return status
+                if status.state == "uncertain":
+                    event = "confirmed"
+                db.execute("UPDATE actions SET state='confirmed',thread=?,turn=? WHERE id=?",
+                           (thread, turn, action.action_id))
+            else:
+                action = Action("observed-" + run_id, run_id, run.caller, "checkpoint", entry, thread, turn)
+                if db.execute("SELECT 1 FROM actions WHERE id=?", (action.action_id,)).fetchone():
+                    raise Conflict("Observation identity already occupied")
+                db.execute("""INSERT INTO actions(id,run,intent,effect,state,thread,turn)
+                              VALUES(?,?,?,?,'confirmed',?,?)""",
+                           (action.action_id, run_id, _json(asdict(action)), effect, thread, turn))
+            _record(db, run, event, action.action_id)
+            return _action(db, action)
+
     def reconcile_checkpoint(self, action, store):
         """Observe the authoritative saved entry, without sharing a UI revision or writing."""
         if (action.kind != "checkpoint" or type(store) is not WorkflowStore
@@ -463,17 +649,6 @@ class ExecutionLedger:
         with self._store.transaction(write=False) as db:
             status = _action(db, action)
             execution = _run(db, action.run_id)
-        if status.state != "uncertain":
+        if status.state != "uncertain" or self._saved_checkpoint(execution, store, action.input_ref) is None:
             return status
-        saved = WorkflowStore(store.directory, self.workspace).load()
-        key = (execution.run.task_id, action.thread, action.turn)
-        matches = [row for row in saved["checkpoints"]
-                   if (row["task"], row["thread"], row["turn"]) == key or row["id"] == action.input_ref]
-        if not matches:
-            return status
-        entry = matches[0]
-        if (len(matches) != 1 or entry["id"] != action.input_ref
-                or (entry["task"], entry["thread"], entry["turn"]) != key
-                or entry.get("workspace", self.workspace) != execution.run.worktree):
-            raise Conflict("Checkpoint does not match the original assignment")
         return self._resolve(action, "confirmed", action.thread, action.turn)

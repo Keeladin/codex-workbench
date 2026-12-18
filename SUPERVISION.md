@@ -106,6 +106,13 @@ An occupied worktree prevents switching the shared workspace. An independent
 verified agent can run concurrently within capacity. Unresolved supervision
 blocks another launch. The worktree adapter still checks path isolation.
 
+The saved concurrency limit applies when admitting a new job, including after
+an asynchronous worktree check. A creating job already occupies its slot.
+Lowering the limit leaves all admitted jobs and their exact controls intact.
+The roster also counts inactive records. A full roster blocks new launches
+even when execution slots remain. Both Chat and Agents record the current
+limit in each workspace snapshot for offline replay.
+
 ## Transitions with safety implications
 
 1. **Request admission** happens before routing or buffering. Preserve a

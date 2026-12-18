@@ -8,6 +8,8 @@ from pathlib import Path
 import stat
 import tempfile
 
+from supervision import DEFAULT_AGENT_LIMIT, agent_limit
+
 THEMES=("system","light","dark")
 MODEL_MODES=("recommended","inherit","specific")
 EFFORT_MODES=("recommended","inherit","specific")
@@ -31,7 +33,7 @@ MAX_BYTES=65536
 
 
 def defaults():
-    return dict(version=1,theme="system",auto_connect=True,scrollback=5000,
+    return dict(version=1,agent_limit=DEFAULT_AGENT_LIMIT,theme="system",auto_connect=True,scrollback=5000,
                 model_mode="recommended",model_id="",effort_mode="recommended",effort_id="",
                 text_scale=100,terminal_scale=100,reduce_motion=False,strong_focus=False,follow_responses=True,
                 shortcuts={key:choices[0] for key,(_,choices) in SHORTCUTS.items()})
@@ -41,6 +43,7 @@ def validate(value):
     if not isinstance(value,dict) or value.get("version")!=1:
         raise ValueError("Invalid or unsupported preferences format.")
     result=defaults()
+    result["agent_limit"]=agent_limit(value)
     for key,allowed in (("theme",THEMES),("model_mode",MODEL_MODES),("effort_mode",EFFORT_MODES),("scrollback",SCROLLBACK)):
         if key in value:
             if value[key] not in allowed or (key=="scrollback" and type(value[key]) is not int):

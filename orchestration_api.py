@@ -1,0 +1,363 @@
+"""Version 1, trusted in-process execution interface.
+
+Construct on the UI thread. post(thunk) must schedule thunk() there. Only
+preflight, send, done and failed run on that thread. Other callables must be
+safe on the worker. Never submit prompts or credentials as ledger references.
+This module has no GTK, transport or trace reader dependencies.
+"""
+from dataclasses import dataclass
+import logging
+from pathlib import Path
+from queue import SimpleQueue
+from threading import Event, Lock, Thread, current_thread
+
+from execution_ledger import Action, Conflict, Execution, ExecutionLedger, Restricted, Run, WITHDRAW_REPLY
+from objective_contract import ObjectiveContract
+
+
+API_VERSION = 1
+_UI_TIMEOUT = 30.0
+
+
+class Unavailable(RuntimeError):
+    """The service is closed or the bounded queue cannot accept more work."""
+
+
+class NotSent(Restricted):
+    """The local adapter conclusively withheld dispatch."""
+
+
+class DeliveryUncertain(RuntimeError):
+    """An adapter may have attempted delivery. Reconcile without replay."""
+
+
+@dataclass(frozen=True, slots=True)
+class Observation:
+    """An authoritative response correlated to the submitted Action."""
+
+    result: str
+    thread: str = ""
+    turn: str = ""
+
+
+def _notify(callback, value):
+    try:
+        callback(value)
+    except Exception:
+        # UI callback exceptions can contain private input or transport data.
+        logging.getLogger(__name__).error("Orchestration result callback failed")
+
+
+class OrchestrationAPI:
+    """One FIFO worker per application. No SQLite connection crosses threads.
+
+    Commands take a canonical workspace and two completion callbacks. Submission
+    returns True if accepted. Busy and closed submissions fail synchronously.
+    The limit includes posted results the UI has yet to consume. Never block
+    the UI waiting for a result. close() cancels any pending transport hop and
+    lets already submitted bookkeeping run without publishing more UI results.
+    """
+
+    version = API_VERSION
+
+    def __init__(self, directory, post, *, max_pending=256):
+        if not callable(post) or type(max_pending) is not int or max_pending < 1:
+            raise ValueError("Expected an event dispatcher and a positive queue bound")
+        self._directory = Path(directory).absolute()
+        self._post = post
+        self._ui = current_thread()
+        self._lock = Lock()
+        self._jobs = SimpleQueue()
+        self._limit = max_pending
+        self._pending = 0
+        self._closed = False
+        self._inside_ui_call = False
+        self._waiting = None
+        self._worker = Thread(target=self._serve, name="Workbench ledger", daemon=True)
+        self._worker.start()
+
+    def close(self, wait=False):
+        """Use wait=True only outside event handling, for orderly teardown."""
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                if self._waiting is not None:
+                    self._waiting.set()
+                    self._waiting = None
+                self._jobs.put(None)
+        if wait and current_thread() is not self._worker and not (
+                current_thread() is self._ui and self._inside_ui_call):
+            self._worker.join()
+
+    def submit(self, workspace, operation, *, done, failed):
+        """Trusted adapter hook for ledger bookkeeping. No UI or transport I/O."""
+        if not all(callable(f) for f in (operation, done, failed)):
+            raise TypeError("Expected operation, done and failed callbacks")
+        with self._lock:
+            if not self._closed and self._pending < self._limit:
+                self._pending += 1
+                self._jobs.put((workspace, operation, done, failed))
+                return True
+            message = "Orchestration closed" if self._closed else "Orchestration queue full"
+        _notify(failed, Unavailable(message))
+        return False
+
+    def _serve(self):
+        ledger = None
+        while (job := self._jobs.get()) is not None:
+            workspace, operation, done, failed = job
+            try:
+                # Keep the last project's validated-read cache on this worker.
+                if ledger is None or ledger.workspace != workspace:
+                    ledger = ExecutionLedger(self._directory, workspace)
+                result = operation(ledger)
+            except Exception as error:
+                self._publish(failed, error.with_traceback(None))
+            else:
+                self._publish(done, result)
+                del result
+            finally:
+                # Idle workers must not retain the last submission's input.
+                del job, workspace, operation, done, failed
+
+    def _publish(self, callback, result):
+        pending = True
+
+        def deliver():
+            nonlocal pending
+            with self._lock:
+                if not pending:
+                    return False
+                pending = False
+                self._pending -= 1
+                if self._closed or current_thread() is not self._ui:
+                    return False
+            _notify(callback, result)
+            return False  # one-shot GLib source
+
+        try:
+            self._post(deliver)
+        except Exception:
+            # Retire the pending count without executing callbacks on the worker.
+            deliver()
+
+    def _on_ui(self, callback, action):
+        """Rendezvous outside a transaction. A timed-out pending hop is inert."""
+        finished = Event()
+        outcome = []
+        started = False
+
+        def invoke():
+            nonlocal started
+            with self._lock:
+                if self._waiting is not finished:
+                    return False
+                self._waiting = None
+                if current_thread() is not self._ui:
+                    finished.set()
+                    return False
+                self._inside_ui_call = True
+                started = True
+            try:
+                outcome.append(callback(action))
+            except Exception:
+                # A callback can raise *after* writing. Never infer non-delivery.
+                pass
+            finally:
+                self._inside_ui_call = False
+                finished.set()
+            return False
+
+        with self._lock:
+            if self._closed:
+                raise NotSent("Orchestration closed before dispatch")
+            self._waiting = finished
+        try:
+            self._post(invoke)
+            finished.wait(_UI_TIMEOUT)
+        except Exception:
+            pass
+        with self._lock:
+            if self._waiting is finished:
+                self._waiting = None
+            if not started:
+                raise NotSent("UI did not start dispatch")
+        if not outcome:
+            raise DeliveryUncertain("UI dispatch failed or timed out after starting")
+        return outcome[0]
+
+    def dispatch(self, workspace, action, *, authorise, send, done, failed,
+                 capacity=None, connection=None, contract=None, run=None,
+                 preflight=None, validate=None):
+        """Queue immutable intent, recheck current evidence, reserve once and send.
+
+        validate(action) may perform worker-side filesystem checks. The optional
+        UI preflight(action) runs after queueing and before taking the writer lock.
+        authorise(run, action, contract) is a pure worker-safe policy check under
+        the lock. All three require explicit True. After commit, the UI adapter
+        must recheck live authority at send(action) and return True for an attempt
+        or False for proven non-delivery. A local attempt is never a receipt.
+        """
+        def execute(ledger):
+            if type(action) is not Action or not callable(send) or not callable(authorise):
+                raise ValueError("Expected an immutable action, supervisor and adapter")
+            if run is not None and (type(run) is not Run or
+                                    (run.run_id, run.caller) != (action.run_id, action.caller)):
+                raise Conflict("Assignment does not match action")
+            if contract is not None and (
+                    type(contract) is not ObjectiveContract or run is None
+                    or (contract.workspace, contract.objective_id, contract.version)
+                    != (workspace, run.objective_id, run.version)):
+                raise Conflict("Contract does not match assignment")
+            with self._lock:
+                if self._closed:
+                    raise NotSent("Orchestration closed")
+            # A repeated call asks about the earlier attempt. Today's missing
+            # worktree cannot turn yesterday's uncertain send into a refusal.
+            if validate is not None:
+                try:
+                    saved = ledger.status(action.action_id)
+                except KeyError:
+                    saved = None
+                if saved is not None:
+                    if (saved.action != action
+                            or run is not None and ledger.get_run(run.run_id).run != run
+                            or contract is not None and ledger.contract(
+                                contract.objective_id, contract.version) != contract):
+                        raise Conflict("Conflicting dispatch identity")
+                    if saved.state != "queued":
+                        return saved
+                if validate(action) is not True:
+                    raise NotSent("Execution scope changed")
+            if contract is not None:
+                if contract.version == 1:
+                    ledger.register(contract, caller="local-owner")
+                elif ledger.contract(contract.objective_id, contract.version) != contract:
+                    raise Conflict("Unregistered contract revision")
+            if run is not None:
+                ledger.create_run(run)
+            previous = ledger.queue(action)
+            if previous.state != "queued":
+                return previous
+            if preflight is not None:
+                try:
+                    allowed = self._on_ui(preflight, action)
+                except DeliveryUncertain:
+                    raise NotSent("Preflight failed before dispatch") from None
+                if allowed is not True:
+                    raise NotSent("Current supervision withheld dispatch")
+
+            withdrawn = False
+
+            def transport(reserved):
+                nonlocal withdrawn
+                try:
+                    attempted = self._on_ui(send, reserved)
+                except NotSent:
+                    attempted = False
+                if attempted is False:
+                    if reserved.kind == "reply":
+                        withdrawn = True
+                        return WITHDRAW_REPLY
+                    ledger.reject(reserved)
+                    raise NotSent("Transport declined the reserved action")
+                if attempted is not True:
+                    raise DeliveryUncertain("Adapter did not confirm an attempt")
+
+            result = ledger.dispatch(action, authorise=authorise, send=transport,
+                                     capacity=capacity, connection=connection)
+            if withdrawn:
+                raise NotSent("The UI withdrew the reply before transport")
+            return result
+
+        return self.submit(workspace, execute, done=done, failed=failed)
+
+    def reconcile(self, workspace, action, observation=None, *, done, failed):
+        """No observation means lookup only. Never send from this path."""
+        def resolve(ledger):
+            if type(action) is not Action:
+                raise ValueError("Expected exact action")
+            status = ledger.status(action.action_id)
+            if status.action != action:
+                raise Conflict("Mismatched recovery input")
+            if observation is None:
+                return status
+            if type(observation) is not Observation:
+                raise ValueError("Expected an exact observation")
+            if observation.result == "confirmed":
+                return ledger.receipt(action, thread=observation.thread, turn=observation.turn)
+            if observation == Observation("rejected"):
+                return ledger.reject(action)
+            raise ValueError("Unsupported observation")
+
+        return self.submit(workspace, resolve, done=done, failed=failed)
+
+    def register_objective(self, workspace, contract, *, caller, done, failed):
+        return self.submit(workspace, lambda db: db.register(contract, caller=caller),
+                           done=done, failed=failed)
+
+    def amend_objective(self, workspace, contract, *, caller, done, failed):
+        return self.submit(workspace, lambda db: db.amend(contract, caller=caller),
+                           done=done, failed=failed)
+
+    def inspect_objective(self, workspace, objective_id, version=None, *, done, failed):
+        return self.submit(workspace, lambda db: db.contract(objective_id, version),
+                           done=done, failed=failed)
+
+    def usage(self, workspace, objective_id, *, done, failed):
+        return self.submit(workspace, lambda db: db.usage(objective_id), done=done, failed=failed)
+
+    def set_mode(self, workspace, objective_id, version, mode, *, caller, done, failed):
+        return self.submit(workspace, lambda db: db.set_mode(objective_id, version, mode, caller=caller),
+                           done=done, failed=failed)
+
+    def assign(self, workspace, run, *, done, failed):
+        return self.submit(workspace, lambda db: db.create_run(run), done=done, failed=failed)
+
+    def get_run(self, workspace, run_id, *, done, failed):
+        return self.submit(workspace, lambda db: db.get_run(run_id), done=done, failed=failed)
+
+    def list_runs(self, workspace, *, done, failed):
+        return self.submit(workspace, lambda db: db.list_runs(), done=done, failed=failed)
+
+    def changes_since(self, workspace, cursor=0, *, limit=256, done, failed):
+        return self.submit(workspace, lambda db: db.changes_since(cursor, limit=limit),
+                           done=done, failed=failed)
+
+    def status(self, workspace, action_id, *, done, failed):
+        return self.submit(workspace, lambda db: db.status(action_id), done=done, failed=failed)
+
+    def receipt(self, workspace, action, *, thread, turn, done, failed):
+        return self.reconcile(workspace, action, Observation("confirmed", thread, turn),
+                              done=done, failed=failed)
+
+    def reject(self, workspace, action, *, done, failed):
+        return self.reconcile(workspace, action, Observation("rejected"), done=done, failed=failed)
+
+    def finish(self, workspace, run_id, *, thread, turn, outcome, done, failed):
+        return self.submit(workspace, lambda db: db.finish(
+            run_id, thread=thread, turn=turn, outcome=outcome), done=done, failed=failed)
+
+    def reconcile_checkpoint(self, workspace, action, store, *, done, failed):
+        return self.submit(workspace, lambda db: db.reconcile_checkpoint(action, store),
+                           done=done, failed=failed)
+
+    def register_artifact(self, workspace, execution, artifact_id, relative_path, *,
+                          caller, done, failed, expected_sha256=None):
+        def register(ledger):
+            from orchestration_artifacts import register_artifact
+            if type(execution) is not Execution or caller != execution.run.caller:
+                raise Restricted("Artifact requires its producing caller")
+            return register_artifact(ledger, execution, artifact_id, relative_path,
+                                     expected_sha256=expected_sha256)
+
+        return self.submit(workspace, register, done=done, failed=failed)
+
+    def inspect_artifact(self, workspace, execution, artifact_id, *, caller, done, failed):
+        def inspect(ledger):
+            from orchestration_artifacts import inspect_artifact
+            if type(execution) is not Execution or caller != execution.run.caller:
+                raise Restricted("Artifact requires its producing caller")
+            return inspect_artifact(ledger, execution, artifact_id)
+
+        return self.submit(workspace, inspect, done=done, failed=failed)

@@ -575,6 +575,8 @@ class WorkflowPanel(Gtk.Box):
                 return True
             return added
         if self.mutate(change):
+            from desktop_orchestration import observe_checkpoint
+            observe_checkpoint(self.owner,None,key[0],ident,task["id"])
             if model and not recovery and any(c["id"]==entry["id"] for c in self.board["checkpoints"]):
                 model.final_checkpoint=(copy.deepcopy(entry),copy.deepcopy(task),turn["status"])
             self.message("Task checkpoint saved." if not recovery else "Recovered task checkpoint from saved history.")

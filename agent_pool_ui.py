@@ -2,6 +2,7 @@
 from rpc_protocol import ProtocolError,HistoryOverflow
 from session_history import inspect_execution_history, request_turn_page
 import live_events
+import desktop_orchestration as orchestration
 import event_trace
 from execution_evidence import ExecutionEvidence,InterruptResult,complete_activity
 from execution_flow import ExecutionFlow, Phase, Launch, validated_ack, once
@@ -11,11 +12,11 @@ import threading
 import uuid
 from gi.repository import Adw,Gtk,GLib
 from inspector_views import column,row,label,action,scrolled,clear_list,expanded_preview
-from agent_pool_model import (AgentJob,AgentStore,ACTIVE,ROLES,MAX_AGENTS,MAX_ROSTER,new_agent,verify_thread,
+from agent_pool_model import (AgentJob,AgentStore,ACTIVE,ROLES,MAX_ROSTER,new_agent,verify_thread,
                               disconnected_status,restore_failed_delegation)
 from reconciliation import (RECHECK_PAGE_SIZE, inspect_turn_history,
                             terminal_conflict)
-from supervision import Capture, Controls, Workspace, missing_review
+from supervision import Capture, Controls, Workspace, agent_limit, missing_review
 from agent_activity import abbreviated,TurnActivity
 from agent_snapshot import snapshot_workspace,compare_snapshots,format_comparison
 from session_controller import TERMINAL,archived_resume_error,writer_resume_error
@@ -68,6 +69,26 @@ class AgentPool(Gtk.Box):
         self.request_scroll.set_max_content_height(310);self.request_scroll.set_propagate_natural_height(True);self.append(self.request_scroll)
         self.status=label("",True,True);self.append(self.status)
         self.render()
+        if not self.error and getattr(owner,"orchestration",None) is not None:
+            for job in self.jobs.values():self._recover_registry(job)
+
+    def _recover_registry(self,job):
+        """Session creation may have landed before the registry saved its ID."""
+        row=job.data
+        if (row.get("submission")!="not-sent" or row["turn"] or row.get("assignment_turn")
+                or job.active or job.unresolved or row.get("outcome_conflict")):return
+        original=copy.deepcopy(row)
+        def restore(thread):
+            # No prompt was attempted. Allow a fresh Recheck, never a resend.
+            if (self.closed or self.jobs.get(original["id"]) is not job or row!=original
+                    or not thread or row["thread"] not in ("",thread) or thread==self.owner.thread_id
+                    or any(other is not job and other.data["thread"]==thread for other in self.jobs.values())):
+                return
+            row.update(thread=thread,status="unverified",runtime_status="unknown")
+            job.evidence=ExecutionEvidence(thread)
+            job.pending_idle=True
+            self.changed(True)
+        orchestration.recover_registry(self.owner,job,restore)
 
     @property
     def active(self):
@@ -127,9 +148,13 @@ class AgentPool(Gtk.Box):
         return bool(not self.closed and o.workspace_selected and not o.session.busy and not o.pending_steer
                     and not o.git_inspector.operation and not o.integrations.blocking and not o.workflow.blocking)
 
+    @property
+    def capacity(self):
+        return agent_limit(getattr(self.owner, "preferences", {}))
+
     def can_launch(self):
         return self.workspace(primary=not self.free_primary()).allows_launch(
-            connected=self.connected(), capacity=MAX_AGENTS, roster_limit=MAX_ROSTER, error=self.error)
+            connected=self.connected(), capacity=self.capacity, roster_limit=MAX_ROSTER, error=self.error)
 
     def say(self,text):
         self.status.set_text(text);self.owner.set_status(text)
@@ -168,13 +193,20 @@ class AgentPool(Gtk.Box):
     def update_actions(self):
         if self.closed:return
         job=self.selected();active=len(self.active);requests=sum(len(j.requests) for j in self.jobs.values())
-        self.summary.set_text(f"{active}/{MAX_AGENTS} active"+(" · checking" if self.finalizing else ""))
+        self.summary.set_text(f"{active}/{self.capacity} active"+(" · checking" if self.finalizing else ""))
         if hasattr(self.owner,"agent_page"):
             self.owner.agent_page.set_title(f"Agents ({active}{', '+str(requests)+' requests' if requests else ''})" if active or requests else "Agents")
         if hasattr(self.owner,"agents_btn"):
             self.owner.agents_btn.set_visible(bool(active or requests or self.finalizing))
             self.owner.agents_btn.set_label(f"Agents · {active}"+(f" / {requests} requests" if requests else ""))
         self.buttons["add"].set_sensitive(self.can_launch())
+        if len(self.jobs)>=MAX_ROSTER:
+            tip="Agent roster full. Remove an inactive record to free a slot."
+        elif active>=self.capacity:
+            tip="Agent limit reached. Wait for a slot or change Concurrent agents in Settings → General."
+        else:
+            tip="Launch an independent Codex agent"
+        self.buttons["add"].set_tooltip_text(tip)
         self.buttons["open"].set_sensitive(bool(job and job.data["thread"] and job.data["status"]!="not-started" and job.data.get("submission")!="rejected" and not self.blocking and self.free_primary() and self.connected()))
         self.buttons["remove"].set_sensitive(bool(job and not job.active and not job.reconciling and not self.working and job.data["id"] not in self.finalizing))
         archived=bool(job and job.data.get("archived"))
@@ -185,8 +217,10 @@ class AgentPool(Gtk.Box):
         button.set_tooltip_text(tip);accessible(button,tip)
         controls=self.controls(job) if job else None
         self.buttons["recheck"].set_sensitive(bool(job and self.can_recheck(job)))
-        self.buttons["steer"].set_sensitive(bool(controls and controls.can_steer))
-        self.buttons["stop"].set_sensitive(bool(controls and controls.can_stop))
+        stopping=bool(job and getattr(job,"pending_stop",None))
+        self.buttons["steer"].set_sensitive(bool(controls and controls.can_steer and not stopping
+                                                 and not getattr(job,"pending_steer",None)))
+        self.buttons["stop"].set_sensitive(bool(controls and controls.can_stop and not stopping))
         self.activity_btn.set_sensitive(bool(job and job.activity))
         self.output_btn.set_sensitive(bool(job and job.output))
         if job:
@@ -319,14 +353,52 @@ class AgentPool(Gtk.Box):
             current=next((t for t in board["tasks"] if t["id"]==task["id"]),None) if board else None
             if not current or current!=task or current["thread"] or current["status"]=="Done" or any(j.active and j.data["task"]==task["id"] and j.data["origin"]==anchor for j in self.jobs.values()):
                 self.say("Task changed or is already assigned. Review again.");return
+        task=copy.deepcopy(task)
+        options=dict(options)
         data=new_agent(name,role,anchor,tree,mode,approval,task)
         job=AgentJob(data);self.jobs[data["id"]]=job;self.chosen=data["id"]
+        job.launch_tree=tree
+        generation=self.owner.transport_generation
+        policy=(mode,approval)
+        task_id=data["task"]
+
+        def eligible(thread=""):
+            # The provisional row already occupies a slot. Recheck the other
+            # agents against the current limit without counting this job twice.
+            peers=[peer for peer in self.jobs.values() if peer is not job]
+            workspace=Workspace(not self.free_primary(),tuple(peer.authority for peer in peers),
+                                any(peer.reconciling for peer in peers),bool(self.finalizing))
+            if not workspace.allows_launch(connected=self.connected(),capacity=self.capacity,
+                                           roster_limit=MAX_ROSTER,error=self.error):
+                return False
+            if (generation!=self.owner.transport_generation or self.jobs.get(data["id"]) is not job
+                    or self.owner.project is None or str(Path(self.owner.project).resolve())!=anchor
+                    or data["status"]!=("starting" if thread else "creating")
+                    or (data["origin"],data["cwd"],data["head"],data["branch"])!=(anchor,tree.path,tree.head,tree.branch)
+                    or (data["sandbox"],data["approval"])!=policy or data["thread"]!=thread
+                    or data["task"]!=task_id or job.active_hint or job.unresolved
+                    or any(peer.active and peer.data["cwd"]==tree.path for peer in peers)):
+                return False
+            if not task_id:return True
+            board=self.owner.workflow.board
+            row=next((t for t in board["tasks"] if t["id"]==task_id),None) if board else None
+            expected=dict(task,status="In progress",agent=data["id"]) if thread else task
+            return row==expected and not any(peer.active and peer.data["task"]==task_id
+                                             and peer.data["origin"]==anchor for peer in peers)
+
+        def retire_idle():
+            if (data["thread"] and not data["turn"] and not job.active_hint and not job.unresolved
+                    and data["runtime_status"]=="idle" and generation==self.owner.transport_generation
+                    and self.connected()):
+                orchestration.retire_session(self.owner,job,data["thread"])
+
         if not self.save():
             self.jobs.pop(data["id"]);self.changed();return
         self.changed()
         params={"cwd":tree.path,"sandbox":mode,"approvalPolicy":approval,"approvalsReviewer":"user"}
         if options.get("model"):params["model"]=options["model"]
         def failed(kind):
+            if self.jobs.get(data["id"]) is not job or generation!=self.owner.transport_generation:return
             job.data["status"]="not-started";self.changed(True)
             self.say("Agent session could not be created or verified. No prompt submitted.")
         def ready(result):
@@ -334,26 +406,25 @@ class AgentPool(Gtk.Box):
             data.update(thread=ident,status="starting",runtime_status="idle")
             job.evidence=ExecutionEvidence(ident)
             if not self.save():
-                data["status"]="not-started";self.changed();return
+                data["status"]="not-started";retire_idle();self.changed();return
             self.changed()
-            generation=self.owner.transport_generation
             @event_trace.track_action(self.owner,job,"launch")
             def dispatch(baseline):
                 if (self.closed or generation!=self.owner.transport_generation or not self.connected()
                         or data["status"]!="starting"):return False
                 if job.active_hint or self.owner.session.busy:
-                    data["status"]="unverified" if job.active_hint else "not-started";self.changed(True);return False
+                    data["status"]="unverified" if job.active_hint else "not-started";retire_idle();self.changed(True);return False
                 if task:
                     board=self.owner.workflow.board
                     current=next((t for t in board["tasks"] if t["id"]==task["id"]),None) if board else None
                     if current!=task or not self.owner.workflow.mutate(lambda b:next(t for t in b["tasks"] if t["id"]==task["id"]).update(status="In progress",agent=data["id"])):
-                        data["status"]="not-started";self.changed(True);return False
+                        data["status"]="not-started";retire_idle();self.changed(True);return False
                 # Persist the delivery boundary before calling turn/start. A crash after
                 # this write is uncertain, even if the transport never received the prompt.
                 data["submission"]="attempted"
                 if not self.save():
                     data.update(submission="not-sent",status="not-started")
-                    self.restore_launch_task(data);self.changed(True);return False
+                    self.restore_launch_task(data);retire_idle();self.changed(True);return False
                 job.activity=TurnActivity((tree.path,ident),role,observed=True)
                 job.activity.baseline=baseline;job.activity.current=baseline
                 flow=job.flow=ExecutionFlow(Phase.LAUNCH,ident,generation,200)
@@ -392,12 +463,15 @@ class AgentPool(Gtk.Box):
                     if job.data["status"]=="starting":
                         if kind=="rpc" and not job.active_hint and not data["turn"]:
                             data.update(status="failed",submission="rejected")
-                            self.save();self.restore_launch_task(data)
+                            self.save();self.restore_launch_task(data);retire_idle()
                         else:data["status"]="unverified"
                         self.changed(True)
                     self.drain_events(job,False)
                     self.say("Agent start request failed or uncertain. No retry was sent.")
-                self.rpc_request(job,"turn/start",turn_params,*once(current,started,turn_failed))
+                orchestration.rpc(self.owner,job,"turn/start",turn_params,*once(current,started,turn_failed),
+                                  request=lambda *args:self.rpc_request(job,*args),
+                                  current=lambda:current() and eligible(ident),
+                                  policy=policy,task=task_id)
                 return False
             def revalidate():
                 baseline=None
@@ -410,12 +484,14 @@ class AgentPool(Gtk.Box):
                 def checked():
                     if self.closed or generation!=self.owner.transport_generation or data["status"]!="starting":return False
                     if error:
-                        data["status"]="not-started";self.changed(True);self.say("Worktree changed before dispatch: "+error)
+                        data["status"]="not-started";retire_idle();self.changed(True);self.say("Worktree changed before dispatch: "+error)
                     else:dispatch(baseline)
                     return False
                 GLib.idle_add(checked)
             threading.Thread(target=revalidate,daemon=True).start()
-        self.rpc_request(job,"thread/start",params,ready,failed)
+        orchestration.rpc(self.owner,job,"thread/start",params,ready,failed,
+                          request=lambda *args:self.rpc_request(job,*args),current=eligible,
+                          policy=policy,task=task_id)
 
     def rpc_request(self,job,method,params,done,failed):
         if not self.connected():failed("delivery");return
@@ -446,6 +522,15 @@ class AgentPool(Gtk.Box):
                     job.policy_verified=False
                     self.changed(True)
                     return
+                if getattr(job,"pending_idle",False) and not job.reconciling:
+                    # A resumed turn without a launch receipt is a Stop target,
+                    # not proof that the unidentified ledger claim has ended.
+                    job.data.update(status="unverified",observed_terminal={"id":turn["id"],"status":turn["status"]})
+                    job.policy_verified=False
+                    self.changed(True);self.say("Unconfirmed launch · Recheck to confirm the session is idle.")
+                    return
+                if job.execution.verified and not job.data.get("outcome_conflict"):
+                    orchestration.observe_turn(self.owner,job,job.data["thread"],turn["id"],turn["status"])
                 if job.data.get("activity_incomplete") or job.activity.checkpoint_details_pending:
                     job.data["activity_incomplete"]=True
                     # Only lifecycle evidence was verified. An idle worktree
@@ -517,10 +602,14 @@ class AgentPool(Gtk.Box):
                 event_trace.checkpoint(self.owner,job,entry,outcome=turn["status"],
                                        activity=activity,task=d["task"],original=existing)
                 return True
-            if not refresh and any((c["task"],c["thread"],c["turn"])==(entry["task"],entry["thread"],entry["turn"])
-                                   for c in board["checkpoints"]):return True
-            if local:return wf.mutate(change)
-            if change(board):store.save(board);return True
+            saved=not refresh and any((c["task"],c["thread"],c["turn"])==(entry["task"],entry["thread"],entry["turn"])
+                                      for c in board["checkpoints"])
+            if not saved:
+                if local:saved=wf.mutate(change)
+                elif change(board):store.save(board);saved=True
+            if saved and not refresh:
+                orchestration.observe_checkpoint(self.owner,job,d["thread"],turn["id"],d["task"])
+            return saved
         except Exception:self.say("Could not save delegated task checkpoint. Review the agent session.")
         return False
 
@@ -686,39 +775,72 @@ class AgentPool(Gtk.Box):
 
     def can_answer_questions(self,ident):
         job=self.request_job(ident)
-        if not job:return False
+        if not job or getattr(job,"pending_stop",None):return False
         request=job.requests[ident]
         return self.controls(job).can_answer(job.data["thread"],request["turn"],held=request.get("held",False))
 
-    @event_trace.observe("answer", agent=True)
     def answer_questions(self,ident,values,skip=False,*,card=None):
         job=self.request_job(ident)
-        if not job or not self.can_answer_questions(ident):return
-        # RPC IDs may be reused after reconnect, even by another agent.
-        if card is not None and (self.request_widgets.get(ident) is not card or card.job_id!=job.data["id"]):return
-        req=job.requests[ident]
-        if req["method"]!=QUESTION_METHOD:return
-        try:payload={"answers":{}} if skip else question_response(req["questions"],values)
+        answers={} if skip else dict(values)
+        def current():
+            return bool(job and self.can_answer_questions(ident) and self.request_job(ident) is job
+                        and job.requests[ident]["method"]==QUESTION_METHOD
+                        and (card is None or (self.request_widgets.get(ident) is card and card.job_id==job.data["id"]
+                            and (skip or getattr(self.owner,"orchestration",None) is None or card.values()==answers))))
+        kind="skip" if skip else "answer"
+        if not current():
+            # An obsolete callback belongs to its original card's job, even
+            # when another job on a new connection has reused the RPC ID.
+            source=self.jobs.get(card.job_id) if card is not None else job
+            if source:
+                with event_trace.track_action(self.owner,source,kind,selection=ident):
+                    return
+            return
+        try:payload={"answers":{}} if skip else question_response(job.requests[ident]["questions"],answers)
         except ValueError as e:self.say(str(e));return
-        self.respond(job,ident,payload)
+        self.respond(job,ident,payload,kind,current)
 
-    def respond(self,job,ident,payload):
-        if not self.can_answer_questions(ident) or self.request_job(ident) is not job:return
-        scope={"threadId":job.data["thread"],"turnId":job.requests[ident]["turn"]}
-        self.remove_request(job,ident)
-        try:self.owner.resolved_requests.reply_once(self.owner.rpc,ident,scope,payload,user=True)
-        except Exception:job.data["status"]="unverified";self.changed(True);return
-        self.changed()
-
-    @event_trace.observe("decision", agent=True)
     def decide(self,job,ident,decision,reviewed_preview=None,reviewed_token=None):
+        if decision not in ("accept","decline","cancel"):return
         req=job.requests.get(ident)
-        if not req or req["method"] not in REVIEWABLE:return
-        if reviewed_preview is not None and reviewed_preview!=req["preview"]:return
-        if not self.controls(job).allows_decision(
+        def current():
+            if not req or job.requests.get(ident) is not req or req["method"] not in REVIEWABLE:return False
+            if reviewed_preview is not None and reviewed_preview!=req["preview"]:return False
+            return self.controls(job).allows_decision(
                 job.file_previews,req["method"],req["params"],decision,req["preview"],
-                reviewed_token,req["token"],held=req.get("held",False)):return
-        self.respond(job,ident,{"decision":decision})
+                reviewed_token,req["token"],held=req.get("held",False))
+        if not current():
+            with event_trace.track_action(self.owner,job,decision,selection=ident):
+                return
+        self.respond(job,ident,{"decision":decision},decision,current)
+
+    def respond(self,job,ident,payload,kind,permitted):
+        # Retain the card and its exact revision until the final eligibility
+        # check. A resolution, policy change or replacement makes it inert.
+        if getattr(job,"pending_stop",None):return False
+        ledger=self.owner.resolved_requests
+        req=job.requests[ident]
+        review=req.get("token")
+        controls=self.controls(job)
+        scope={"threadId":job.data["thread"],"turnId":req["turn"]}
+        def current():
+            check=self.controls(job)
+            return (not getattr(job,"pending_stop",None)
+                    and self.owner.resolved_requests is ledger and not ledger.matches(ident,scope)
+                    and check.target==controls.target and check.sandbox==controls.sandbox
+                    and check.approval==controls.approval and self.request_job(ident) is job
+                    and job.requests.get(ident) is req and req.get("token") is review and permitted())
+        @event_trace.track_action(self.owner,job,kind,selection=ident)
+        def send():
+            if not current():return False
+            self.remove_request(job,ident)
+            try:sent=ledger.reply_once(self.owner.rpc,ident,scope,payload,user=True)
+            except Exception:
+                job.data["status"]="unverified";self.changed(True)
+                return None
+            self.changed()
+            return sent
+        return orchestration.decision(self.owner,job,ident,kind,current,send)
 
     def remove_request(self,job,ident):
         req=job.requests.pop(ident,None)
@@ -732,7 +854,9 @@ class AgentPool(Gtk.Box):
         for ident in list(job.requests):self.remove_request(job,ident)
 
     def render_requests(self):
-        job=self.selected();key=(job.data["id"],job.data["status"],job.live,job.reconciling,tuple(job.requests)) if job else None
+        job=self.selected()
+        key=(job.data["id"],job.data["status"],job.live,job.reconciling,
+             bool(getattr(job,"pending_stop",None)),tuple(job.requests)) if job else None
         if self.view_request_key==key:
             for ident in (job.requests if job else {}):
                 w=self.request_widgets.get(ident)
@@ -767,22 +891,42 @@ class AgentPool(Gtk.Box):
         target=self.controls(job).target
         entry=Gtk.Entry(placeholder_text="Guidance for this exact turn",max_length=4000,text=job.steer_draft)
         turn=job.data["turn"]
-        @event_trace.track_action(self.owner,job,"steer")
         def apply():
             text=entry.get_text().strip()
             controls=self.controls(job)
-            if not text or not controls.can_steer or controls.target!=target:return
-            job.steer_draft=text;job.steering=True;self.changed()
+            if (not text or not controls.can_steer or controls.target!=target
+                    or getattr(job,"pending_steer",None) or getattr(job,"pending_stop",None)):return
+            policy=(controls.sandbox,controls.approval)
+            marker=job.pending_steer=object()
+            job.steer_draft=text;self.changed()
+
+            def current():
+                check=self.controls(job)
+                return (job.pending_steer is marker and not getattr(job,"pending_stop",None)
+                        and check.can_steer and check.target==target
+                        and (check.sandbox,check.approval)==policy and job.steer_draft==text)
+
+            @event_trace.track_action(self.owner,job,"steer")
+            def request(*args):
+                job.pending_steer=None;job.steering=True;self.changed()
+                return self.rpc_request(job,*args)
+
             def done(result):
                 job.steering=False
                 if result.get("turnId")!=turn and job.active:job.data["status"]="unverified"
                 elif result.get("turnId")==turn:job.steer_draft=""
                 self.changed(True)
+
             def failed(kind):
+                if job.pending_steer is marker:job.pending_steer=None
                 job.steering=False
                 if kind!="rpc" and job.active:job.data["status"]="unverified"
                 self.changed(True);self.say("Steer failed or uncertain. Guidance was not automatically resent.")
-            self.rpc_request(job,"turn/steer",{"threadId":job.data["thread"],"expectedTurnId":turn,"clientUserMessageId":uuid.uuid4().hex,"input":[{"type":"text","text":text,"text_elements":[]}]},done,failed)
+
+            params={"threadId":target[1],"expectedTurnId":turn,"clientUserMessageId":uuid.uuid4().hex,
+                    "input":[{"type":"text","text":text,"text_elements":[]}]}
+            orchestration.rpc(self.owner,job,"turn/steer",params,done,failed,request=request,
+                              current=current,policy=policy,task=job.data["task"])
         self.confirm("Steer "+job.data["name"],"Send guidance to the confirmed running turn only.",apply,"Steer",entry)
 
     def stop_dialog(self,*_):
@@ -790,13 +934,32 @@ class AgentPool(Gtk.Box):
         if not job or not self.controls(job).can_stop:return
         target=self.controls(job).target
         turn=job.data["turn"]
-        @event_trace.track_action(self.owner,job,"stop")
         def stop():
             controls=self.controls(job)
-            if not controls.can_stop or controls.target!=target:return
-            ticket=job.evidence.begin_interrupt(turn,self.owner.transport_generation)
-            job.data["status"]="interrupting";self.changed(True)
+            if not controls.can_stop or controls.target!=target or getattr(job,"pending_stop",None):return
+            marker=job.pending_stop=object()
+            ticket=None
+            self.changed()
+
+            def current():
+                check=self.controls(job)
+                return job.pending_stop is marker and check.can_stop and check.target==target
+
+            @event_trace.track_action(self.owner,job,"stop")
+            def request(*args):
+                nonlocal ticket
+                job.pending_stop=None
+                # Begin buffering completions only at the actual RPC boundary.
+                ticket=job.evidence.begin_interrupt(turn,target[0])
+                job.data["status"]="interrupting";self.changed(True)
+                return self.rpc_request(job,*args)
+
             def settle(accepted):
+                if ticket is None:
+                    if job.pending_stop is marker:
+                        job.pending_stop=None;self.changed()
+                        self.say("Stop withheld. Recheck the exact running turn before trying again.")
+                    return
                 outcome=job.evidence.settle_interrupt(
                     ticket,self.owner.transport_generation,accepted,target=job.data["turn"],
                     unresolved=not job.live or job.unresolved)
@@ -811,8 +974,9 @@ class AgentPool(Gtk.Box):
                 elif job.data["status"]=="interrupting":
                     job.data["status"]="running" if job.policy_verified else "unverified"
                 self.changed(True)
-            self.rpc_request(job,"turn/interrupt",{"threadId":ticket.thread_id,"turnId":turn},
-                             lambda _:settle(True),lambda _:settle(False))
+            orchestration.rpc(self.owner,job,"turn/interrupt",{"threadId":target[1],"turnId":turn},
+                              lambda _:settle(True),lambda _:settle(False),request=request,current=current,
+                              policy=(controls.sandbox,controls.approval),task=job.data["task"])
         self.confirm("Interrupt "+job.data["name"]+"?","Interrupt only this agent's confirmed turn. Other agents continue.",stop,"Interrupt")
 
     def drain_events(self,job,verified,*,terminal=False):
@@ -922,6 +1086,7 @@ class AgentPool(Gtk.Box):
         if job.evidence.interrupt or job.reconciling or job.launch_pending:return
         d=job.data;thread_id=d["thread"];workspace=d["cwd"]
         previously_disputed=d.get("outcome_conflict",False)
+        awaiting=()
         job.writer_blocked=False
         approval_check=job.file_previews.start_check()
         flow=job.flow=ExecutionFlow(Phase.RESUME,thread_id,self.owner.transport_generation,200,
@@ -938,7 +1103,8 @@ class AgentPool(Gtk.Box):
             job.writer_blocked=kind=="writer"
             if job.writer_blocked:d.pop("archived",None)
             if kind=="archived":d["archived"]=True
-            d["status"]=disconnected_status(d,job.active_hint or bool(flow.events)) if kind=="rpc" else "unverified"
+            hint=job.active_hint or bool(flow.events) or getattr(job,"pending_idle",False)
+            d["status"]=disconnected_status(d,hint) if kind=="rpc" else "unverified"
             if d["status"] in ("not-started","failed"):self.restore_launch_task(d)
             # A failed lookup does not settle an outstanding server request.
             # Keep existing question cards and answers disabled on this connection.
@@ -967,7 +1133,7 @@ class AgentPool(Gtk.Box):
                 previous=d.get("observed_terminal")
                 retained={previous["id"]:previous["status"]} if previous else {}
                 return attempt.classify(history,status,job.runtime_epoch,d["turn"],d.get("pending_turns",()),
-                    outcomes=retained,withheld=retained.keys() if previously_disputed else (),
+                    outcomes=retained,withheld=retained.keys() if previously_disputed else (),awaiting=awaiting,
                     overflow=d.get("pending_overflow"),dispute=dispute)
             def commit(state,turn,history):
                 if not attempt.current():return
@@ -992,6 +1158,13 @@ class AgentPool(Gtk.Box):
                         d.pop("activity_incomplete",None)
                         if job.activity and job.activity.turn_id==turn["id"]:
                             job.activity.checkpoint_details_pending=False
+                # The launch we owned may be behind newer work on this
+                # conversation. Only close that run from its own history row.
+                if not d.get("outcome_conflict"):
+                    for row in history.turns:
+                        if (row["id"] in awaiting and row["status"] in TERMINAL
+                                and (state!="terminal" or turn["id"]!=row["id"])):
+                            orchestration.observe_turn(self.owner,job,thread_id,row["id"],row["status"])
                 if state=="active":
                     prior=d["turn"]
                     # New work on an existing thread may have different per-turn
@@ -1017,13 +1190,25 @@ class AgentPool(Gtk.Box):
                 else:
                     d["status"]="idle-unconfirmed";self.clear_requests(job);self.changed(True)
                 self.drain_events(job,True)
+                if status=="idle" and not job.active and not d.get("outcome_conflict"):
+                    job.pending_idle=False
+                    orchestration.observe_idle(self.owner,job,thread_id)
+                elif (state=="active" and job.execution.can_stop and not d.get("outcome_conflict")
+                      and job.execution.turn_id==turn["id"]):
+                    orchestration.observe_turn(self.owner,job,thread_id,turn["id"],"running")
                 self.owner.update_controls()
             inspect_execution_history(thread_id,attempt.scoped(request),attempt.current,
                 classify,commit,retry,error,self.say,limits=self.owner.history_limits)
         def request(*args):
             self.rpc_request(job,*args)
         def check():
-            flow.resume(current,lambda:job.runtime_epoch,request,resumed,failed)
+            def pending(ids):
+                nonlocal awaiting
+                if not current():return
+                awaiting=tuple(ident for ident in (ids or ()) if ident)
+                if ids is not None:job.pending_idle="" in ids
+                flow.resume(current,lambda:job.runtime_epoch,request,resumed,failed)
+            orchestration.lookup_pending(self.owner,thread_id,pending,job=job)
         def restored(result):
             if not current():return
             thread=result.get("thread") or {}
@@ -1092,16 +1277,24 @@ class AgentPool(Gtk.Box):
         for job in self.jobs.values():
             with event_trace.track_action(self.owner,job,"disconnect"):
                 job.checkpoint_read=None
+                job.pending_stop=job.pending_steer=None
                 if job.active:
                     ticket=job.evidence.interrupt
                     job.evidence.interrupt=None
                     if ticket and ticket.completion:job.evidence.remember(ticket.turn_id,ticket.completion["status"])
                     events=job.flow.close() if job.flow else []
-                    job.data["status"]=disconnected_status(job.data,job.active_hint or bool(events))
+                    hint=job.active_hint or bool(events) or getattr(job,"pending_idle",False)
+                    d=job.data
+                    if (not hint and not job.unresolved and d["status"]=="starting" and d["thread"]
+                            and not d["turn"] and d.get("submission")=="not-sent" and d.get("runtime_status")=="idle"):
+                        orchestration.retire_session(self.owner,job,d["thread"])
+                    d["status"]=disconnected_status(d,hint)
                     if job.data["status"] in ("not-started","failed"):self.restore_launch_task(job.data)
                     job.live=False;job.policy_verified=False;job.steering=False;job.reconciling=False;job.launch_pending=False;job.flow=None
                 self.clear_requests(job)
                 job.file_previews.clear()
+            if not job.data["thread"] and job.data.get("submission")=="not-sent":
+                self._recover_registry(job)
         self.changed(True)
 
     def close(self):

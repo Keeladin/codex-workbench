@@ -2,7 +2,9 @@
 
 Adopted 18 December 2026 · [Project library](README.md#project-library)
 
-Workbench is a human-supervised engineering environment. An operator should be able to tell which agent is working, what it was authorised to do, what changed and which evidence supports the next decision. Chat and Agents must give the same answer for the same evidence.
+The owner delegates an objective, sets the boundaries and reviews an independently verified deliverable. Workbench coordinates focused assignments, tests, corrections and packaging. The owner can inspect or stop work at any time. Chat and Agents must give the same answer for the same evidence.
+
+The [orchestration design and contract template](ORCHESTRATION.md) define the Phase 4 foundation and the acceptance exercises for later phases.
 
 ## Sequence and acceptance
 
@@ -14,19 +16,46 @@ Phase numbers describe engineering dependencies. Each phase needs evidence befor
 | 2.3 | File revision integrity and preview retention | Stale verification cannot replace a newer patch. Completed operations release their preview slots. |
 | 2.4 | Operation lifecycle finality | An exact completed operation stays closed through failed Rechecks and late replay. Unverifiable commands show why approval is disabled. |
 | 3 | Unified live event processing and recorded event replay | Chat and Agents use one event pipeline. Replaying a sanitised trace reproduces each intermediate permission, lock and intended action against independent expectations, with no external effects. |
-| 4 | Persistent execution and decision ledger | After a restart, Workbench distinguishes queued, dispatched, uncertain and confirmed actions. It reconciles uncertain delivery before any retry and prevents duplicate replies and checkpoints. |
-| 5 | Structured agent assignments and verified handovers | An assignment records the role, scope, worktree, starting revision, permissions and acceptance checks. A handover ties commands, changed files, test outcomes and outstanding work to the exact turn and final workspace snapshot. |
-| 6 | Project knowledge library | A search returns an approved decision, its rationale, supporting tests and applicable revisions. Superseded advice points to its replacement. Private review evidence stays private. |
-| 7 | Director in observation and advisory mode | The Director identifies stalled or overlapping work, cites evidence and proposes a correction, assignment or handover. It has no execution privileges. |
-| 8 | Director learning and controlled coordination | The owner can inspect, edit and revoke learned guidance. Only explicitly delegated transitions can run within their original scope. A policy change or uncertain execution pauses coordination. |
-| 9 | Multi-provider agent integration | Each provider declares its capabilities and maps its events into the common supervision model. Unsupported operations remain disabled. Adapters pass the same safety tests. |
-| 10 | Distributed execution through Gateway | Each action is bound to an authorised device, workspace and execution. A disconnect or duplicate delivery cannot cause a second dispatch or transfer authority to a different device. |
+| 4 | Objective contracts, internal Orchestration API and persistent execution ledger | UI and API decisions agree. Restart preserves scope, authority, outstanding work and budgets. Repeated failed approaches and recursive delegation stop within the contract. |
+| 5 | Scheduled assignments, automated workflows and verified handovers | A predefined implementation, test, independent review, correction and packaging workflow finishes across a restart without manual handoffs. Work stays within the configured capacity and worktree boundaries. |
+| 6 | Project knowledge library | Each worker receives relevant approved decisions, previous failed approaches, supporting tests and applicable revisions. Superseded advice points to its replacement. Private evidence stays private. |
+| 7 | Director in observation and advisory mode | With read-only API access the Director identifies stalled, repetitive or overlapping work, cites evidence and proposes bounded assignments. It has no execution privileges. |
+| 8 | Director learning and controlled coordination | The Director plans and reassigns work within the original delegation. The owner can inspect, edit and revoke learned guidance. A policy change or uncertain execution pauses affected work. |
+| 8.1 | Autonomous artifact delivery | From a fresh objective, recover from a defect, restart and packaging failure. Deliver the independently verified artifact and evidence with zero routine owner interventions. |
+| 9 | Multi-provider agent integration | Providers declare capabilities, map events into common supervision and share objective budgets. Unsupported operations stay disabled. Adapters pass the same safety tests. |
+| 10 | Distributed execution through Gateway | Bind work to an authorised device, workspace and execution. Reconcile a disconnect without duplicate dispatch, a fresh budget or transfer of authority. |
+
+## Phase 4 milestones
+
+1. **4.1 — Contract and ledger.** Pin the original objective, deliverables, exclusions, acceptance checks, authority and resource limits. Persist authorised intent and observed effects. Reconcile uncertain dispatch before retry. Prevent duplicate replies and checkpoints.
+2. **4.2 — Internal Orchestration API.** Route Chat and Agents through the same versioned commands for assignments, execution, evidence and artifacts. Recheck supervision policy and reserve capacity at dispatch. Start in process.
+3. **4.3 — Cycle prevention and acceptance.** Compare UI and API effects. Test dependency cycles, repeated failed remedies, replacements, budget exhaustion and restart. Preserve useful evidence when escalation is necessary.
+
+The owner sets the concurrent agent limit. Four is the compatibility default inherited from v0.6.0. The 100-record roster, available worktrees and objective budgets are separate constraints. Lower limits govern new launches and leave active work under supervision. Phase 5 queues eligible assignments beyond available slots.
 
 ## Current decision
 
+On 18 December 2026 the owner accepted **Phase 4.1** at `1e32bc0fb04598dd030a07b81d576176a1de10a0` on `architecture/ledger` as the engineering baseline for Phase 4.2. Independent review closed D29, D30 and D31 with zero recorded blockers. The [ledger acceptance record](ORCHESTRATION.md#phase-41-acceptance) preserves the evidence and limitations.
+
+The owner authorised **Phase 4.2 — Internal Orchestration API** on a separate `architecture/orchestration` branch from that baseline. Follow the [integration checks](ORCHESTRATION.md#phase-42-integration) in order.
+
+1. **4.2.1** — Introduce a versioned in-process API and move ledger access onto a worker.
+2. **4.2.2** — Use the same commands for Chat and Agents. Begin with launch and exact Stop, then cover steering and replies.
+3. **4.2.3** — Verify reconciliation, restart recovery and desktop responsiveness with both callers.
+
+Linux v1.1.0 remains the release reference. D20 and D21 stay deferred to Linux maintenance. Merge, publication and distribution require separate owner decisions.
+
+### Phase 3 acceptance
+
+On 18 December 2026 the owner accepted **Phase 3** at `e9816ae062bb9413a994e21756e99b3207f70b57` on `architecture/events`. Independent Linux review passed all 544 launch cases and 96 recovered completions. Replay covered 16,260 frames with no drops. D20 and D21 remain deferred to Linux maintenance.
+
+This commit is the engineering baseline for Phase 4, which covers persistent execution and decision recovery. Linux v1.1.0 remains the release reference. Merge and distribution require separate owner decisions.
+
+### Reference build and original Phase 3 brief
+
 On 18 December 2026 the owner accepted [Linux v1.1.0](RECOVERY_GUARANTEES.md#accepted-linux-reference) at `190521e` as the reference build. Phases 2.2–2.4 are complete. The supervision branch joined `main` in `a4ce98a`. The release tag and its three artifacts remain the reference for comparisons. Rebuilding from a later checkout includes subsequent project library changes.
 
-Phase 3 is in development on the separate `architecture/events` branch. The [event replay guide](EVENT_REPLAY.md) describes the workflow and limits. Unify live delivery for Chat and Agents and make sanitised event traces replayable offline. Verify intermediate locks, authority, checkpoint eligibility and intended actions against independent expectations. Keep persistent action recovery in Phase 4. Windows remains on hold pending a separate owner decision.
+The owner authorised Phase 3 on the separate `architecture/events` branch. Unify live delivery for Chat and Agents and make sanitised event traces replayable offline. Verify intermediate locks, authority, checkpoint eligibility and intended actions against independent expectations. Keep persistent action recovery in Phase 4. Windows remains on hold pending a separate owner decision.
 
 The [findings register](FINDINGS_REGISTER.md) tracks D20 and D21 for maintenance. Use the [release criteria](RELEASE_ACCEPTANCE.md#release-decision) for subsequent candidates.
 

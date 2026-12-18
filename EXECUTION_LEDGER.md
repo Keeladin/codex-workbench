@@ -1,6 +1,6 @@
 # Phase 4.1 · Objective contracts and execution records
 
-Phase 3 at `e9816ae` is the accepted engineering baseline. Linux v1.1.0 remains the release reference. This branch adds an internal Python interface and isolated tests. The desktop still uses the accepted launch and decision paths. Phase 4.2 connects Chat and Agents to the interface. No service, network endpoint, memory index or migration runs at startup.
+Phase 3 at `e9816ae` is the accepted engineering baseline. Linux v1.1.0 remains the release reference. The owner accepted the Phase 4.1 ledger at `1e32bc0`. [Phase 4.2](INTERNAL_API.md) connects both desktop callers through an asynchronous worker. The interface remains local to the application. See the [project library](ORCHESTRATION.md) for the acceptance record and contract template.
 
 ## Trust boundary
 
@@ -59,7 +59,7 @@ For repeated reads only, each store may retain a SHA-256 digest of a successfull
 Run the focused suites with system Python from the source tree.
 
 ```sh
-/usr/bin/python3 -B -m unittest -v test_objective_contract test_execution_ledger test_ledger_storage test_ledger_crash test_ledger_lifetime test_ledger_integrity test_ledger_admission
+/usr/bin/python3 -B -m unittest -v test_objective_contract test_execution_ledger test_ledger_storage test_ledger_crash test_ledger_lifetime test_ledger_integrity test_ledger_admission test_ledger_idle
 ```
 
 The crash suite ends disposable child processes abruptly and reads an independent transport witness or the real task store. Repeat with two processes claiming one action and two competing for the final slot. Run the comparisons in the [acceptance checklist](RELEASE_ACCEPTANCE.md) separately. Passing these tests establishes the storage and adapter contract. UI equivalence, provider limits and cross-project admission belong to Phase 4.2. Dependency cycles, correction and retry accounting and repeated remedies belong to Phase 4.3.

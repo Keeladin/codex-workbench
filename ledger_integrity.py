@@ -18,6 +18,16 @@ def _check(valid):
         raise InconsistentLedger("Inconsistent execution records. Preserve the ledger and reconcile before continuing.")
 
 
+def permits_release(phase, thread, event):
+    """Use the same occupancy transitions for live and historical evidence."""
+    if event == "idle-unattributed":
+        return bool(thread) and phase in ("starting", "ready", "running")
+    if event == "abandoned-unbound":
+        # Only create_session can reserve a start without a thread.
+        return not thread and phase == "starting"
+    return (event in FINAL and phase == "running") or (event == "retired" and phase == "ready")
+
+
 def can_supersede(old, new):
     """Permit only a safer decision, on the very same still-unsent request."""
     if old.kind != "reply" or new.kind != "reply":
@@ -31,9 +41,9 @@ def can_supersede(old, new):
 
 
 _TRANSITIONS = {
-    None: ("queued",),
-    "queued": ("reserved", "superseded"),
-    "reserved": ("dispatched", "uncertain", "confirmed", "rejected"),
+    None: ("queued", "observed"),
+    "queued": ("reserved", "superseded", "observed"),
+    "reserved": ("dispatched", "uncertain", "confirmed", "rejected", "withdrawn"),
     "dispatched": ("confirmed", "rejected"),
     "uncertain": ("confirmed", "rejected"),
 }
@@ -138,7 +148,7 @@ def _verify(db, action_type):
                 phases[rid] = ("created", "", "")
             else:
                 phase, thread, turn = phases[rid]
-                _check((event in FINAL and phase == "running") or (event == "retired" and phase == "ready"))
+                _check(permits_release(phase, thread, event))
                 admission.release(rid)
                 phases[rid] = (event, thread, turn)
             continue
@@ -146,8 +156,14 @@ def _verify(db, action_type):
         action, row = actions[aid]
         _check(action.run_id == rid and event in _TRANSITIONS.get(states.get(aid), ()))
         key = row["effect"]
-        if event in ("queued", "reserved"):
+        if event in ("queued", "reserved", "observed"):
             require_target(action, *phases[rid], run["task"])
+        if event == "observed":
+            _check(action.kind == "checkpoint" and row["capacity"] is None
+                   and (row["thread"], row["turn"]) == (action.thread, action.turn))
+            if aid not in states:
+                _check(aid == "observed-" + rid and key not in claims)
+                claims[key] = aid
         if event == "queued":
             admission.require_current(contract, change["observed"], action.kind)
             _check(key not in claims)
@@ -156,9 +172,10 @@ def _verify(db, action_type):
                 stop_inputs.add((rid, action.input_ref))
             claims[key] = aid
         _check(claims[key] == aid)
-        if event == "superseded":
+        if event in ("superseded", "withdrawn"):
             _check(action.kind == "reply")
-            replacement = action
+            if event == "superseded":
+                replacement = action
             del claims[key]
         if event == "rejected" and action.kind == "stop":
             del claims[key]
@@ -184,7 +201,7 @@ def _verify(db, action_type):
     for rid, run in runs.items():
         _check((run["phase"], run["thread"], run["turn"]) == phases[rid])
     for aid, (action, row) in actions.items():
-        state = states[aid]
+        state = {"withdrawn": "superseded", "observed": "confirmed"}.get(states[aid], states[aid])
         held = state not in ("queued", "superseded")
         _check(row["state"] == state and row["units"] == (action.units if held else 0))
         if state not in ("confirmed", "rejected"):

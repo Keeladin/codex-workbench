@@ -24,7 +24,7 @@ def _case(project, mode, case):
     if mode == "retry":
         data.update(status="interrupted", runtime_status="idle", activity_incomplete=True)
     task["agent"] = data["id"]
-    owner = Mock(ready=True, workspace_selected=True, pending_steer=None, transport_generation=1,
+    owner = Mock(orchestration=None, preferences={}, ready=True, workspace_selected=True, pending_steer=None, transport_generation=1,
                  history_limits=getattr(session_history, "HistoryLimits", lambda: None)(), resolved_requests=ResolvedRequests())
     owner.session.busy = owner.git_inspector.operation = False
     owner.integrations.blocking = owner.workflow.blocking = False

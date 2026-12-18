@@ -16,13 +16,12 @@ if __name__ == "__main__" and sys.argv[1:] in (["--compare-approvals"], ["--comp
     source = Path(__file__).resolve().parent
     sys.path[:0] = [str(source), str(source / "packaging")]
 
-from agent_pool_model import AgentJob, MAX_AGENTS, MAX_ROSTER
+from agent_pool_model import AgentJob, MAX_ROSTER
 from execution_evidence import RequestLedger
 from permission_policy import COMMAND_APPROVAL, FILE_APPROVAL, FilePreviews
-from replay_policy import (facts, decide, check_decision, request_allowed,
-                           _CAPACITY, _ROSTER)
+from replay_policy import (facts, decide, check_decision, request_allowed, _ROSTER)
 from session_controller import SessionController
-from supervision import Controls
+from supervision import Controls, DEFAULT_AGENT_LIMIT
 
 
 THREAD, TURN = "secret-thread", "secret-turn"
@@ -96,11 +95,11 @@ class Fixture:
 
 class ReplayPolicy(unittest.TestCase):
     def test_offline_boundary_and_roster_limits(self):
-        self.assertEqual((_CAPACITY, _ROSTER), (MAX_AGENTS, MAX_ROSTER))
+        self.assertEqual(_ROSTER, MAX_ROSTER)
         code = """import sys
 sys.path.insert(0, sys.argv[1])
 import replay_policy
-assert not {'gi','agent_pool_ui','backend','workbench','private_state','workflow_ui'} & sys.modules.keys()
+assert not {'gi','agent_pool_ui','backend','workbench','private_state','preferences_model','workflow_ui'} & sys.modules.keys()
 """
         subprocess.run([sys.executable, "-IB", "-c", code, str(Path(__file__).resolve().parent)],
                        check=True, timeout=10)
@@ -170,7 +169,7 @@ assert not {'gi','agent_pool_ui','backend','workbench','private_state','workflow
     def test_busy_and_parallel_launch_are_distinct(self):
         f = Fixture(True)
         self.assertTrue(f.outcome()["can_launch"] and f.outcome()["busy"])
-        for n in range(MAX_AGENTS - 1):
+        for n in range(DEFAULT_AGENT_LIMIT - 1):
             peer = f.add("peer" + str(n))
         self.assertFalse(f.outcome()["can_launch"])
         peer.data["status"] = "completed"
@@ -181,6 +180,34 @@ assert not {'gi','agent_pool_ui','backend','workbench','private_state','workflow
         chat.session.select(None)
         chat.git_inspector.operation = True
         self.assertFalse(chat.outcome()["busy"] or chat.outcome()["can_launch"])
+
+    def test_concurrency_changes_are_local_to_each_snapshot(self):
+        import event_trace
+        from event_replay import replay
+
+        for agent in (False, True):
+            f = Fixture(agent)
+            if not agent:
+                f.session.select(None)
+            for n in range(4 - len(f.agents.jobs)):
+                f.add("peer" + str(n))
+            f.preferences = {"agent_limit": 5}
+            t = event_trace.start(f)
+            with event_trace.track_action(f, f.job, "notification"):
+                f.preferences["agent_limit"] = 1
+            with event_trace.track_action(f, f.job, "notification"):
+                f.preferences["agent_limit"] = 100
+            f.preferences.clear()
+            doc = t.snapshot()
+            self.assertEqual(doc["format"], "workbench-events-v4")
+            self.assertEqual([frame[side]["workspace"]["capacity"] for frame in doc["frames"]
+                              for side in ("before", "after")], [5, 1, 1, 100])
+            first, second = replay(doc)
+            self.assertTrue(first["before"]["can_launch"])
+            self.assertFalse(first["after"]["can_launch"])
+            self.assertEqual(first["after"], second["before"])
+            self.assertEqual(first["before"], second["after"])
+            self.assertEqual(first["before"], dict(first["after"], can_launch=True))
 
     def test_privacy_and_decision_gates(self):
         for agent, method in product((False, True), (COMMAND_APPROVAL, FILE_APPROVAL)):

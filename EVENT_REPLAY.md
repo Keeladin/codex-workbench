@@ -1,12 +1,14 @@
 # Supervision event replay
 
-Phase 3 development · Linux reference v1.1.0 at `190521e`
+Configurable agent capacity · Linux reference v1.1.0 at `190521e`
 
 Use a short trace to answer a specific question. For example, did a delayed completion release the workspace, which execution could Stop target, and did a stale approval button cause a reply?
 
 ## Recording compatibility
 
-Phases 3.2 and 3.3 use `workbench-events-v3`. Phase 3.3 can check the original v3 recordings directly. Earlier development traces lack independent request selections, one-shot reservations and task associations at entry. Capture the scenario again with the updated build. The verifier rejects earlier traces, even if their visible decisions match.
+New recordings use `workbench-events-v4`. Each Chat and Agents observation records the configured concurrent agent limit in `workspace.capacity` before and after the event. Replay uses that integer (1–100) even if the owner later changes the setting. Lowering the limit can leave more agents active than the new limit. Launch remains unavailable until occupancy falls below it.
+
+The verifier also reads original Phase 3.2 and 3.3 `workbench-events-v3` traces using their fixed limit of four. A missing limit in v4 or a supplied limit in v3 invalidates the recording. Versions 1 and 2 lack decision evidence and require a new capture.
 
 ## Record a private trace
 

@@ -169,13 +169,27 @@ def _intent(effect, frame, surface, prior, replied):
         raise ValueError("Invalid intent")
 
 
+_V3 = "workbench-events-v3"
+
+
+def _projection(data, version):
+    if version == _V3:
+        # v3 always admitted up to four agents. Upgrade a copy only, leaving
+        # the trace intact and rejecting mixed schemas even within one frame.
+        require(type(data) is dict and type(data.get("workspace")) is dict)
+        require("capacity" not in data["workspace"])
+        data = dict(data, workspace=dict(data["workspace"], capacity=4))
+    return decide(data)
+
+
 _NO_ORACLE = object()
 
 
 def replay(record, expected=_NO_ORACLE):
     """Return observations only. An independent oracle must cover every step."""
     fields(record, "format dropped frames")
-    require(record["format"] == FORMAT and type(record["dropped"]) is int and record["dropped"] == 0)
+    version = record["format"]
+    require(version in (_V3, FORMAT) and type(record["dropped"]) is int and record["dropped"] == 0)
     frames = record["frames"]
     require(type(frames) is list and 1 <= len(frames) <= MAX_FRAMES)
     if expected is not _NO_ORACLE:
@@ -189,8 +203,8 @@ def replay(record, expected=_NO_ORACLE):
         require(type(frame["seq"]) is int and frame["seq"] == seq and type(frame["replayed"]) is bool)
         require(type(frame["event"]) is str and frame["event"] in EVENTS)
         require(type(frame["intents"]) is list and len(frame["intents"]) <= MAX_INTENTS)
-        before = decide(frame["before"])
-        after = decide(frame["after"])
+        before = _projection(frame["before"], version)
+        after = _projection(frame["after"], version)
         surface = frame["before"]["surface"]
         require(frame["after"]["surface"] == surface)
         if after != check_decision(frame["decision"]):
@@ -251,7 +265,7 @@ def main(args=None):
         print(str(exc), file=sys.stderr)
         return 1
     except (ValueError, TypeError, KeyError, OSError, RecursionError, OverflowError):
-        print("Invalid, incomplete or unreadable input. Use a v3 trace and a complete expectations array if supplied.", file=sys.stderr)
+        print("Invalid, incomplete or unreadable input. Use a v3 or v4 trace and a complete expectations array if supplied.", file=sys.stderr)
         return 2
     return 0
 

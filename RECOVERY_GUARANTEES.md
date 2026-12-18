@@ -417,3 +417,19 @@ The text report groups results by rule. The optional `--json` report includes th
 | Conflicting evidence, missing ownership and later independent work cannot generate handovers after restart. | [Workflow](test_workflow.py) checks `test_disputed_capture_stays_retired_in_fresh_process` and `test_newer_work_during_shutdown_retires_only_pending_checkpoint`. |
 | Follow cursors to pending turns. Reject repeated cursors, conflicting pages and expired checks. Preserve the transport and memory limits. | [Offline](test_agents_worktrees.py) checks `test_paginated_recheck_boundary_and_bounded_history`. [CLI](test_app_server_lifecycle.py) checks `adaptive CLI history` over 2,288 messages and 27 MB. [GTK](smoke_ui.py) checks `isolated lifecycle deadline`. |
 | Restore archived agents only after explicit confirmation of the same record. Keep drafts and task links scoped to their workspace. | [GTK](smoke_ui.py) checks `archived agent exact restore` and `draft menu`. |
+
+### Phase 4.2 desktop recovery
+
+Independent review closed D31 at `1e32bc0`. All 32 inconsistent histories were rejected without an authorisation callback, transport attempt or database change. The owner accepted this Phase 4.1 baseline. Keep the earlier negative cases and matched controls on all three distribution formats.
+
+| Boundary | Required guarantee |
+| --- | --- |
+| Session creation and lost launch | Keep live client ownership, fence a replaced transport and never automatically repeat a prompt. |
+| Uncertain or conflicting evidence | Check the exact pre-probe claim before releasing capacity. Unattributed idle produces no completion or task receipt. |
+| Reused turn ID | Withhold ownership until the durable receipt and current execution agree. |
+| Decision changed while waiting | Revalidate at the final send. A proven unsent decision can yield to refusal. Uncertain delivery remains reserved. |
+| Saved handover | Verify the original task, workspace and stored entry before recording a receipt. |
+
+Run the [internal API checks](INTERNAL_API.md#engineering-checks) alongside the fixed comparisons. Inspect intermediate controls and effects on both desktop surfaces.
+
+Two developer controls protect the desktop integration. First, reopen without loading the older turn page, inject an already used turn ID as a launch reply and compare it with a fresh ID. A premature callback used to expose success before the ledger rejected the duplicate. Both supervisors now wait for the durable receipt (`test_orchestration_receipts.py`). Second, close between queueing Stop and reserving transport. A fresh click used to collide with the queued intent. Preserve that identical unsent intent across restart, require another explicit click and leave an already reserved Stop alone (`test_orchestration_recovery.py`). These checks extend the D29 safeguards.

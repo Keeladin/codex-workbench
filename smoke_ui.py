@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
+from unittest import mock
 import workbench as w
 from gi.repository import Adw,Gtk,Gio,GLib,Gdk
 
@@ -31,7 +32,9 @@ def main():
         assert app.register(None)
         css=Gtk.CssProvider();css.load_from_data(w.CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-        win=w.Workbench(app)
+        # The protocol fixtures below assert immediate effects from a synchronous
+        # mock transport. The orchestration tests exercise the worker separately.
+        win=w.Workbench(app,enable_orchestration=False)
         notifications=[];withdrawn=[]
         win.native_notify=lambda *args:notifications.append(args)
         win.clear_notice=lambda ident:withdrawn.append(ident)
@@ -2579,6 +2582,37 @@ def main():
             notification("turn/started",{"threadId":b.data["thread"],"turn":{"id":"agent-turn-b","status":"inProgress"}})
             pool_result("turn/start",{"turn":{"id":"agent-turn-b","status":"inProgress"}})
             assert len(pool.active)==2 and pool.store.load()["agents"][0]["thread"]=="agent-thread-a"
+            # A lower limit applies to the next dispatch, including a stale dialog.
+            select_agent(b)
+            assert win.change_preferences({"agent_limit":1})
+            assert len(pool.active)==2 and pool.summary.get_text()=="2/1 active"
+            assert pool.buttons["stop"].get_sensitive() and not pool.buttons["add"].get_sensitive()
+            sent=len(rpc.calls)
+            pool.launch(str(project),primary,"Stale","Reviewer","read-only","never",None,"Inspect",{})
+            assert len(rpc.calls)==sent and len(pool.jobs)==2
+            # Simulate two other occupied worktrees. Raising the limit must enable
+            # a fifth admission without changing existing execution identities.
+            from agent_pool_model import AgentJob
+            for n in ("c","d"):
+                extra=AgentJob(dict(b.data,id=n,thread="thread-"+n,cwd=str(root/n),
+                                    turn="turn-"+n,assignment_turn="turn-"+n))
+                extra.live=extra.policy_verified=True
+                pool.jobs[n]=extra
+            assert win.change_preferences({"agent_limit":4})
+            assert pool.summary.get_text()=="4/4 active" and not pool.buttons["add"].get_sensitive()
+            assert win.change_preferences({"agent_limit":5})
+            assert pool.summary.get_text()=="4/5 active" and pool.buttons["add"].get_sensitive()
+            pool.launch(str(project),tree_b,"Busy","Reviewer","read-only","never",None,"Inspect",{})
+            assert len(rpc.calls)==sent and len(pool.jobs)==4
+            with mock.patch.object(pool,"save",return_value=True), mock.patch.object(pool,"rpc_request") as dispatch:
+                pool.launch(str(project),primary,"Fifth","Reviewer","read-only","never",None,"Inspect",{})
+                assert dispatch.call_count==1 and dispatch.call_args.args[1]=="thread/start"
+                assert len(pool.active)==5 and not pool.buttons["add"].get_sensitive()
+                del pool.jobs[pool.chosen]
+            del pool.jobs["c"],pool.jobs["d"]
+            assert win.change_preferences({"agent_limit":4})
+            select_agent(b)
+            print("PASS live concurrency limit, stale launch refusal, fifth slot and worktree exclusion",flush=True)
             notification("turn/plan/updated",{"threadId":a.data["thread"],"turnId":"agent-turn-a","plan":[{"step":"Fixture plan","status":"inProgress"}]})
             notification("thread/tokenUsage/updated",{"threadId":b.data["thread"],"turnId":"agent-turn-b","tokenUsage":{"total":{"totalTokens":42}}})
             notification("item/agentMessage/delta",{"threadId":b.data["thread"],"turnId":"agent-turn-b","itemId":"msg","delta":"Reviewer fixture"})
@@ -3361,6 +3395,13 @@ def main():
         settings.theme.set_selected(2)
         assert win.preferences["theme"]=="dark" and Adw.StyleManager.get_default().get_dark()
         settings.theme.set_selected(1);assert not Adw.StyleManager.get_default().get_dark()
+        assert settings.agent_limit.get_value_as_int()==4
+        settings.agent_limit.set_value(8)
+        assert win.preferences["agent_limit"]==8 and win.agents.capacity==8
+        with mock.patch.object(win.preferences_store,"save",side_effect=OSError("fixture")):
+            settings.agent_limit.set_value(9)
+            assert settings.agent_limit.get_value_as_int()==win.agents.capacity==8
+        win.preferences_error=""
         settings.auto_connect.set_active(False)
         settings.scrollback.set_selected(2)
         assert win.terminal_panel.term.get_scrollback_lines()==10000
@@ -3476,7 +3517,6 @@ def main():
         assert str(saved) not in settings.report_text()
         settings.trace_toggle.emit("clicked")
         assert event_trace.current(win).recording and event_trace.current(win).count==1
-        from unittest import mock
         with mock.patch.object(event_trace,"MAX_FRAMES",1):
             notification("thread/status/changed",{"status":{"type":"idle"}})
         settings.update_live()
@@ -3491,8 +3531,9 @@ def main():
         assert win.preferences_store.path.stat().st_mode & 0o777 == 0o600
         print("PASS native Settings controls, draft-safe model defaults, theme, scrollback, shortcuts, read-only checks and sanitized support report",flush=True)
         win.quit_client();win.destroy()
-        restored=w.Workbench(app)
+        restored=w.Workbench(app,enable_orchestration=False)
         assert event_trace.current(restored) is None
+        assert restored.preferences["agent_limit"]==restored.agents.capacity==8
         assert restored.preferences["theme"]=="light" and restored.preferences["auto_connect"] is False
         assert restored.preferences["effort_id"]=="high" and restored.terminal_panel.term.get_scrollback_lines()==10000
         assert restored.preferences["text_scale"]==130 and restored.preferences["terminal_scale"]==150 and restored.preferences["strong_focus"]

@@ -9,14 +9,12 @@ from reconciliation import (new_runtime_activity, RECHECK_PAGE_SIZE, RECHECK_MAX
 from session_history import inspect_execution_history
 from agent_activity import TurnActivity
 from permission_policy import FilePreviews
-from supervision import ExecutionState
+from supervision import ExecutionState, MAX_ROSTER
 from execution_evidence import ExecutionEvidence, TERMINAL
 from execution_flow import Phase
 
 ROLES=("Planner","Implementer","Reviewer","Tester","Custom")
 ACTIVE={"creating","starting","running","interrupting","unverified"}
-MAX_AGENTS=4
-MAX_ROSTER=100
 RUNTIME_STATES={"unknown","active","idle","systemError"}
 
 

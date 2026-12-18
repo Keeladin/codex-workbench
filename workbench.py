@@ -38,6 +38,7 @@ import uuid
 from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
 from rpc_protocol import ProtocolError,HistoryOverflow
 import live_events
+import desktop_orchestration as orchestration
 import event_trace
 from execution_evidence import InterruptResult,RequestLedger,ResolvedRequests,validated_page,unresolved_events,complete_activity
 from private_state import read_json, write_json, private_directory
@@ -52,7 +53,7 @@ from agent_pool_ui import AgentPool
 from supervision import Controls, missing_review
 from execution_flow import (ExecutionFlow, Phase, Launch, INTEGRATIONS, event_turn, validated_ack, once)
 from reconciliation import inspect_turn_history
-from workflow_model import report_text
+from workflow_model import active_task, report_text
 from integrations_model import INTEGRATION_METHODS,MAX_SELECTED_SKILLS
 from agent_activity import TurnActivity
 from agent_inspector import AgentInspector
@@ -159,7 +160,7 @@ def safe_project(p):
     return p.is_dir() and not p.name.startswith(".")
 
 class Workbench(Adw.ApplicationWindow):
-    def __init__(self, app):
+    def __init__(self, app, *, enable_orchestration=True):
         super().__init__(application=app, title="Codex Workbench")
         self.preferences_store=PreferencesStore(PREFERENCES_STATE)
         self.preferences_error=""
@@ -194,6 +195,9 @@ class Workbench(Adw.ApplicationWindow):
         self.questions={};self.notifications_enabled=True;self.attention_signature=None
         self.transport_generation = 0
         self.closing = False
+        self._queued_steer = self._queued_stop = None
+        self.orchestration = (orchestration.DesktopOrchestration(STATE.parent, GLib.idle_add, self.set_status)
+                              if enable_orchestration else None)
         self.stream_segments = {}
         self.stream_entries = {}
         self.history = HistoryPager()
@@ -1104,9 +1108,9 @@ class Workbench(Adw.ApplicationWindow):
         self.prompt_placeholder.set_text("Steer the running agent…" if steering else "Agents active · draft retained" if getattr(self,"agents",None) and self.agents.blocking else "Ask Codex…")
         self.attach_btn.set_sensitive(self.can_edit_attachments())
         self.attachment_bar.set_sensitive(self.can_edit_attachments())
-        self.approval_rows.set_sensitive(controls.interactive)
+        self.approval_rows.set_sensitive(controls.interactive and not getattr(self,"_queued_stop",None))
         for record in self.questions.values():record["card"].changed()
-        self.stop_btn.set_sensitive(controls.can_stop)
+        self.stop_btn.set_sensitive(controls.can_stop and not getattr(self,"_queued_stop",None))
         self.stop_btn.set_visible(self.session.phase in ("starting","running","interrupting","uncertain"))
         self.stop_btn.set_tooltip_text("Interrupt current turn" if controls.can_stop else "Waiting for server to confirm the turn identity")
         self.prompt.set_editable(self.pending_steer is None and self.session.phase!="starting" and self.session.operation not in ("start","resume","reconcile","snapshot"))
@@ -1143,7 +1147,8 @@ class Workbench(Adw.ApplicationWindow):
         if self.settings_window:self.settings_window.update_live()
 
     def can_steer(self):
-        return self.controls().can_steer
+        return (self.controls().can_steer and not getattr(self,"_queued_steer",None)
+                and not getattr(self,"_queued_stop",None))
 
     def can_edit_attachments(self):
         return bool(self.workspace_selected and self.pending_steer is None and self.session.phase!="starting"
@@ -1311,30 +1316,51 @@ class Workbench(Adw.ApplicationWindow):
             self.approval_rows.append(entry)
         if show and count:self.open_requests()
 
-    @event_trace.observe("decision")
+    def _dispatch_decision(self,ident,action,current,send):
+        # Record selection and actual transport together, after the worker returns.
+        # An expired callback remains visible in a trace but can never grant access.
+        if not current():
+            with event_trace.track_action(self,None,action,selection=ident):
+                return
+        @event_trace.track_action(self,None,action,selection=ident)
+        def deliver():
+            return send() if current() else False
+        orchestration.decision(self,None,ident,action,current,deliver)
+
     def decide_approval(self,request_id,decision,reviewed_token=None):
+        if decision not in ("accept","decline","cancel"):return
         record=self.approvals.get(request_id)
-        if not record or decision not in ("accept","decline","cancel"):return
-        if reviewed_token is not None and reviewed_token is not record["token"]:
-            self.set_status("Approval changed · review the latest request");return
-        shown=record["title"],record["preview"],record["accept"],record["warning"]
-        if not self.controls().allows_decision(self.file_previews, record["method"], record["params"],
-                                               decision, shown, reviewed_token, record["token"]):
-            return
-        # Remove before sending to make the callback one-shot; never replay an uncertain result.
-        self.approvals.pop(request_id,None)
-        self.file_previews.retire(record["params"],self.approvals.values())
-        self.render_approvals();self.update_controls()
-        try:
-            if not self.rpc:raise RuntimeError("App-server disconnected")
-            if not self.resolved_requests.reply_once(self.rpc,request_id,record,{"decision":decision},user=True):return
-            self.log("Approval decision sent: "+decision+" · "+record["title"])
-        except Exception:
-            self.log("Approval delivery failed or uncertain. Do not retry automatically.")
-            self.session.phase="uncertain"
-            self.render_approvals()
-            self.set_status("Approval delivery uncertain · recheck session")
-            self.update_controls()
+        token=record["token"] if record else None
+        if record and reviewed_token is not None and reviewed_token is not token:
+            self.set_status("Approval changed · review the latest request")
+        shown=(record["title"],record["preview"],record["accept"],record["warning"]) if record else ()
+        transport=self.transport_generation
+        policy=self.active_sandbox_mode,self.active_approval_policy
+        def current():
+            return bool(record and self.transport_generation==transport
+                and policy==(self.active_sandbox_mode,self.active_approval_policy)
+                and not getattr(self,"_queued_stop",None)
+                and self.approvals.get(request_id) is record and record["token"] is token
+                and not self.resolved_requests.matches(request_id,record)
+                and self.controls().allows_decision(self.file_previews,record["method"],record["params"],
+                                                    decision,shown,reviewed_token,token))
+        def send():
+            # Remove before sending to make a re-entrant callback one-shot.
+            self.approvals.pop(request_id,None)
+            self.file_previews.retire(record["params"],self.approvals.values())
+            self.render_approvals();self.update_controls()
+            try:
+                if not self.rpc:raise RuntimeError("App-server disconnected")
+                if not self.resolved_requests.reply_once(self.rpc,request_id,record,{"decision":decision},user=True):return False
+                self.log("Approval decision sent: "+decision+" · "+record["title"])
+                return True
+            except Exception:
+                self.log("Approval delivery failed or uncertain. Do not retry automatically.")
+                self.session.phase="uncertain"
+                self.render_approvals()
+                self.set_status("Approval delivery uncertain · recheck session")
+                self.update_controls()
+        self._dispatch_decision(request_id,decision,current,send)
 
     def open_agents(self):
         self.right_drawer.set_show_sidebar(True)
@@ -1346,7 +1372,8 @@ class Workbench(Adw.ApplicationWindow):
 
     def can_answer_questions(self,ident):
         record=self.questions.get(ident)
-        return bool(record and self.controls().can_answer(record["threadId"],record["turnId"]))
+        return bool(record and not getattr(self,"_queued_stop",None)
+                    and self.controls().can_answer(record["threadId"],record["turnId"]))
 
     def can_queue_request(self,params):
         return self.controls().can_queue(params)
@@ -1372,23 +1399,37 @@ class Workbench(Adw.ApplicationWindow):
         if record:
             record["card"].erase();self.question_rows.remove(record["card"])
 
-    @event_trace.observe("answer")
     def answer_questions(self,ident,values,skip=False,*,card=None):
-        if not self.can_answer_questions(ident):return
-        record=self.questions[ident]
-        if card is not None and record["card"] is not card:return
-        try:payload={"answers":{}} if skip else question_response(record["questions"],values)
+        record=self.questions.get(ident)
+        transport=self.transport_generation
+        policy=self.active_sandbox_mode,self.active_approval_policy
+        answers={} if skip else dict(values)
+        def current():
+            return bool(record and self.transport_generation==transport
+                and policy==(self.active_sandbox_mode,self.active_approval_policy)
+                and self.questions.get(ident) is record and self.can_answer_questions(ident)
+                and not self.resolved_requests.matches(ident,record)
+                and (card is None or record["card"] is card and
+                     (skip or getattr(self,"orchestration",None) is None or card.values()==answers)))
+        if not current():
+            with event_trace.track_action(self,None,"skip" if skip else "answer",selection=ident):
+                return
+        try:payload={"answers":{}} if skip else question_response(record["questions"],answers)
         except ValueError as e:self.set_status(str(e));return
-        self.remove_questions(ident)
-        self.refresh_request_controls()
-        try:
-            if not self.resolved_requests.reply_once(self.rpc,ident,record,payload,user=True):return
-            self.log("Agent questions skipped." if skip else "Agent answers submitted.")
-        except Exception:
-            self.session.phase="uncertain"
-            self.log("Question response delivery uncertain; not retried.")
-            self.set_status("Question response delivery uncertain · recheck session")
-        self.update_controls()
+        def send():
+            self.remove_questions(ident)
+            self.refresh_request_controls()
+            try:
+                if not self.resolved_requests.reply_once(self.rpc,ident,record,payload,user=True):return False
+                self.log("Agent questions skipped." if skip else "Agent answers submitted.")
+                self.update_controls()
+                return True
+            except Exception:
+                self.session.phase="uncertain"
+                self.log("Question response delivery uncertain; not retried.")
+                self.set_status("Question response delivery uncertain · recheck session")
+                self.update_controls()
+        self._dispatch_decision(ident,"skip" if skip else "answer",current,send)
 
     def refresh_request_controls(self):
         count=len(self.approvals)+len(self.questions)
@@ -2291,6 +2332,7 @@ class Workbench(Adw.ApplicationWindow):
     def disconnected(self,generation=None):
         if self.closing or (generation is not None and generation!=self.transport_generation):return False
         self.transport_generation+=1
+        self._queued_steer=self._queued_stop=None
         self.resolved_requests=RequestLedger()
         was_busy=self.busy
         self.finish_streams();self.save_draft()
@@ -2533,6 +2575,25 @@ class Workbench(Adw.ApplicationWindow):
         dialog.connect("response",lambda _d,r:self.session_change("thread/delete",{"threadId":ident},generation) if r=="delete" else None)
         dialog.present()
 
+    def _start_chat_session(self,source,params,done):
+        transport=self.transport_generation
+        generation=self.session.generation
+        phase=self.session.phase
+        selection=self.permission_selection()
+        def same_source():
+            return (transport==self.transport_generation and generation==self.session.generation
+                    and self.draft_key()==source and self.session.operation=="start")
+        def current():
+            return (same_source() and self.ready and self.workspace_selected and not self.closing
+                    and self.session.phase==phase and not self.git_inspector.operation
+                    and self.permission_selection()==selection)
+        def failed(_kind):
+            if same_source():
+                self.session.end_operation()
+                self.update_controls()
+        orchestration.rpc(self,None,"thread/start",params,done,failed,request=self.request,
+                          current=current,policy=(params["sandbox"],params["approvalPolicy"]))
+
     def new_session(self,*_,after=None):
         if not self.ready or not self.workspace_selected or self.busy or self.git_inspector.operation:return
         replacing=self.session.replacement_required;source=self.draft_key()
@@ -2564,7 +2625,7 @@ class Workbench(Adw.ApplicationWindow):
             if after:after()
         params={"cwd":str(self.project),"sandbox":sandbox,"approvalPolicy":approval}
         if choice[0]:params["model"]=choice[0]
-        self.request("thread/start",params,done,lambda _:self.session.end_operation())
+        self._start_chat_session(source,params,done)
 
     def open_workflow_session(self,draft=None,review=None,copy_key=None):
         recovering=bool(copy_key is not None and review is None and self.archived_recovery_available(copy_key))
@@ -2629,7 +2690,7 @@ class Workbench(Adw.ApplicationWindow):
         params={"cwd":source[0],"sandbox":"read-only","approvalPolicy":"never"}
         if copy_key is not None:params["approvalsReviewer"]="user"
         if choice[0]:params["model"]=choice[0]
-        self.request("thread/start",params,done,lambda _:self.session.end_operation())
+        self._start_chat_session(source,params,done)
 
     def start_native_review(self,target,title,source):
         if self.busy or not self.thread_id or not self.ready:return
@@ -2774,7 +2835,7 @@ class Workbench(Adw.ApplicationWindow):
                 retired=self.session.finished if same else (),
                 unbound=same and self.session.unbound_activity,
                 guarded=same and self.session.provisional_turn,
-                needs_details=need_file_history() or (same and (self.session.activity_incomplete
+                needs_details=bool(claims) or need_file_history() or (same and (self.session.activity_incomplete
                     or self.session.awaiting_history or self.session.evidence.requests or self.session.pending_turns)))
             if same and len(plan.active)>1:
                 for observed in plan.active:
@@ -2804,10 +2865,15 @@ class Workbench(Adw.ApplicationWindow):
                 self.hold_foreground()
             def classify(history):
                 if not thread.get("cwd"):return "retry",None
-                return attempt.classify(history,status,self.session.runtime_epoch,known,
+                result=attempt.classify(history,status,self.session.runtime_epoch,known,
                     self.session.pending_turns | self.session.evidence.requests,
                     outcomes=self.session.terminal_outcomes,withheld=previously_excluded,
                     awaiting=self.session.awaiting_history,retired=plan.retired,dispute=dispute)
+                # A ledger claim suggests what to inspect. It cannot entitle us
+                # to a result or veto a fresh, independently verified idle state.
+                if result[0]!="retry" and history.cursor and claims-{""}-history.ids:
+                    return "scan",None
+                return result
             def commit(state,turn,history):
                 if not current():return
                 original=self.session.provisional_turn
@@ -2840,6 +2906,12 @@ class Workbench(Adw.ApplicationWindow):
                 self.session.evidence.requests.clear()
                 self.session.evidence.history(ident,[t for t in inline if t["status"] in TERMINAL])
                 self.session.evidence.history(ident,history.turns)
+                for row in history.turns:
+                    if (row["id"] in claims and row["status"] in TERMINAL
+                            and row["id"] not in self.session.excluded_turns):
+                        orchestration.observe_turn(self,None,ident,row["id"],row["status"])
+                if status=="idle" and state!="active" and claims:
+                    orchestration.observe_idle(self,None,ident)
                 finish(result,{**thread,"turns":[turn] if state=="active" else []})
                 if verified and state!="active":
                     self.workflow.observe_history(verified,verified=True)
@@ -2909,6 +2981,8 @@ class Workbench(Adw.ApplicationWindow):
             for effect in effects:
                 self.handle_message(effect.event,replayed=True)
             if self.turn_id:
+                if self.session.execution.can_stop:
+                    orchestration.observe_turn(self,None,ident,self.turn_id,"running")
                 self.ensure_agent_turn({"id":self.turn_id},self.session.phase)
                 if self.session.execution.can_interact and self.workflow.pending_task(self.turn_id):
                     self.session.assignment_turn=self.turn_id
@@ -2918,7 +2992,22 @@ class Workbench(Adw.ApplicationWindow):
             self.load_history()
         # Rejoin without overwriting the existing thread's permissions; future turns explicitly set them.
         # A normal resume keeps the user's selected policy for subsequent turns only.
-        flow.resume(valid,lambda:self.session.runtime_epoch,self.request,resumed,failed)
+        # The ledger may require an exact older identity. It cannot supply a
+        # live turn, interactive permission or a task assignment on its own.
+        claims=set()
+        def join(pending):
+            if not valid():return
+            if pending is None:
+                self.log("Execution ledger unavailable · checking runtime only")
+            else:
+                claims.update(pending)
+            flow.resume(valid,lambda:self.session.runtime_epoch,self.request,resumed,failed)
+        orchestration.lookup_pending(self,ident,join)
+
+    def _launch_task(self):
+        board=getattr(self.workflow,"board",None)
+        task=active_task(board,self.thread_id) if board else None
+        return task["id"] if task else ""
 
     def send_prompt(self,*_):
         if self.can_steer():return self.steer_prompt()
@@ -2972,7 +3061,21 @@ class Workbench(Adw.ApplicationWindow):
                 elif self.session.phase=="uncertain":self.log("Prompt delivery uncertain; draft preserved. Recheck session; never automatically resend.")
                 if self.agent_activity and self.agent_activity.turn_id is None:
                     self.agent_activity.phase=self.session.phase;self.agent_activity.changed()
-            self.request("turn/start",params,*once(current,done,failed))
+                self.update_controls()
+            task=self._launch_task()
+            submission=self.pending_submission
+            def allowed():
+                return (current() and self.pending_submission is submission and self.workspace_selected
+                        and self.project==workspace and not self.git_inspector.operation
+                        and not self.session.active_hint and not self.session.state.unresolved
+                        and self.session.phase=="starting" and self.session.operation is None
+                        and self._launch_task()==task and self.permission_selection()==policy
+                        and (self.active_sandbox_mode,self.active_approval_policy)==policy
+                        and self.selection_options()==options and self.prompt_text()==raw
+                        and self.attachments==attachments and self.selected_skills==skills
+                        and build_input(text,attachments,self.integrations.validated_skills(skills))==inputs)
+            orchestration.rpc(self,None,"turn/start",params,*once(current,done,failed),
+                              request=self.request,current=allowed,policy=policy,task=task)
         if self.thread_id and not self.session.replacement_required:send()
         else:self.new_session(after=send)
 
@@ -2995,7 +3098,6 @@ class Workbench(Adw.ApplicationWindow):
         if self.prompt_text()==raw:self.prompt.get_buffer().set_text("")
         self.update_controls()
 
-    @event_trace.observe("steer")
     def steer_prompt(self):
         if not self.can_steer():return
         raw=self.prompt_text();attachments=self.attachments;skills=self.selected_skills
@@ -3007,20 +3109,41 @@ class Workbench(Adw.ApplicationWindow):
         context=self.draft_key();ident=self.turn_id;client_id=str(uuid.uuid4())
         record={"context":context,"turn":ident,"client_id":client_id,"raw":raw,
                 "attachments":attachments,"skills":skills,"text":display_input(inputs),"generation":self.transport_generation}
-        self.pending_steer=record;self.update_controls();self.set_status("Sending steering guidance…")
+        policy=self.active_sandbox_mode,self.active_approval_policy
+        self._queued_steer=record
+        self.update_controls()
+        def current():
+            return (self._queued_steer is record and not getattr(self,"_queued_stop",None) and self.controls().can_steer
+                    and self.draft_key()==context and self.turn_id==ident
+                    and self.transport_generation==record["generation"]
+                    and (self.active_sandbox_mode,self.active_approval_policy)==policy
+                    and self.prompt_text()==raw and self.attachments==attachments and self.selected_skills==skills
+                    and build_input(raw,attachments,self.integrations.validated_skills(skills))==inputs)
+        @event_trace.track_action(self,None,"steer")
+        def request(*args):
+            self._queued_steer=None
+            self.pending_steer=record;self.update_controls();self.set_status("Sending steering guidance…")
+            return self.request(*args)
+        def issued(request_id):
+            record["request_id"]=request_id
         def done(result):
             if self.pending_steer is not record:return
             if result.get("turnId")!=ident:raise ValueError("Steering acknowledgement did not match the exact turn")
             self.accept_steer(record)
         def failed(kind):
+            if self._queued_steer is record:
+                self._queued_steer=None
+                self.update_controls()
+                return
             if self.pending_steer is not record:return
             self.pending_steer=None
             if kind!="rpc":
                 if self.turn_id==ident:self.session.phase="uncertain"
                 self.say("Workbench","Steering delivery is uncertain. Your draft and attachments were preserved; check the conversation before resending. No automatic retry.")
             self.update_controls()
-        record["request_id"]=self.request("turn/steer",{"threadId":self.thread_id,"expectedTurnId":ident,
-                    "clientUserMessageId":client_id,"input":inputs},done,failed)
+        params={"threadId":self.thread_id,"expectedTurnId":ident,"clientUserMessageId":client_id,"input":inputs}
+        orchestration.rpc(self,None,"turn/steer",params,done,failed,request=request,
+                          current=current,policy=policy,issued=issued)
 
     def accept_steer(self,record):
         if self.pending_steer is not record or record["context"]!=self.draft_key() or record["generation"]!=self.transport_generation:return
@@ -3122,13 +3245,34 @@ class Workbench(Adw.ApplicationWindow):
             self.hold_foreground();return
         self.update_controls()
 
-    @event_trace.observe("stop")
     def stop_turn(self,*_):
-        if not self.controls().can_stop:return
+        controls=self.controls()
+        if not controls.can_stop or getattr(self,"_queued_stop",None):
+            with event_trace.track_action(self,None,"stop"):return
         session=self.session
-        ticket=session.evidence.begin_interrupt(self.turn_id,self.transport_generation)
-        session.phase="interrupting";self.update_controls()
+        target=controls.target
+        token=object()
+        self._queued_stop=token
+        self.update_controls()
+        ticket=None
+        def current():
+            now=self.controls()
+            return (self._queued_stop is token and self.session is session
+                    and now.can_stop and now.target==target)
+        @event_trace.track_action(self,None,"stop")
+        def request(*args):
+            # Only a real transport attempt should buffer a racing completion.
+            nonlocal ticket
+            self._queued_stop=None
+            ticket=session.evidence.begin_interrupt(self.turn_id,self.transport_generation)
+            session.phase="interrupting";self.update_controls()
+            return self.request(*args)
         def settle(accepted):
+            if ticket is None:
+                if self._queued_stop is token:
+                    self._queued_stop=None
+                    self.update_controls()
+                return
             outcome=session.evidence.settle_interrupt(
                 ticket,self.transport_generation,accepted,target=self.turn_id,
                 unresolved=session.state.unresolved)
@@ -3146,8 +3290,9 @@ class Workbench(Adw.ApplicationWindow):
                 self.set_status("Interrupt requested · waiting for turn completion")
                 self.log("Interrupt requested")
             self.update_controls()
-        self.request("turn/interrupt",{"threadId":ticket.thread_id,"turnId":ticket.turn_id},
-                     lambda _:settle(True),lambda _:settle(False))
+        params={"threadId":target[1],"turnId":target[2]}
+        orchestration.rpc(self,None,"turn/interrupt",params,lambda _:settle(True),lambda _:settle(False),
+                          request=request,current=current,policy=(controls.sandbox,controls.approval))
 
     def complete_turn(self,turn):
         if not self.session.observe_completed(turn):
@@ -3163,6 +3308,7 @@ class Workbench(Adw.ApplicationWindow):
                     if not saved:self.set_status("Checkpoint dispute could not be saved · Recheck before closing")
                 else:self.workflow.retain_outcome(self.thread_id,ident,turn.get("status"))
             return
+        orchestration.observe_turn(self,None,self.thread_id,turn["id"],turn["status"])
         if self.session.operation=="snapshot":
             self.session.end_operation();self.reset_agent_activity()
             self.log("An external turn completed before submission; the unsent draft was preserved.")
@@ -3483,6 +3629,7 @@ class Workbench(Adw.ApplicationWindow):
 
     def quit_client(self,*_):
         self.closing=True;self.cancel_pending();self.history.cancel();self.transport_generation+=1
+        if self.orchestration is not None:self.orchestration.close()
         if self.palette:self.palette.close()
         self.find.shutdown()
         if self.a11y_css:Gtk.StyleContext.remove_provider_for_display(Gdk.Display.get_default(),self.a11y_css);self.a11y_css=None

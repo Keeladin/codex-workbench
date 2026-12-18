@@ -78,6 +78,49 @@ class RecordedPolicy(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     offline.replay(doc)
 
+    def test_v3_uses_four_slots_and_never_mutates_input(self):
+        for agent in (True, False):
+            win, t = exercise(self.root / str(agent), agent)
+            win.preferences = {"agent_limit": 12}
+            doc = dict(t.snapshot(), format="workbench-events-v3")
+            for frame in doc["frames"]:
+                for side in ("before", "after"):
+                    self.assertEqual(frame[side]["workspace"].pop("capacity"), 4)
+            oracle = expected(agent)
+            self.assertEqual(offline.replay(doc, oracle), oracle)
+            if agent:
+                for frame, row in zip(doc["frames"], oracle):
+                    for side in ("before", "after"):
+                        frame[side]["workspace"].update(peers=3, occupied=3)
+                        row[side]["can_launch"] = False
+                    frame["decision"]["can_launch"] = False
+                self.assertEqual(offline.replay(doc, oracle), oracle)
+            original = deepcopy(doc)
+            offline.replay(doc)
+            self.assertEqual(doc, original)
+            for side in ("before", "after"):
+                mixed = deepcopy(doc)
+                mixed["frames"][1][side]["workspace"]["capacity"] = 4
+                with self.assertRaises(ValueError):
+                    offline.replay(mixed)
+
+    def test_v4_rejects_missing_invalid_or_inconsistent_capacity(self):
+        _, t = exercise(self.root, True)
+        for side in ("before", "after"):
+            for value in (None, 0, 101, -1, True, 4.0, "5", [], {}):
+                doc = t.snapshot()
+                doc["frames"][1][side]["workspace"]["capacity"] = value
+                with self.assertRaises(ValueError):
+                    offline.replay(doc)
+            doc = t.snapshot()
+            del doc["frames"][1][side]["workspace"]["capacity"]
+            with self.assertRaises(ValueError):
+                offline.replay(doc)
+        doc = t.snapshot()
+        doc["frames"][1]["after"]["workspace"]["capacity"] = 1
+        with self.assertRaisesRegex(offline.Divergence, "Step 2"):
+            offline.replay(doc)
+
     def test_independent_contract_on_both_supervisors(self):
         for agent in (True, False):
             with self.subTest(agent=agent):
@@ -153,7 +196,7 @@ class RecordedPolicy(unittest.TestCase):
 sys.path.insert(0, sys.argv[1])
 import event_replay
 assert not set(sys.modules).intersection(('gi','backend','private_state','workflow_model',
-                                         'workbench','agent_pool_ui','agent_pool_model'))
+                                         'workbench','agent_pool_ui','agent_pool_model','preferences_model'))
 """
         subprocess.run([sys.executable, "-IB", "-c", code, str(ROOT)], timeout=10, check=True)
 

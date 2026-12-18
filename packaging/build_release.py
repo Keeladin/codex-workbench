@@ -23,13 +23,16 @@ from release_info import VERSION,APP_ID,HOMEPAGE,ICON_NAME,RELEASE_DATE
 
 PACKAGE="codex-workbench"
 # Explicit manifest: no Git history, dotfiles, backups, caches, user state or local dependencies.
-MODULES=tuple(name+".py" for name in """agent_activity agent_inspector agent_pool_model agent_pool_ui agent_snapshot backend catalog chat_markdown diagnostics_model event_replay event_trace execution_evidence execution_flow execution_ledger ledger_admission ledger_integrity ledger_storage objective_contract git_actions git_repository inspector_views integrations_model integrations_ui interaction interaction_ui live_events model_catalog permission_policy preferences_model private_state qol_ui reconciliation release_info replay_policy repository_ui rpc_protocol runtime_check session_controller session_history settings_ui supervision terminal_panel transport_health workbench workflow_model workflow_ui workspace_data worktree_model worktree_ui""".split())
+MODULES=tuple(name+".py" for name in """agent_activity agent_inspector agent_pool_model agent_pool_ui agent_snapshot backend catalog chat_markdown desktop_orchestration diagnostics_model event_replay event_trace execution_evidence execution_flow execution_ledger ledger_admission ledger_integrity ledger_storage objective_contract orchestration_api orchestration_artifacts git_actions git_repository inspector_views integrations_model integrations_ui interaction interaction_ui live_events model_catalog permission_policy preferences_model private_state qol_ui reconciliation release_info replay_policy repository_ui rpc_protocol runtime_check session_controller session_history settings_ui supervision terminal_panel transport_health workbench workflow_model workflow_ui workspace_data worktree_model worktree_ui""".split())
 DOCS=("README.md","SECURITY.md","INSTALL.md","CHANGELOG.md","RELEASE_CANDIDATE.md","RELEASE_ACCEPTANCE.md","RECOVERY_GUARANTEES.md","LICENSE")
-DOCS+=("ROADMAP.md","EVENT_REPLAY.md","EXECUTION_LEDGER.md")
+DOCS+=("ROADMAP.md","EVENT_REPLAY.md","EXECUTION_LEDGER.md","ORCHESTRATION.md","INTERNAL_API.md")
 ASSETS=("assets/codex-workbench.svg",)
 TESTS=("smoke_ui.py","test_agents_worktrees.py","test_app_server_lifecycle.py","test_core.py","test_preferences_diagnostics.py","test_security_stability.py","test_workflow.py","test_distribution.py","test_supervision_sequences.py","test_supervision.py","test_transition_replay.py","test_execution_flow.py","test_launch_consistency.py","test_launch_boundaries.py","test_evidence_retention.py","test_file_revisions.py","test_event_trace.py","test_live_events.py","test_replay_policy.py",
        "test_response_trace.py","test_decision_trace.py","test_checkpoint_trace.py","test_question_trace.py")
 TESTS+=("test_objective_contract.py","test_execution_ledger.py","test_ledger_storage.py","test_ledger_crash.py","test_ledger_lifetime.py","test_ledger_integrity.py","test_ledger_admission.py")
+TESTS+=("test_ledger_idle.py","test_orchestration_api.py","test_orchestration_chat.py",
+        "test_orchestration_agents.py","test_orchestration_artifacts.py","test_orchestration_receipts.py",
+        "test_orchestration_recovery.py","smoke_orchestration.py")
 PACKAGING=("AGENTS.md","SUPERVISION.md","FINDINGS_REGISTER.md","packaging/findings.py","install_launcher.py","packaging/build_release.py","packaging/compare_releases.py","packaging/compare_agent_recovery.py","packaging/check_recovery.py","packaging/check_approvals.py","packaging/check_request_replay.py","packaging/codex-workbench","packaging/codex-workbench.desktop","packaging/maintainer.txt","packaging/metainfo.xml")
 SOURCE=tuple(sorted(MODULES+DOCS+ASSETS+TESTS+PACKAGING+(".gitignore",)))
 DEPENDS=("python3 (>= 3.12), python3-gi, gir1.2-gtk-4.0 (>= 4.22), "

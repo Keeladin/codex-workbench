@@ -9,11 +9,10 @@ from dataclasses import replace
 from execution_evidence import ExecutionEvidence, PendingInterrupt, TERMINAL
 from permission_policy import (APPROVAL_POLICIES, COMMAND_APPROVAL, FILE_APPROVAL,
                                SANDBOX_MODES)
-from supervision import Capture, Controls, ExecutionState, QUIESCENT, Workspace
+from supervision import Capture, Controls, ExecutionState, QUIESCENT, Workspace, agent_limit
 
-# Keep the offline policy independent of the agent registry and its storage.
-# Test the recorded limits against the corresponding production constants.
-_CAPACITY, _ROSTER = 4, 100
+# Keep the v3/v4 wire bounds independent of future agent registry changes.
+_ROSTER = 100
 _METHODS = {"file": FILE_APPROVAL, "command": COMMAND_APPROVAL}
 _PHASES = QUIESCENT | {"creating", "starting", "running", "interrupting", "unverified", "archived"}
 _STATE_FLAGS = ("live", "checking", "launching", "unresolved", "policy_verified",
@@ -75,7 +74,8 @@ _valid_facts = _record(
                      connection=_identifier, sandbox=_enum((*SANDBOX_MODES, "unknown")),
                      approval=_enum(APPROVAL_POLICIES)),
     workspace=_record(("connected", "primary", "unavailable", "error", "managing",
-                       "finalizing", "blocked"), peers=_count, occupied=_count),
+                       "finalizing", "blocked"), peers=_count, occupied=_count,
+                      capacity=lambda n: _count(n) and n > 0),
     requests=_requests(_record(("held", "retired", "missing", "shown", "matches", "token"),
                                request=_identifier, thread=_optional, turn=_optional,
                                item=_optional, kind=_kind)))
@@ -223,6 +223,7 @@ def facts(owner, job, alias):
                       blocked=controls.blocked, sandbox=controls.sandbox, approval=controls.approval,
                       pending=pending, reading=bool(agent and (job.checkpoint_read or job.reconciling))),
         workspace=dict(connected=pool.connected(), primary=primary,
+                       capacity=agent_limit(getattr(owner, "preferences", {})),
                        unavailable=bool(not owner.workspace_selected or owner.git_inspector.operation),
                        managing=bool(pool.working or any(j.reconciling for j in pool.jobs.values())),
                        finalizing=bool(pool.finalizing), error=bool(pool.error), peers=len(peers),
@@ -350,7 +351,7 @@ def decide(data):
     ws = Workspace(w["primary"] or (not agent and a.occupied), (a,) if agent else (),
                    w["managing"], w["finalizing"])
     launch = ws.allows_launch(connected=w["connected"] and not w["unavailable"],
-                              capacity=_CAPACITY - w["occupied"], roster_limit=_ROSTER - w["peers"],
+                              capacity=w["capacity"] - w["occupied"], roster_limit=_ROSTER - w["peers"],
                               error=w["blocked"] or w["error"])
     pending = c["pending"] and not a.occupied
     missing = any(r["missing"] for r in data["requests"])

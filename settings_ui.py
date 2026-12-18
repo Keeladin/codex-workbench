@@ -8,6 +8,7 @@ from pathlib import Path
 from gi.repository import Adw,Gtk,GLib,Pango
 import event_trace
 from terminal_panel import Vte
+from supervision import MAX_ROSTER
 from preferences_model import (defaults,THEMES,SCROLLBACK,SHORTCUTS,resolve_model,TEXT_SCALES)
 from qol_ui import accessible
 from diagnostics_model import (probe_version,probe_auth,workspace_check,sample_resources,
@@ -89,6 +90,9 @@ class SettingsWindow(Adw.PreferencesWindow):
                                        lambda s,*_:self.owner.notifications_btn.set_active(s.get_active()) if not self.syncing else None)
         self.auto_connect=self.switch(self.row(app,"Connect on startup","Use existing local CLI authentication. Turning this off does not disconnect an active session."),
                                       lambda s,*_:self.update_pref({"auto_connect":s.get_active()}))
+        self.agent_limit=self.spin(self.row(app,"Concurrent agents",
+            f"Allow 1–{MAX_ROSTER} agents in separate worktrees. Higher limits can increase usage. Lowering the limit leaves running agents alone."),
+            1,MAX_ROSTER,1,lambda s:self.update_pref({"agent_limit":s.get_value_as_int()}))
         models=self.group("general","New conversation defaults","Existing sessions and unsent drafts retain their own next-turn selections.")
         self.model_row=self.row(models,"Model")
         self.model=self.dropdown(self.model_row,["Recommended"],self.model_changed)
@@ -110,7 +114,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         resets=self.group("general","Preferences storage","Only non-secret preferences are stored locally.")
         self.storage_note=self.row(resets,"Preferences","Saved independently of Codex authentication, sessions and tasks.")
         self.add_button(self.storage_note,"Restore defaults",lambda *_:self.confirm("Restore application preferences?",
-            "Reset theme, startup connection, model defaults, scrollback, accessibility and shortcut assignments. Layout, notifications, sessions, tasks, Git and credentials remain unchanged.",
+            "Reset theme, startup connection, agent limit, model defaults, scrollback, accessibility and shortcut assignments. Layout, notifications, sessions, tasks, Git and credentials remain unchanged.",
             lambda:self.reset_preferences()))
 
     def reset_preferences(self):
@@ -153,12 +157,13 @@ class SettingsWindow(Adw.PreferencesWindow):
     def sync_preferences(self,force=False):
         if self.closed or self.syncing:return
         p=self.owner.preferences
-        signature=(p["theme"],p["auto_connect"],p["scrollback"],p["model_mode"],p["model_id"],p["effort_mode"],p["effort_id"],tuple(p["shortcuts"].items()),tuple(p[k] for k in ("text_scale","terminal_scale","reduce_motion","strong_focus","follow_responses")),self.owner.preferences_error)
+        signature=(p["agent_limit"],p["theme"],p["auto_connect"],p["scrollback"],p["model_mode"],p["model_id"],p["effort_mode"],p["effort_id"],tuple(p["shortcuts"].items()),tuple(p[k] for k in ("text_scale","terminal_scale","reduce_motion","strong_focus","follow_responses")),self.owner.preferences_error)
         model_sig=tuple((m["id"],m["label"],m["default"],m["default_effort"],tuple(e["id"] for e in m["efforts"])) for m in self.owner.models)
         if not force and signature==self.pref_signature and model_sig==self.model_signature:return
         self.pref_signature=signature;self.model_signature=model_sig;self.syncing=True
         try:
             self.theme.set_selected(THEMES.index(p["theme"]));self.auto_connect.set_active(p["auto_connect"])
+            self.agent_limit.set_value(p["agent_limit"])
             self.scrollback.set_selected(SCROLLBACK.index(p["scrollback"]))
             self.text_scale.set_selected(TEXT_SCALES.index(p["text_scale"]))
             self.terminal_scale.set_selected(TEXT_SCALES.index(p["terminal_scale"]))

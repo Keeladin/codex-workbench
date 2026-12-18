@@ -9,7 +9,7 @@ from pathlib import Path
 import secrets
 
 
-FORMAT = "workbench-events-v3"
+FORMAT = "workbench-events-v4"
 MAX_BYTES = 4 * 1024 * 1024
 MAX_FRAMES = 1024
 MAX_INTENTS = 64
