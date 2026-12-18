@@ -35,9 +35,17 @@ The owner sets the concurrent agent limit. Four is the compatibility default inh
 
 ## Current decision
 
+On 18 December 2026 the owner accepted **Phase 4.2 — Internal Orchestration API** at `9e361748d643fa668f35cde841f79061949536e2` on `architecture/orchestration`. Independent review closed D35 and D36 with zero recorded blockers. The [Phase 4.2 acceptance record](ORCHESTRATION.md#phase-42-acceptance) covers the evidence, limitations and an observation on the previous build.
+
+The owner authorised **Phase 4.3 — Cycle prevention and acceptance** on `architecture/cycles` from that exact revision. Apply the [cycle prevention rules](ORCHESTRATION.md#cycle-prevention) and [acceptance exercise](ORCHESTRATION.md#phase-43-acceptance-plan) to both desktop callers and the internal API. Renaming work, replacing an agent, delegating the same work or restarting Workbench must never restore an exhausted budget.
+
+Linux v1.1.0 remains the distribution reference. D20 and D21 stay deferred to Linux maintenance. Merge, publication, distribution and starting Phase 5 require separate owner decisions.
+
+### Phase 4.1 acceptance and original Phase 4.2 brief
+
 On 18 December 2026 the owner accepted **Phase 4.1** at `1e32bc0fb04598dd030a07b81d576176a1de10a0` on `architecture/ledger` as the engineering baseline for Phase 4.2. Independent review closed D29, D30 and D31 with zero recorded blockers. The [ledger acceptance record](ORCHESTRATION.md#phase-41-acceptance) preserves the evidence and limitations.
 
-The owner authorised **Phase 4.2 — Internal Orchestration API** on a separate `architecture/orchestration` branch from that baseline. Follow the [integration checks](ORCHESTRATION.md#phase-42-integration) in order.
+The owner authorised **Phase 4.2 — Internal Orchestration API** on a separate `architecture/orchestration` branch from that baseline. The [integration checks](ORCHESTRATION.md#phase-42-integration) covered three steps.
 
 1. **4.2.1** — Introduce a versioned in-process API and move ledger access onto a worker.
 2. **4.2.2** — Use the same commands for Chat and Agents. Begin with launch and exact Stop, then cover steering and replies.

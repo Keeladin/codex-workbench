@@ -12,6 +12,7 @@ from pathlib import Path
 from queue import SimpleQueue
 from threading import Event, Lock, Thread, current_thread
 
+from cycle_policy import Attempt
 from execution_ledger import Action, Conflict, Execution, ExecutionLedger, Restricted, Run, WITHDRAW_REPLY
 from ledger_admission import STARTS
 from objective_contract import ObjectiveContract
@@ -192,7 +193,7 @@ class OrchestrationAPI:
 
     def dispatch(self, workspace, action, *, authorise, send, done, failed,
                  capacity=None, connection=None, contract=None, run=None,
-                 preflight=None, validate=None, dispatch_guard=None):
+                 preflight=None, validate=None, dispatch_guard=None, attempt=None):
         """Queue immutable intent, recheck current evidence, reserve once and send.
 
         validate(action) may perform worker-side filesystem checks. The optional
@@ -215,6 +216,9 @@ class OrchestrationAPI:
             if run is not None and (type(run) is not Run or
                                     (run.run_id, run.caller) != (action.run_id, action.caller)):
                 raise Conflict("Assignment does not match action")
+            if attempt is not None and (type(attempt) is not Attempt or run is None or action.kind not in STARTS
+                                        or action.kind == "launch" and action.input_ref != attempt.revision):
+                raise Conflict("Attempt does not match execution or input")
             if contract is not None and (
                     type(contract) is not ObjectiveContract or run is None
                     or (contract.workspace, contract.objective_id, contract.version)
@@ -244,6 +248,8 @@ class OrchestrationAPI:
                             or contract is not None and ledger.contract(
                                 contract.objective_id, contract.version) != contract):
                         raise Conflict("Conflicting dispatch identity")
+                    if action.kind in STARTS and ledger.expected_attempt(action.run_id) != attempt:
+                        raise Conflict("Conflicting planned start")
                     if saved.state != "queued":
                         return saved
                 if validate(action) is not True:
@@ -251,13 +257,13 @@ class OrchestrationAPI:
                         return veto(NotSent("Execution scope changed"))
                     raise NotSent("Execution scope changed")
             if contract is not None:
-                if contract.version == 1:
+                if contract.version == 1 and attempt is None:
                     ledger.register(contract, caller="local-owner")
                 elif ledger.contract(contract.objective_id, contract.version) != contract:
                     raise Conflict("Unregistered contract revision")
             if run is not None:
-                ledger.create_run(run)
-            previous = ledger.queue(action)
+                ledger.create_run(run, attempt=attempt)
+            previous = ledger.queue(action, expected_attempt=attempt)
             if previous.state != "queued":
                 return previous
             withdrawn = False
@@ -352,8 +358,19 @@ class OrchestrationAPI:
         return self.submit(workspace, lambda db: db.set_mode(objective_id, version, mode, caller=caller),
                            done=done, failed=failed)
 
-    def assign(self, workspace, run, *, done, failed):
-        return self.submit(workspace, lambda db: db.create_run(run), done=done, failed=failed)
+    def define_plan(self, workspace, objective_id, version, dependencies, *, caller, done, failed):
+        return self.submit(workspace, lambda db: db.define_plan(objective_id, version, dependencies,
+                                                               caller=caller), done=done, failed=failed)
+
+    def assess(self, workspace, assessment, *, caller, done, failed):
+        return self.submit(workspace, lambda db: db.assess(assessment, caller=caller),
+                           done=done, failed=failed)
+
+    def plan_status(self, workspace, objective_id, *, done, failed):
+        return self.submit(workspace, lambda db: db.plan_status(objective_id), done=done, failed=failed)
+
+    def assign(self, workspace, run, *, attempt=None, done, failed):
+        return self.submit(workspace, lambda db: db.create_run(run, attempt=attempt), done=done, failed=failed)
 
     def get_run(self, workspace, run_id, *, done, failed):
         return self.submit(workspace, lambda db: db.get_run(run_id), done=done, failed=failed)

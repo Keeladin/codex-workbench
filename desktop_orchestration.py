@@ -6,6 +6,7 @@ The worker owns every ledger operation. No prompt, answer, patch or body
 digest is used to reconstruct a send after restart.
 """
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 import fcntl
 import os
@@ -15,11 +16,13 @@ from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
+from cycle_policy import Attempt
 from execution_flow import validated_ack
 from execution_ledger import Action, Run, Restricted
 from ledger_admission import FINAL, STARTS
 from objective_contract import ObjectiveContract
 from orchestration_api import OrchestrationAPI, DeliveryUncertain, NotSent, RECHECK_SCOPE
+from permission_policy import turn_permissions
 from supervision import agent_limit
 from workflow_model import WorkflowStore
 import event_trace
@@ -53,6 +56,57 @@ class _Scope:
         run = execution.run
         return (run.caller == self.caller and run.worktree == self.worktree
                 and (not self.job_id or run.run_id == self.job_id))
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedStart:
+    """Explicit local assignment. Never inferred from a prompt or a saved task."""
+    contract: ObjectiveContract
+    run: Run
+    attempt: Attempt
+
+    def __post_init__(self):
+        if (type(self.contract) is not ObjectiveContract or type(self.run) is not Run
+                or type(self.attempt) is not Attempt
+                or (self.run.objective_id, self.run.version) !=
+                   (self.contract.objective_id, self.contract.version)):
+            raise ValueError("Expected an exact planned assignment")
+
+    def matches(self, owner, job, scope, task, policy, tree, kind, params):
+        """Match the actual desktop selection and protocol arguments on GTK."""
+        if (self.contract.workspace != scope.workspace or str(owner.project) != scope.workspace
+                or self.run.caller != scope.caller or self.run.worktree != scope.worktree
+                or self.run.task_id != task or (self.contract.sandbox, self.contract.approval) != policy
+                or _policy(job, owner) != policy or params.get("cwd") != scope.worktree
+                or params.get("approvalsReviewer") != "user"
+                or params.get("approvalPolicy") != self.contract.approval
+                or self.contract.baseline is not None and self.contract.baseline != getattr(tree, "head", None)):
+            return False
+        if job is None:
+            if kind != "launch" or task != owner._launch_task():
+                return False
+            thread = owner.thread_id
+        else:
+            if (scope.job_id != self.run.run_id or job.data["task"] != task or not tree
+                    or tree != job.launch_tree or (tree.head, tree.branch) != (job.data["head"], job.data["branch"])):
+                return False
+            thread = job.data["thread"]
+        common = {"cwd", "approvalsReviewer", "approvalPolicy", "model"}
+        if kind == "create_session":
+            return not thread and params.get("sandbox") == policy[0] and params.keys() <= common | {"sandbox"}
+        return (kind == "launch" and bool(thread) and params.get("threadId") == thread
+                and params.get("clientUserMessageId") == self.attempt.revision
+                and type(params.get("input")) is list and bool(params["input"])
+                and params.keys() <= common | {"input", "effort", "threadId", "clientUserMessageId", "sandboxPolicy"})
+
+    def verify(self, db, kind, thread):
+        if db.contract(self.run.objective_id) != self.contract:
+            raise Restricted("Planned contract changed")
+        db.plan_status(self.run.objective_id)
+        if self.run.caller == "agents" and kind == "launch":
+            saved = db.get_run(self.run.run_id)
+            if saved.run != self.run or saved.phase != "ready" or saved.thread != thread:
+                raise Restricted("Expected the original verified Agent session")
 
 
 def _manual(scope, rid, task, policy, baseline):
@@ -246,9 +300,18 @@ def _transport(request, method, params, done, failed, issued):
     return token
 
 
-def rpc(owner, job, method, params, done, failed, *, request, current, policy, task="", issued=None):
+def rpc(owner, job, method, params, done, failed, *, request, current, policy, task="", issued=None,
+        planned=None):
     """Capture the chosen action, never the text as a durable reference."""
     bridge = getattr(owner, "orchestration", None)
+    if (planned is None and _METHOD.get(method) in STARTS
+            and getattr(job, "_planned_start", False) is True):
+        failed("rpc")
+        return
+    if planned is not None and (type(planned) is not PlannedStart or bridge is None
+                                or _METHOD.get(method) not in STARTS):
+        failed("rpc")
+        return
     if bridge is None:  # synchronous controller fixtures
         return _transport(request, method, params, done, failed, issued)
 
@@ -260,17 +323,26 @@ def rpc(owner, job, method, params, done, failed, *, request, current, policy, t
     turn = params.get("turnId", params.get("expectedTurnId", ""))
     limit = agent_limit(getattr(owner, "preferences", {})) if kind in STARTS else None
     tree = getattr(job, "launch_tree", None) if kind in STARTS else None
+    original = deepcopy(params) if planned is not None else None
     submitted = False
     settled = False
 
     def attached():
         return _guard(bridge, owner, job, scope)
 
+    def matches_plan():
+        return planned is None or (
+            params == original and planned.matches(owner, job, scope, task, policy, tree, kind, params))
+
     def eligible(_):
-        return bool(attached() and current() and
+        return bool(attached() and current() and matches_plan() and
                     (limit is None or limit == agent_limit(getattr(owner, "preferences", {}))))
 
     def validate(_=None):
+        if planned is not None and kind == "launch":
+            expected = turn_permissions(*policy, scope.worktree)
+            if original.get("sandboxPolicy") != expected["sandboxPolicy"]:
+                return False
         if job is not None and kind in STARTS and policy[0] == "workspace-write" and tree is None:
             return False
         if tree is not None:
@@ -400,20 +472,41 @@ def rpc(owner, job, method, params, done, failed, *, request, current, policy, t
             if not submitted and attached():
                 unavailable(DeliveryUncertain("Existing dispatch claim"))
 
-        bridge.api.dispatch(scope.workspace, action, run=assignment, contract=contract,
+        options = {"attempt": planned.attempt} if planned is not None else {}
+        bridge.api.dispatch(scope.workspace, action, run=assignment, contract=contract, **options,
                             authorise=_authorizer(scope, policy, assignment),
                             validate=validate, preflight=eligible, capacity=limit,
                             dispatch_guard=guard if tree is not None else None,
                             send=send, done=recorded, failed=unavailable)
 
     if kind in STARTS:
-        rid = scope.job_id or uuid4().hex
-        contract, run = _manual(scope, rid, task or "", policy, getattr(tree, "head", None))
+        if planned is None:
+            rid = scope.job_id or uuid4().hex
+            contract, run = _manual(scope, rid, task or "", policy, getattr(tree, "head", None))
+        else:
+            if not eligible(None):
+                unavailable(NotSent("Planned launch no longer matches the desktop"))
+                return
+            contract, run = planned.contract, planned.run
+            rid = run.run_id
+            if job is not None:
+                job._planned_start = True  # UI fence only. The worker checks the durable binding.
         lease = bridge._lease
         revision = lease.key if kind == "create_session" else params.get("clientUserMessageId") or uuid4().hex
         action = Action(kind + "-" + rid, rid, scope.caller, kind, revision, thread)
 
         def prepare(db):
+            if planned is not None:
+                planned.verify(db, kind, thread)
+            elif scope.job_id:
+                # A previously planned Agent session cannot be downgraded to a
+                # manual objective by omitting the prompt's attempt metadata.
+                try:
+                    bound = db.expected_attempt(rid)
+                except KeyError:
+                    bound = None
+                if bound is not None:
+                    raise Restricted("Expected the original planned assignment")
             if kind == "create_session":
                 lease.hold()
             _lost_creations(db, lease)

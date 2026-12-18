@@ -5,6 +5,8 @@ This detects contradictions. It cannot authenticate a consistently replaced prof
 import json
 from types import SimpleNamespace
 
+import cycle_records
+from cycle_policy import Plan
 from ledger_admission import Admission, FINAL, STARTS, identifier, require_target
 from objective_contract import ObjectiveContract
 
@@ -108,6 +110,7 @@ def _verify(db, action_type):
             _check(run["task"])
         actions[r["id"]] = (intent, r)
 
+    details = cycle_records.load(db)
     admission = Admission()
     versions, modes = admission.versions, admission.modes
     phases, states, claims = {}, {}, {}
@@ -127,7 +130,14 @@ def _verify(db, action_type):
             if event == "registered":
                 _check(version == 1)
                 admission.register(oid, owners[oid]["created"], change["observed"])
+            elif event == "planned":
+                _check(oid not in admission.plans and not admission.assignments[oid])
+                admission.require_current(contract, change["observed"])
+                admission.plans[oid] = Plan(contract, details.pop(index))
             elif event == "amended":
+                if oid in admission.plans:
+                    admission.plans[oid].check_contract(contract)
+                    _check(details.pop(index) == {})
                 _check(version == versions[oid]+1 and modes[oid] != "revoked")
                 versions[oid] = version
             else:
@@ -136,9 +146,16 @@ def _verify(db, action_type):
                 modes[oid] = event
             continue
         run = runs[rid]
+        if event == "assessed":
+            report = details.pop(index)
+            _check(aid is None and change["actor"] == contract.owner
+                   and (oid, version) == (run["objective"], run["version"]) and report.run_id == rid)
+            _check(admission.plans[oid].assess(report, phases[rid][0]))
+            continue
         _check((oid, version, change["actor"]) == (run["objective"], run["version"], run["caller"]))
         if aid is None:
-            if event == "assigned":
+            if event in ("assigned", "planned-assignment"):
+                _check((oid in admission.plans) == (event == "planned-assignment"))
                 _check(rid not in phases)
                 for name in (rid, run["assignment"], run["caller"]):
                     identifier(name)
@@ -146,6 +163,8 @@ def _verify(db, action_type):
                     identifier(run["task"])
                 depth = admission.assign(contract, rid, run["parent"], run["worktree"], change["observed"])
                 _check(run["depth"] == depth)
+                if oid in admission.plans:
+                    admission.plans[oid].assign(contract, rid, run["parent"], details.pop(index))
                 phases[rid] = ("created", "", "")
             else:
                 phase, thread, turn = phases[rid]
@@ -166,7 +185,7 @@ def _verify(db, action_type):
                 _check(aid == "observed-" + rid and key not in claims)
                 claims[key] = aid
         if event == "queued":
-            admission.require_current(contract, change["observed"], action.kind)
+            admission.check_action(contract, action, change["observed"])
             _check(key not in claims)
             if action.kind == "reply":
                 _check(reply_owners.setdefault(key, rid) == rid)
@@ -198,6 +217,7 @@ def _verify(db, action_type):
         phases[rid] = _advance(action, event, row, phases[rid])
         states[aid] = event
 
+    _check(not details)
     _check(replacement is None and versions.keys() == owners.keys() and sum(versions.values()) == len(contracts))
     for oid, owner in owners.items():
         _check((owner["version"], owner["mode"]) == (versions[oid], modes[oid]))

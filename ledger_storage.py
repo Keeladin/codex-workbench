@@ -9,6 +9,19 @@ import stat
 
 _APP_ID = 0x43574C47  # CWLG
 _VERSION = 2
+_CYCLE_SCHEMA = """CREATE TABLE cycle_events(
+       seq INTEGER PRIMARY KEY REFERENCES changes(seq),
+       payload TEXT NOT NULL, digest TEXT NOT NULL) STRICT"""
+
+
+def enable_cycles(db):
+    """Upgrade only when an owner first defines a plan, under the writer lock."""
+    if db.execute("PRAGMA user_version").fetchone()[0] == _VERSION:
+        db.execute(_CYCLE_SCHEMA)
+        db.execute("PRAGMA user_version=3")
+
+
+
 _SCHEMA_V1 = (
     "CREATE TABLE scope(workspace TEXT PRIMARY KEY) STRICT",
     """CREATE TABLE objectives(
@@ -139,7 +152,7 @@ class LedgerStore:
             os.close(fd)
 
     @contextmanager
-    def transaction(self, *, write=True, initial=False):
+    def transaction(self, *, write=True, initial=False, reconstruct=False):
         if self.path.parent.resolve() != self.path.parent:
             raise ValueError("Unsafe execution storage root")
         _private(self.path.parent.parent, directory=True)
@@ -163,8 +176,10 @@ class LedgerStore:
                 if not initial:
                     version = db.execute("PRAGMA user_version").fetchone()[0]
                     expected = _SCHEMA_V1 if version == 1 else _SCHEMA
+                    if version == 3:
+                        expected += (_CYCLE_SCHEMA,)
                     if (db.execute("PRAGMA application_id").fetchone()[0] != _APP_ID
-                            or version not in (1, _VERSION)
+                            or version not in (1, _VERSION, 3)
                             or {r[0] for r in db.execute(
                                 "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
                             )} != set(expected)
@@ -172,7 +187,7 @@ class LedgerStore:
                         raise ValueError("Wrong execution database, project or schema")
                     # Validate on the same snapshot used by the caller, before any
                     # migration, budget calculation, policy callback or dispatch.
-                    if write:
+                    if write or reconstruct:
                         db.admission = self._verify(db)
                     else:
                         # Never trust sequence numbers or mtimes to detect bit faults.

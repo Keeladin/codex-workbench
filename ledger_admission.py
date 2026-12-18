@@ -43,6 +43,7 @@ def require_target(action, phase, thread, turn, task):
 
 class Admission:
     def __init__(self):
+        self.plans = {}
         self.versions = {}
         self.modes = {}
         self.starts = {}
@@ -89,8 +90,14 @@ class Admission:
         self.lineage[rid] = oid, contract.version, depth
         return depth
 
-    def reserve(self, contract, action, worktree, observed, *, project_limit=None):
+    def check_action(self, contract, action, observed):
         self.require_current(contract, observed, action.kind)
+        plan = self.plans.get(contract.objective_id)
+        if plan is not None:
+            plan.check_action(action)
+
+    def reserve(self, contract, action, worktree, observed, *, project_limit=None):
+        self.check_action(contract, action, observed)
         oid = contract.objective_id
         if action.units and self.spent[oid] + action.units > contract.max_units:
             raise Restricted("Insufficient objective usage budget")

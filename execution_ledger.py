@@ -13,9 +13,11 @@ from pathlib import Path
 import time
 import uuid
 
+import cycle_records
+from cycle_policy import Assessment, Attempt, Plan
 from ledger_admission import Conflict, FINAL, Restricted, STARTS, identifier as _id, require_target
 from ledger_integrity import can_supersede, permits_release, verify_records
-from ledger_storage import LedgerStore
+from ledger_storage import LedgerStore, enable_cycles
 from objective_contract import ObjectiveContract
 from rpc_protocol import valid_id
 from workflow_model import WorkflowStore
@@ -24,6 +26,7 @@ from workflow_model import WorkflowStore
 # The original send adapter alone can prove it never attempted this reply.
 # A timeout, an exception or a normal transport return is not such a proof.
 WITHDRAW_REPLY = object()
+_ADMITTED = object()
 
 
 def _path(value):
@@ -182,13 +185,13 @@ def _contract(db, oid, version):
 def _log(db, objective, version, actor, event, run=None, action=None, *, observed=None):
     if observed is None:
         observed = time.time_ns()
-    db.execute("""INSERT INTO changes(observed,objective,version,actor,event,run,action)
+    return db.execute("""INSERT INTO changes(observed,objective,version,actor,event,run,action)
                   VALUES(?,?,?,?,?,?,?)""",
-               (observed, objective, version, actor, event, run, action))
+               (observed, objective, version, actor, event, run, action)).lastrowid
 
 
 def _record(db, run, event, action=None, *, observed=None):
-    _log(db, run.objective_id, run.version, run.caller, event, run.run_id, action, observed=observed)
+    return _log(db, run.objective_id, run.version, run.caller, event, run.run_id, action, observed=observed)
 
 
 def _units(db, oid):
@@ -236,7 +239,10 @@ class ExecutionLedger:
                 _contract(db, oid, row["version"]).validate_successor(contract)
                 db.execute("UPDATE objectives SET version=? WHERE id=?", (version, oid))
             db.execute("INSERT INTO contracts VALUES(?,?,?)", (oid, version, contract.to_json()))
-            _log(db, oid, version, caller, "registered" if initial else "amended", observed=observed)
+            seq = _log(db, oid, version, caller, "registered" if initial else "amended", observed=observed)
+            if oid in db.admission.plans:
+                db.admission.plans[oid].check_contract(contract)
+                cycle_records.save(db, seq, {})
             return contract
 
     def contract(self, objective_id, version=None):
@@ -259,14 +265,75 @@ class ExecutionLedger:
                 db.execute("UPDATE objectives SET mode=? WHERE id=?", (mode, objective_id))
                 _log(db, objective_id, version, caller, mode)
 
-    def create_run(self, run):
+    def define_plan(self, objective_id, version, dependencies, *, caller):
+        """Opt in before the first assignment. A plan follows the owner across amendments."""
+        oid = _id(objective_id)
+        if type(version) is not int or not 1 <= version < 2**63:
+            raise ValueError("Invalid version")
+        with self._store.transaction() as db:
+            contract = _contract(db, oid, version)
+            if _id(caller) != contract.owner:
+                raise Restricted("Only the owner may define dependencies")
+            observed = time.time_ns()
+            db.admission.require_current(contract, observed)
+            plan = Plan(contract, dependencies)
+            existing = db.admission.plans.get(oid)
+            if existing is not None and existing.dependencies == plan.dependencies:
+                return dependencies
+            if existing is not None or db.admission.assignments[oid]:
+                raise Conflict("Define one immutable plan before assigning work")
+            enable_cycles(db)
+            seq = _log(db, oid, version, caller, "planned", observed=observed)
+            cycle_records.save(db, seq, dependencies)
+            return dependencies
+
+    def assess(self, report, *, caller):
+        """Record an independent, trusted observation. This never dispatches work."""
+        if type(report) is not Assessment:
+            raise ValueError("Expected an assessment")
+        with self._store.transaction() as db:
+            execution = _run(db, report.run_id)
+            run = execution.run
+            contract = _contract(db, run.objective_id, run.version)
+            plan = db.admission.plans.get(run.objective_id)
+            if _id(caller) != contract.owner or plan is None:
+                raise Restricted("Only the plan owner can attest a result")
+            if plan.assess(report, execution.phase):
+                seq = _log(db, run.objective_id, run.version, caller, "assessed", run=run.run_id)
+                cycle_records.save(db, seq, report)
+            return report
+
+    def expected_attempt(self, run_id):
+        """Read immutable admission context for a previously assigned run."""
+        with self._store.transaction(write=False) as db:
+            run = _run(db, run_id).run
+            if db.execute("PRAGMA user_version").fetchone()[0] != 3:
+                return None
+            row = db.execute("""SELECT e.payload FROM changes c JOIN cycle_events e ON e.seq=c.seq
+                              WHERE c.run=? AND c.event='planned-assignment'""", (run.run_id,)).fetchone()
+            return Attempt(**json.loads(row[0])) if row else None
+
+    def plan_status(self, objective_id):
+        """Return detached observations and next-step constraints, never execution authority."""
+        oid = _id(objective_id)
+        with self._store.transaction(write=False, reconstruct=True) as db:
+            policy = _contract(db, oid, db.admission.versions[oid])
+            rows = db.execute("""SELECT id AS run_id,assignment AS assignment_id,caller,version,
+                                 task AS task_id,parent,phase,worktree FROM runs WHERE objective=?""", (oid,))
+            runs = {row["run_id"]: dict(row) for row in rows}
+            return db.admission.plans[oid].summary(policy, db.admission, time.time_ns(), runs)
+
+    def create_run(self, run, *, attempt=None):
         """Reserve one assignment for the entire objective lifetime, including amendments."""
         if type(run) is not Run:
             raise ValueError("Expected a run")
         with self._store.transaction() as db:
+            plan = db.admission.plans.get(run.objective_id)
+            if attempt is not None and (type(attempt) is not Attempt or plan is None):
+                raise Restricted("Register an owner plan before attempting work")
             if db.execute("SELECT 1 FROM runs WHERE id=?", (run.run_id,)).fetchone():
                 old = _run(db, run.run_id)
-                if old.run != run:
+                if old.run != run or attempt is not None and plan.attempts[run.run_id] != attempt:
                     raise Conflict("Run identity already assigned")
                 return old
             _path(run.worktree)
@@ -275,11 +342,17 @@ class ExecutionLedger:
                 raise Conflict("Assignment already has a run")
             observed = time.time_ns()
             depth = db.admission.assign(policy, run.run_id, run.parent, run.worktree, observed)
+            if plan is not None:
+                plan.assign(policy, run.run_id, run.parent, attempt)
             db.execute("""INSERT INTO runs(id,objective,version,assignment,caller,worktree,task,parent,depth,phase)
                           VALUES(?,?,?,?,?,?,?,?,?,'created')""",
                        (run.run_id, run.objective_id, run.version, run.assignment_id, run.caller,
                         run.worktree, run.task_id, run.parent, depth))
-            _record(db, run, "assigned", observed=observed)
+            if plan is None:
+                _record(db, run, "assigned", observed=observed)
+            else:
+                seq = _record(db, run, "planned-assignment", observed=observed)
+                cycle_records.save(db, seq, attempt)
             return _run(db, run.run_id)
 
     def get_run(self, run_id):
@@ -335,19 +408,24 @@ class ExecutionLedger:
         if action.caller != run.caller:
             raise Restricted("Wrong assignment caller")
         policy = _contract(db, run.objective_id, run.version)
-        db.admission.require_current(policy, observed, action.kind)
+        db.admission.check_action(policy, action, observed)
         require_target(action, execution.phase, execution.thread, execution.turn, run.task_id)
         return policy
 
-    def queue(self, action):
+    def queue(self, action, *, expected_attempt=_ADMITTED):
         """Record an immutable intent. This does not reserve a send or grant authority."""
         if type(action) is not Action:
             raise ValueError("Expected an action")
         with self._store.transaction() as db:
+            execution = _run(db, action.run_id)
+            if action.kind in STARTS and expected_attempt is not _ADMITTED:
+                plan = db.admission.plans.get(execution.run.objective_id)
+                admitted = plan.attempts[action.run_id] if plan else None
+                if admitted != expected_attempt:
+                    raise Conflict("Expected the admitted attempt on a planned start")
             existing = db.execute("SELECT * FROM actions WHERE id=?", (action.action_id,)).fetchone()
             if existing is not None:
                 return _status(db, existing, action)
-            execution = _run(db, action.run_id)
             key = action.effect_key(execution.run)
             # Retiring a pending answer releases its slot for a new selection
             # on this same run. It cannot transfer the request to another run.

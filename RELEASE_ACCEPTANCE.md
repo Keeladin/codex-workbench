@@ -173,3 +173,10 @@ Windows development stays separate from Linux maintenance until the Linux refere
 - Keep the Phase 3 and 4.1 comparisons. Run native GTK with orchestration enabled and an instrumented transport. Measure UI timer gaps during slow ledger work. Check installed CLI integration independently.
 - Repeat the [77-case D32–D34 comparison](RECOVERY_GUARANTEES.md#phase-42-dispatch-and-ownership) on all three build formats. Inspect transport calls after worktree changes, verify producer identity after idle recovery and restart, and confirm that edited or refused decisions send exactly once after explicit reselection. Retain the worktree, competing reservation and hashing race controls separately.
 - Run the [68 peer worktree, effect and status cases](RECOVERY_GUARANTEES.md#phase-42-peer-worktrees-and-retired-decisions) on the Git export, source archive and Debian runtime. Keep the original 24 worktree controls. Require one initial launch for an unchanged target, zero attempts after a real target change and no second reservation during refresh. Verify reported retirement causes against the exact action in the ledger.
+
+## Phase 4.3 cycle prevention
+
+- Run `/usr/bin/python3 -B -m unittest -q test_cycle_*.py` on a disposable export and source rebuild. Load the same tests against the extracted runtime. Check the [owner exercise](ORCHESTRATION.md#phase-43-acceptance-plan) on both surfaces.
+- Compare exact transport attempts, assessment history and remaining allowances across Chat, Agents and the API. Require a matching attempt for both Agent starts. Retain the original manual controls, live authority checks and fixed benchmark.
+- Race for the last correction and restart on both sides of commit. An uncertain send permits no automatic retry. An unresolved dispute blocks dependent work. Check usable evidence, partial artifact references and the required owner decision after exhaustion.
+- Damage one record in a disposable plan and test an open and reopened handle. Require zero policy callbacks and sends. Recheck the ordered policy even if the row checksum is recomputed. Preserve earlier profiles until a plan is explicitly defined.

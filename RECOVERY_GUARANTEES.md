@@ -2,6 +2,10 @@
 
 Use this register before changing execution supervision, saved history, approvals or agent activity. Each row identifies a failure that has a permanent test. For a new defect, first reproduce it on the reported build with a control case. Record the first failing version only when an earlier version passed the same test. Keep the original fixture when adding neighbouring cases.
 
+## Phase 4.3 planned attempts
+
+The owner defines prerequisites once. After a failed build, changing the assignee, alternating earlier remedies or restarting cannot authorise an extra attempt. A missing or disputed result pauses dependent criteria. A confirmed result and the remaining allowances survive a handover. Check the [shared rules](cycle_policy.py) against the [policy tests](test_cycle_policy.py), [process and storage tests](test_cycle_integrity.py), [worker races](test_cycle_api.py) and [desktop comparison](test_cycle_desktop.py). Preserve the existing launch benchmark unchanged.
+
 ## Architectural guarantees
 
 Each independent review starts with this table. Each row describes an observable result, shared code that enforces it and the point at which the operator can act. Keep the IDs stable across releases.

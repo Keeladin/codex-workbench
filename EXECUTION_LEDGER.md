@@ -58,6 +58,18 @@ Schemas 1 and 2 record the lower of the objective and supplied project ceilings.
 
 For repeated reads only, each store may retain a SHA-256 digest of a successfully checked SQLite image up to 8 MiB. Schema, project and file checks still run. A changed image, a larger store or unavailable serialisation triggers full validation. No digest persists on disk. Every write replays the history regardless of earlier reads. Reading and hashing still scales with image size. Keep validation off the GTK event loop during desktop integration.
 
+## Phase 4.3 attempt history
+
+Within an owner plan the stable unit of work is the objective and its numbered criterion. A replacement has a new run and assignment ID and names the latest predecessor. Changing the caller, display label, transcript or worktree never resets the history. Amendments may adjust limits, but the plan pins the numbered criteria, deliverables, baseline and dependency graph.
+
+- Each initial assignment requires verified prerequisites. An unfinished criterion can have only one current attempt. The parent chain cannot delegate back to its own criterion.
+- A verified failure can lead to a correction. Record the hypothesis, expected effect, input revision and remedy. Compare remedies across the full criterion history using Unicode normalisation, case folding and collapsed spaces. A repeated remedy needs a separate, fresh progress receipt attached to the immediately preceding failed result. Different wording alone cannot establish semantic progress. Trusted adapters must use stable remedy identifiers and verify the underlying observations.
+- A confirmed transient problem can lead to an exact retry of the same input and remedy. A rejected start or verified retirement can be assessed as transient. A timeout, uncertain send, unattributed idle or abandoned session cannot establish a retryable failure. A dispute blocks its dependants until the owner supplies a new, conclusive receipt.
+- Every admitted attempt spends one lifetime assignment. Corrections and retries also spend separate objective-wide allowances. A new receipt never refunds an allowance. The plan explains which limit needs an owner decision. Only a new owner contract revision can raise that limit. Stop and checkpoint protections remain in force.
+- Assessment references describe independent observations. The ledger cannot establish the truth of an external claim or the equivalence of two free-text remedies. An artifact reference in an assessment confers no ownership or release rights. Check the separate artifact receipt before relying on its bytes.
+
+The first successful plan definition adds schema 3 in the same transaction. A failed transaction leaves the earlier schema intact. Existing manual histories remain readable. Older readers must refuse schema 3. Each plan, planned assignment, subsequent amendment and assessment is paired with one ordered change and a checksum over the record and its immutable scope. Reconstruct the plan in event order using the same dependency, assessment and budget rules as live admission. A checksum detects accidental edits. It cannot authenticate an entire rewritten database.
+
 ## Verification
 
 Run the focused suites with system Python from the source tree.
@@ -66,4 +78,4 @@ Run the focused suites with system Python from the source tree.
 /usr/bin/python3 -B -m unittest -v test_objective_contract test_execution_ledger test_ledger_storage test_ledger_crash test_ledger_lifetime test_ledger_integrity test_ledger_admission test_ledger_idle
 ```
 
-The crash suite ends disposable child processes abruptly and reads an independent transport witness or the real task store. Repeat with two processes claiming one action and two competing for the final slot. Run the comparisons in the [acceptance checklist](RELEASE_ACCEPTANCE.md) separately. Passing these tests establishes the storage and adapter contract. UI equivalence, provider limits and cross-project admission belong to Phase 4.2. Dependency cycles, correction and retry accounting and repeated remedies belong to Phase 4.3.
+The crash suite ends disposable child processes abruptly and reads an independent transport witness or the real task store. Repeat with two processes claiming one action and two competing for the final slot. Run the comparisons in the [acceptance checklist](RELEASE_ACCEPTANCE.md) separately. Passing these tests establishes the storage and adapter contract. See the [desktop comparisons](INTERNAL_API.md#engineering-checks) and the [cycle acceptance exercise](ORCHESTRATION.md#phase-43-acceptance-plan).

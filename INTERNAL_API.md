@@ -1,6 +1,6 @@
 # Phase 4.2 · Internal Orchestration API
 
-The owner accepted the [Phase 4.1 ledger](EXECUTION_LEDGER.md) at `1e32bc0`. This engineering candidate implements the [desktop integration plan](ORCHESTRATION.md#phase-42-integration). Linux v1.1.0 remains the distribution reference.
+The owner accepted the [Phase 4.1 ledger](EXECUTION_LEDGER.md) at `1e32bc0` and the [Phase 4.2 API](ORCHESTRATION.md#phase-42-acceptance) at `9e36174`. Linux v1.1.0 remains the distribution reference.
 
 ## Calling version 1
 
@@ -11,12 +11,25 @@ Each method receives a canonical project workspace and two callbacks, `done(valu
 | Purpose | Methods | Rule |
 | --- | --- | --- |
 | Manage objectives | `register_objective`, `amend_objective`, `inspect_objective`, `set_mode`, `usage` | Only the owner can change the contract. Prior versions retain their history. |
+| Define bounded work | `define_plan`, `assess`, `plan_status` | Bind dependencies before assigning work. Only trusted owner observations can satisfy a criterion. |
 | Assign and inspect | `assign`, `get_run`, `list_runs`, `changes_since`, `status` | A cursor is local to a project. Assignment never launches a provider. |
 | Reserve and attempt | `dispatch` | Supply an immutable Action, current authority and a one-shot adapter. Session creation, launch, steer, Stop and interactive replies share this path. |
 | Reconcile | `reconcile`, `receipt`, `reject`, `finish`, `reconcile_checkpoint` | Reading an uncertain action never resends it. A definitive reply requires exact correlation. |
 | Identify a deliverable | `register_artifact`, `inspect_artifact` | Bind an output digest and size to a completed task and its exact execution. Reject unsafe paths, stale producers and changed claims. The receipt alone cannot prove authorship, test success or permission to publish. |
 
 The internal `submit` hook runs trusted bookkeeping on the worker. It must never receive arbitrary model code. A caller string grants no authority. Artifact registration is available to trusted callers through the API. This phase has no automatic packaging or delivery workflow.
+
+## Phase 4.3 planned work
+
+A trusted adapter can opt an objective into a plan before its first assignment. Use the same workspace, callbacks and worker as the other commands.
+
+1. Register the contract. Call `define_plan(workspace, objective_id, version, dependencies, caller=owner, ...)`. For three numbered criteria, `((), (1,), (1, 2))` means build first, test after build, then package after both checks pass. Cycles, missing entries, duplicate edges and unknown criteria are invalid.
+2. Supply a frozen `Attempt` to `assign` or to `dispatch` with the run. Include the same run and attempt on every planned start. Use the opaque input revision as the launch reference. Session creation has its own lease. Admission consumes an assignment once even if dispatch is delayed.
+3. Use `PlannedStart(contract, run, attempt)` as the `planned` argument to the desktop RPC adapter. Chat needs a selected thread. A planned Agent carries the same context from session creation to launch. A pinned Git baseline requires a verified worktree. The adapter checks live identity, permissions and unchanged input again before transport.
+4. Reconcile the precise terminal result, then use `assess(workspace, assessment, caller=owner, ...)`. The trusted adapter must verify the evidence, including any claimed progress. A worker report, output reference or ordinary turn completion cannot certify success. Preserve a dispute and resolve it with a fresh assessment.
+5. Read `plan_status` for the outstanding checks, specific next decisions, run lineage, reports, partial artifact references and remaining budgets. It returns a detached snapshot. A later launch still needs fresh admission, supervision and capacity checks.
+
+Planned work uses the [durable cycle rules](EXECUTION_LEDGER.md#phase-43-attempt-history). Existing manual prompts stay separate. This milestone adds no scheduler, plan editor, independent verifier service or autonomous retry loop.
 
 ## Desktop transactions
 
@@ -44,7 +57,7 @@ A private client file lock protects the interval before a session ID exists. A d
 
 Capture the outstanding claim before probing the runtime. Ignore late, foreign or changed observations. Fresh verified idle can release an unchanged claim as `idle-unattributed` without asserting completion or granting ownership. A recovered Agent thread returns to Recheck. A verified terminal result closes only its own execution. A restart never grants permission to repeat a launch, steer, answer or approval.
 
-Keep all execution state private. Back up the profile before testing. New lifecycle events extend schema 2 and older engineering readers may refuse a profile written by this revision. Never clear a ledger to bypass an integrity error. Retain the profile for examination.
+Keep all execution state private. Back up the profile before testing. Defining the first plan upgrades that project's private ledger to schema 3. Older engineering builds refuse the upgraded ledger. Never clear a ledger to bypass an integrity error. Retain the profile for examination.
 
 ## Engineering checks
 
