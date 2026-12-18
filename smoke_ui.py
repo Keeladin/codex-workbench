@@ -1356,6 +1356,62 @@ def main():
             accept_once((pending,),"+FRESH")
             print("PASS D17/D18 stale file approvals and full preview recovery",thread,flush=True)
 
+            def decline_once(*stale):
+                button=approve_once(rows)
+                assert not button.is_sensitive()
+                for prior in (*stale,button):prior.emit("clicked")
+                assert len(rpc.responses)==before
+                decline,=[b for b in widgets(rows,Gtk.Button) if b.get_label()=="Decline"]
+                assert decline.is_sensitive()
+                decline.emit("clicked");decline.emit("clicked")
+                assert rpc.responses[before:]==[(rid,{"decision":"decline"})]
+
+            # D18. A failed read leaves a pinned revision. A fresh completion
+            # retires it even if a later snapshot calls that same item active.
+            rid+=1;before=len(rpc.responses)
+            ended=dict(patch_item("ENDED"),id="ended-op")
+            params=dict(scope,itemId=ended["id"])
+            win.handle_message(dict(id=rid,method="item/fileChange/requestApproval",params=params))
+            missing=approve_once(rows)
+            assert not missing.is_sensitive()
+            start_read()
+            notification("item/started",dict(params,item=ended))
+            win.handle_message({"id":rpc.calls[-1][0],"error":{"message":"History unavailable"}})
+            assert not approve_once(rows).is_sensitive()
+            start_read()
+            respond("thread/turns/list",dict(data=[dict(live,items=[dict(ended,status="completed")])]))
+            closed=approve_once(rows)
+            assert not closed.is_sensitive()
+            start_read()
+            respond("thread/turns/list",dict(data=[dict(live,items=[ended])]))
+            decline_once(missing,closed)
+            print("PASS D18 completed preview stays closed after failed read and replay",thread,flush=True)
+
+            # D19. Isolate the full cache from the other checks on this turn.
+            # Fill to the real boundary, then route the overflow through GTK.
+            from unittest.mock import patch
+            from permission_policy import FilePreviews, _RETIRED_FILE_LIMIT
+            owner=win if rows is win.approval_rows else pool.selected()
+            cwd=str(project) if owner is win else owner.data["cwd"]
+            with patch.object(owner,"file_previews",FilePreviews()) as cache:
+                for i in range(_RETIRED_FILE_LIMIT):
+                    item=dict(old,id=f"closed-{i}",status="completed")
+                    cache.observe("item/completed",dict(threadId=thread,turnId=turn,item=item))
+                assert len(cache.retired_files)==_RETIRED_FILE_LIMIT and not cache.retirement_full
+                rid+=1;before=len(rpc.responses)
+                command=dict(scope,itemId="request-only",command="echo fixture",cwd=cwd)
+                win.handle_message(dict(id=rid,method="item/commandExecution/requestApproval",params=command))
+                original=approve_once(rows)
+                assert original.is_sensitive()
+                overflow=dict(old,id="overflow",status="completed")
+                notification("item/completed",dict(threadId=thread,turnId=turn,item=overflow))
+                assert cache.retirement_full and approve_once(rows) is not original
+                text=[label.get_text() for label in widgets(rows,Gtk.Label)]
+                text.extend(view.get_buffer().props.text for view in widgets(rows,Gtk.TextView))
+                assert any("limit" in part.lower() or "capacity" in part.lower() for part in text)
+                decline_once(original)
+            print("PASS D19 exhausted retention disables approval with reason and preserves decline",thread,flush=True)
+
         def launch_command(cwd):
             return dict(id="inline-command",type="commandExecution",status="inProgress",command="echo other",cwd=cwd)
 

@@ -18,6 +18,7 @@ This is the original intake for each issue. Use `list` for the current dispositi
 | D16 | Phase 2 | G02 | Inline launch operations can contradict an actionable approval | High · hold |
 | D17 | Phase 2.2 | G02 | Conflicting history received during Recheck could enable approval of an older file revision | High · hold |
 | D18 | Phase 2.2 | G02 | Completed changes occupied all 512 preview slots and prevented review of fresh work | Medium · schedule |
+| D19 | Phase 2.3 | G02 | A command approval button stayed enabled after the operation evidence limit made the command unverifiable | Low · backlog |
 
 The independent review of `f9efc63` found the same failures on `29d05c4`. Their introduction is unknown. The original 48 comparisons all passed on the candidate. Another 21 of 38 exploratory cases passed. Keep these groups separate and preserve the original fixtures for the next correction.
 
@@ -30,6 +31,8 @@ The [Phase 2.1 comparison](RECOVERY_GUARANTEES.md#phase-21-execution-evidence-co
 Independent review reopened D15 and D16 on `5149b41`. D15 includes the resolution-before-request order in Agents. D16 includes repeated starts after acknowledgement and reappearance of evicted operations. These cases also failed on older controls. The [Phase 2.2 matrix](RECOVERY_GUARANTEES.md#phase-22-evidence-ingestion-and-retention) records the fixed benchmark. The independent reviewer verified and closed both on `6b77ef8` after all 544 cases passed.
 
 D17 and D18 also reproduced on `5149b41`. The first affected revision is unknown. Keep the [Phase 2.3 comparison](RECOVERY_GUARANTEES.md#phase-23-file-revision-integrity-and-preview-retention) separate from the fixed benchmark. Recheck an established turn with conflicting revisions, then confirm the correct revision. Exercise a fresh request after 511, 512 and 513 completions. Until the independent reviewer verifies the candidate, decline disputed changes and use a fresh turn when the review limit is reached.
+
+Independent review closed D17 on `9c50d7c` and confirmed the D18 capacity fix. The reviewer reopened D18 as a High acceptance failure when a completed file operation reopened after a failed read. D19 covers a separate display inconsistency at the retention limit. The [Phase 2.4 comparison](RECOVERY_GUARANTEES.md#phase-24-operation-lifecycle-finality) records both controls and the developer retest. D18 blocks distribution until independently verified and closed.
 
 ## Where findings live
 

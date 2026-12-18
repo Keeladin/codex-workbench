@@ -132,6 +132,18 @@ class FilePreviews:
             return True
         return bool(self.retired_files and self._file_id(key) in self.retired_files)
 
+    @property
+    def review_limits(self):
+        """Only transitions across these limits affect unrelated decisions."""
+        return self.retirement_full,self.truncated,self.evicted is None
+
+    def affected_reviews(self,before,touched):
+        if before==self.review_limits:return touched
+        # A request can be complete enough to display before its item arrives.
+        # On evidence loss refresh those cards too, preserving pinned reviews.
+        pending=(k for k in self.expected if k not in self.files and k not in self.observed)
+        return tuple(dict.fromkeys((*touched,*pending)))
+
     def _admit_file(self,key):
         if key in self.files:return True
         if self._retired(key):return False
@@ -228,8 +240,10 @@ class FilePreviews:
         if method not in REVIEWABLE or not all(isinstance(k,str) and valid_id(k) for k in key):
             return approval_preview(method,params,None)
         if self._retired(key):
-            return ("Unavailable operation","This operation ended or its review limit was reached.",
-                    False,"Decline this request and use a new turn if the change is still needed.")
+            reason=("Review limit reached. This operation cannot be verified." if self.retirement_full
+                    else "This operation ended or its review limit was reached.")
+            return ("Unavailable operation",reason,False,
+                    "Decline this request and use a new turn if the change is still needed.")
         observed=self.observed.get(key)
         if method==COMMAND_APPROVAL:
             # Only fill missing fields from a known command. Pin those values
@@ -357,6 +371,21 @@ class FilePreviews:
         self.files[key]=_FileRevision(text,updated,verified,pending)
         return key
 
+    def _confirmed_file_end(self,key,item,disputes,revisions):
+        """A stable, exact completion is final even while approval is withheld."""
+        if (item.get("status") not in ("completed","failed","declined")
+                and item.get("completedAtMs") is None):
+            return False
+        entry=self.files.get(key)
+        if entry is not revisions.get(key) or self.conflicts.get(key) is not disputes.get(key):
+            return False  # The reply predates a new revision or contradiction.
+        # Preserve terminal-only history for an uncontested operation. A
+        # pinned or disputed patch instead requires the exact revision, even
+        # when it has never had a successful active read.
+        if key not in self.conflicts and (entry is None or not entry.must_match):
+            return True
+        return bool(entry and entry.text and entry.text==_patch_text(item.get("changes")))
+
     def reconcile(self,thread,turn,*,started=None):
         disputes,observations,epoch,revisions=started if started is not None else self.start_check()
         # The read can settle earlier losses only. Loading the verified
@@ -374,11 +403,7 @@ class FilePreviews:
                 if item.get("type")!="fileChange":continue
                 if item.get("status")=="inProgress" and _active_item(item):
                     current[key]=_patch_text(item.get("changes"))
-                elif ((item.get("status") in ("completed","failed","declined") or item.get("completedAtMs") is not None)
-                      and key not in self.conflicts and self.files.get(key) is revisions.get(key)
-                      and (key not in self.files or not self.files[key].must_match)):
-                    # Uncontested completed history also retires an identity.
-                    # Never overwrite live evidence that raced the read.
+                elif self._confirmed_file_end(key,item,disputes,revisions):
                     self._retire_file(key)
         for key,entry in list(self.files.items()):
             if key[:2]!=scope:continue

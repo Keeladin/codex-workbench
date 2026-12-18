@@ -69,6 +69,12 @@ A Recheck snapshots immutable revisions alongside the command observations. Comp
 
 A live preview uses one of 512 payload slots. An observed completion or uncontested terminal history releases the payload immediately, even if the server has yet to resolve the decision. Preserve the request binding until resolution. Remember up to 8,192 SHA-256 digests of scoped thread, turn and item identities, with no file content. A retired identity cannot reopen through a start, patch update, history read or change of operation type. If every payload slot is live, withhold the unretained file identity. If retirement evidence fills, withhold unfamiliar operations until reset. Existing reviews keep their evidence. The operator can decline and start a new turn.
 
+### Operation lifecycle finality
+
+Verify the lifetime of an operation separately from its eligibility for approval. A failed read can leave a patch pinned before it was ever actionable. When fresh, complete history confirms the exact pinned revision ended, retire its scoped identity immediately. A previous dispute may already have existed when the read began. A revision change or a new dispute during that read prevents it from retiring the live patch. Preserve the request until resolution or decline. Neither later active history nor a new button can revive a retired operation.
+
+Both supervisors use the shared event path to refresh reviews when evidence limits change. On overflow, an affected request awaiting its first item must show the reason and disable acceptance immediately. Decline stays available. An observed command with unchanged evidence retains its approval control. Duplicate completions use no additional slots.
+
 Run the [fixed benchmark](test_launch_boundaries.py) and [long-turn controls](test_evidence_retention.py) in addition to the original [launch tests](test_launch_consistency.py). Keep new adversarial traces separate from the original benchmark.
 
 ## Decision boundary

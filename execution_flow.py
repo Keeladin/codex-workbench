@@ -58,12 +58,15 @@ def observe_review_event(previews, event, thread, ident, *, checking=False):
     if (not thread or not ident or "id" in event or method not in REVIEW_EVENTS
             or params.get("threadId") != thread or event_turn(event) != ident):
         return ()
+    before = previews.review_limits
     if method == START:
         turn = params["turn"]
         validate_lifecycle(method, thread, turn, params)
-        return previews.observe_turn(thread, turn, checking=checking)
-    key = previews.observe(method, params, checking=checking)
-    return (key,) if key else ()
+        touched = previews.observe_turn(thread, turn, checking=checking)
+    else:
+        key = previews.observe(method, params, checking=checking)
+        touched = (key,) if key else ()
+    return previews.affected_reviews(before, touched)
 
 
 def validated_ack(result, thread, retired):

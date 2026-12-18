@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import patch
 
+from execution_flow import observe_review_event
 from permission_policy import COMMAND_APPROVAL, FILE_APPROVAL, FilePreviews
 
 SCOPE = dict(threadId="thread", turnId="turn")
@@ -110,6 +111,116 @@ class RevisionIntegrity(unittest.TestCase):
             self.assertIsNone(cache.item(REQUEST))
         cache.reconcile("thread", turn(file("+B")))
         self.assertTrue(cache.available(REQUEST))
+
+
+class OperationFinality(unittest.TestCase):
+    def test_exact_completion_after_failed_or_conflicting_read_is_final(self):
+        for source in ("item", "turn", "patch"):
+            for prior in ("failed", "conflict"):
+                for end in (dict(status="completed"), dict(status="failed"),
+                            dict(status="declined"), dict(completedAtMs=123)):
+                    with self.subTest(source=source, prior=prior, end=end):
+                        cache = FilePreviews()
+                        live = file("+B")
+                        key = cache.key(REQUEST)
+                        self.assertFalse(cache.preview(FILE_APPROVAL, REQUEST)[2])
+                        read = cache.start_check()
+                        if source == "item":
+                            cache.observe("item/started", dict(SCOPE, item=live), checking=True)
+                        elif source == "turn":
+                            cache.observe_turn("thread", turn(live), checking=True)
+                        else:
+                            cache.observe("item/fileChange/patchUpdated",
+                                          dict(REQUEST, changes=live["changes"]), checking=True)
+                        if prior == "conflict":
+                            cache.reconcile("thread", turn(file("+A")), started=read)
+                        # Otherwise the read failed without producing a snapshot.
+                        self.assertFalse(cache.preview(FILE_APPROVAL, REQUEST)[2])
+                        cache.reconcile("thread", turn(dict(live, **end)), started=cache.start_check())
+                        self.assertNotIn(key, cache.files)
+                        self.assertIn(key, cache.expected)
+                        self.assertFalse(cache.preview(FILE_APPROVAL, REQUEST)[2])
+                        cache.retire(REQUEST, [])
+                        self.assertFalse(cache.expected)
+                        start(cache, live)
+                        cache.observe("item/fileChange/patchUpdated", dict(REQUEST, changes=live["changes"]))
+                        cache.reconcile("thread", turn(live))
+                        self.assertFalse(cache.preview(FILE_APPROVAL, REQUEST)[2])
+
+    def test_uncontested_terminal_history_still_retires_without_patch_payload(self):
+        cache = FilePreviews()
+        start(cache, file("+A"))
+        cache.reconcile("thread", turn(dict(id="op", type="fileChange", status="completed")))
+        cache.reconcile("thread", turn(file("+A")))
+        self.assertFalse(cache.preview(FILE_APPROVAL, REQUEST)[2])
+
+    def test_older_read_or_conflict_cannot_end_a_new_revision(self):
+        live = file("+B")
+        done = dict(live, status="completed")
+        for change in ("identical revision", "conflict", "older patch", "foreign", "partial", "missing"):
+            with self.subTest(change=change):
+                cache = FilePreviews()
+                cache.observe_turn("thread", turn(live), checking=True)
+                read = cache.start_check()
+                reply = turn(done)
+                if change == "identical revision":
+                    cache.observe_turn("thread", turn(live), checking=True)
+                elif change == "conflict":
+                    cache.invalidate(REQUEST)
+                elif change == "older patch":
+                    reply = turn(file("+A", status="completed"))
+                elif change == "foreign":
+                    reply = turn(dict(done, turnId="other"))
+                elif change == "partial":
+                    reply["itemsView"] = "summary"
+                else:
+                    reply = turn(dict(done, changes=[]))
+                cache.reconcile("thread", reply, started=read)
+                self.assertFalse(cache.preview(FILE_APPROVAL, REQUEST)[2])
+                cache.reconcile("thread", turn(live))
+                self.assertTrue(cache.preview(FILE_APPROVAL, REQUEST)[2])
+
+    def test_limit_transition_refreshes_only_exposed_requests(self):
+        with patch("permission_policy._RETIRED_FILE_LIMIT", 1):
+            for inline in (False, True):
+                with self.subTest(inline=inline):
+                    cache = FilePreviews()
+                    seen = dict(REQUEST, command="pwd", cwd="/tmp")
+                    pending = dict(seen, itemId="other")
+                    start(cache, dict(id="op", type="commandExecution", command="pwd", cwd="/tmp"))
+                    self.assertTrue(cache.preview(COMMAND_APPROVAL, seen)[2])
+                    shown = cache.preview(COMMAND_APPROVAL, pending)
+                    self.assertTrue(shown[2])
+                    def end(ident):
+                        item = file("+done", ident, "completed")
+                        event = (dict(method="turn/started", params=dict(threadId="thread", turn=turn(item)))
+                                 if inline else dict(method="item/completed", params=dict(SCOPE, item=item)))
+                        return observe_review_event(cache, event, "thread", "turn")
+                    self.assertNotIn(cache.key(pending), end("first"))
+                    self.assertNotIn(cache.key(pending), end("first"))
+                    affected = end("overflow")
+                    self.assertIn(cache.key(pending), affected)
+                    self.assertNotIn(cache.key(seen), affected)
+                    self.assertTrue(cache.preview(COMMAND_APPROVAL, seen)[2])
+                    self.assertNotIn(cache.key(pending), end("another"))
+                    disabled = cache.preview(COMMAND_APPROVAL, pending)
+                    self.assertFalse(disabled[2])
+                    self.assertIn("limit", disabled[1])
+                    token = object()
+                    self.assertFalse(cache.can_accept(COMMAND_APPROVAL, pending, None, shown, token, token))
+                    cache.clear()
+                    self.assertTrue(cache.preview(COMMAND_APPROVAL, pending)[2])
+
+    def test_first_eviction_also_refreshes_request_only_commands(self):
+        cache = FilePreviews()
+        pending = dict(REQUEST, command="pwd", cwd="/tmp")
+        self.assertTrue(cache.preview(COMMAND_APPROVAL, pending)[2])
+        with patch("permission_policy._EVIDENCE_LIMIT", 1):
+            for i in range(2):
+                event = dict(method="item/started", params=dict(SCOPE, item=dict(id=str(i), type="agentMessage")))
+                touched = observe_review_event(cache, event, "thread", "turn")
+                self.assertEqual(cache.key(pending) in touched, bool(i))
+        self.assertFalse(cache.preview(COMMAND_APPROVAL, pending)[2])
 
 
 class PreviewRetention(unittest.TestCase):

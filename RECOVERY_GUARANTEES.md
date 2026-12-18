@@ -39,7 +39,8 @@ The first observed version is evidence of a failure by that version. A regressio
 | D15 | G01, G03 | A request preceded idle, renewed activity and a delayed reply for the same turn. Chat passed these orders on `a275a4b` and regressed on `2348389`. Agents already failed on `8a5385e`. | Record execution identity before filtering decisions, even if the resolution preceded the request in Agents. Require fresh verification. Keep initial idle and uninterrupted launches as controls. |
 | D16 | G02 | Activity saw the operation in the launch reply, but approval checks only saw live notices. The same injected command, directory, type and completion conflicts failed on all three reviewed builds. Introduction unknown. | Stage launch evidence once. Validate later start snapshots through the same path and retain uncertainty across eviction. Only fresh matching verification can settle a dispute. Protect newer patches and stale controls. |
 | D17 | G02 | An in-flight read could overwrite live patch B with stale A. The operation check compared the file type after replacing the revision. | Phase 2.3 compares exact immutable revisions before replacement, keeps conflicts across reads and applies resume notices once in order. |
-| D18 | G02 | Completed file operations exhausted the separate 512-entry payload cache. Rechecking could never admit the next patch. | Phase 2.3 frees terminal payloads and retains bounded identity evidence independently of pending requests and live previews. |
+| D18 | G02 | Completed file operations exhausted 512 preview slots. A separate path ignored a fresh completion for a pinned patch after a failed read. | Phase 2.3 frees payloads. Phase 2.4 retires the exact completed revision even if it never became actionable. Test late active replay and a racing older completion separately. |
+| D19 | G02 | When retention filled, the click guard rejected a command that still looked actionable. | Refresh requests without item evidence at the transition. Show why acceptance is unavailable, preserve decline and keep observed commands usable. |
 
 ## Supervision branch
 
@@ -148,6 +149,26 @@ The independent review closed D15 and D16 on `6b77ef8`. The two new findings als
 | Separate exploratory total | 340/388 | 388/388 |
 
 The [revision tests](test_file_revisions.py) cover failed and incomplete reads, a new item and a repeated turn start during the same read, conflicting retries, retention limits, terminal replay and request resolution after completion. The [GTK tests](smoke_ui.py) exercise detached and freshly rendered buttons in both panels. No real operation is authorised. Review the [shared rules](SUPERVISION.md#file-revisions-during-verification) before changing cache bounds or approval handling. Developer results require independent verification.
+
+## Phase 2.4 operation lifecycle finality
+
+The independent review of `9c50d7c` closed D17 and confirmed that capacity recovered at 512 previews. It reopened D18 because an operation with a pinned patch could reappear after fresh history confirmed completion. D19 affected the command button at the retirement limit. Both findings also occurred on `6b77ef8`. The first affected revision is unknown.
+
+| Separate suites and lifecycle groups | Phase 2.3 control | Phase 2.4 developer |
+| --- | ---: | ---: |
+| Fixed benchmark | 544/544 | 544/544 |
+| Previous exploratory suite | 388/388 | 388/388 |
+| Completion after failed verification | 20/32 | 32/32 |
+| Completion after retry | 24/48 | 48/48 |
+| Completion racing a new patch | 12/12 | 12/12 |
+| Retirement limit and command controls | 12/16 | 16/16 |
+| Resolution order | 16/16 | 16/16 |
+| Revision retries | 192/192 | 192/192 |
+| Mixed notification sources | 16/16 | 16/16 |
+| Retired identity replay | 48/48 | 48/48 |
+| Separate lifecycle suite total | 340/380 | 380/380 |
+
+Compare the same named cases and simulated callback effects on both revisions. All 1,272 previously passing cases retained their recorded effects. The [policy tests](test_file_revisions.py) cover exact and stale completions, fresh disputes, request resolution, overflow and reset. The [native tests](smoke_ui.py) check both supervisors with detached and current buttons. Expect zero accepts for ended work and exactly one decline. These developer results require independent verification before sign-off.
 
 ## Verification matrix
 
