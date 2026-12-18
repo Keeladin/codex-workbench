@@ -1327,7 +1327,7 @@ class Workbench(Adw.ApplicationWindow):
         self.render_approvals();self.update_controls()
         try:
             if not self.rpc:raise RuntimeError("App-server disconnected")
-            if not self.resolved_requests.reply_once(self.rpc,request_id,record,{"decision":decision}):return
+            if not self.resolved_requests.reply_once(self.rpc,request_id,record,{"decision":decision},user=True):return
             self.log("Approval decision sent: "+decision+" · "+record["title"])
         except Exception:
             self.log("Approval delivery failed or uncertain. Do not retry automatically.")
@@ -1382,7 +1382,7 @@ class Workbench(Adw.ApplicationWindow):
         self.remove_questions(ident)
         self.refresh_request_controls()
         try:
-            if not self.resolved_requests.reply_once(self.rpc,ident,record,payload):return
+            if not self.resolved_requests.reply_once(self.rpc,ident,record,payload,user=True):return
             self.log("Agent questions skipped." if skip else "Agent answers submitted.")
         except Exception:
             self.session.phase="uncertain"
@@ -3113,6 +3113,7 @@ class Workbench(Adw.ApplicationWindow):
                 self.session.bound_policy=(turn["id"],("read-only","never"))
             self.ensure_agent_turn(turn,"running")
             self.workflow.turn_started(turn)
+            if acknowledged:event_trace.launch_bound(self,None,turn['id'])
             self.prune_turn_requests()
             if acknowledged:self.accept_submission(turn["id"])
             self.set_status("Agent running")

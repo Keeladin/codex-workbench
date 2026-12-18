@@ -255,11 +255,12 @@ class RequestLedger:
         if thread and valid_id(ident):
             self._retire(thread, turn, ident)
 
-    def reply_once(self, rpc, ident, params, payload=None):
+    def reply_once(self, rpc, ident, params, payload=None, *, user=False):
         """Reserve a response before sending. A send error can mean delivery was uncertain."""
         if self.matches(ident, params):
             return False
         self._retire(params.get("threadId"), params.get("turnId"), ident)
+        event_trace.reserve(ident, payload, user=user)
         self.dispatch_reserved(rpc, ident, payload)
         return True
 

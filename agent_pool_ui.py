@@ -384,6 +384,7 @@ class AgentPool(Gtk.Box):
                         self.changed(True)
                         return
                     flow.prepare_reviews(turn,job.file_previews)
+                    event_trace.launch_bound(self.owner,job,turn['id'])
                     self.turn(job,turn)
                     self.drain_events(job,True,terminal=turn["status"] in TERMINAL)
                 def turn_failed(kind):
@@ -705,7 +706,7 @@ class AgentPool(Gtk.Box):
         if not self.can_answer_questions(ident) or self.request_job(ident) is not job:return
         scope={"threadId":job.data["thread"],"turnId":job.requests[ident]["turn"]}
         self.remove_request(job,ident)
-        try:self.owner.resolved_requests.reply_once(self.owner.rpc,ident,scope,payload)
+        try:self.owner.resolved_requests.reply_once(self.owner.rpc,ident,scope,payload,user=True)
         except Exception:job.data["status"]="unverified";self.changed(True);return
         self.changed()
 

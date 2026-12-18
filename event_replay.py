@@ -36,7 +36,103 @@ def fields(row, names):
     require(type(row) is dict and row.keys() == set(names.split()))
 
 
-def _intent(effect, frame, surface, prior, replied, captures):
+_BUTTONS = frozenset(("accept", "decline", "cancel", "answer", "skip"))
+
+
+def _verify_bindings(frame, prior):
+    """Check the selected decisions against the ordered effects of this frame.
+
+    Rebuild obligations from the click, one-shot ledger, task ownership and
+    terminal policy. Never infer user authority from an outgoing response.
+    """
+    for rows in (frame["assignments"], frame["reservations"], frame["checkpoints"]):
+        require(type(rows) is list and len(rows) <= MAX_INTENTS)
+    _verify_responses(frame, prior)
+    _verify_checkpoints(frame)
+
+
+def _verify_responses(frame, prior):
+    seq = frame["seq"]
+    event, selection = frame["event"], frame["selection"]
+    require(optional(selection) and (event in _BUTTONS) == (selection is not None))
+    reservations = frame["reservations"]
+    expected = []
+    for row in reservations:
+        fields(row, "user request action")
+        action, request = row["action"], row["request"]
+        require(type(row["user"]) is bool and identifier(request) and action in RESPONSES)
+        if row["user"]:
+            if (event != action or selection != request or
+                    not request_allowed(prior, request, action) or
+                    any(r["request"] == request for r in frame["after"]["requests"])):
+                raise Divergence(seq, "response authority")
+        elif selection is not None or action not in ("decline", "deny", "reject"):
+            raise Divergence(seq, "automatic refusal")
+        expected.append(dict(kind="response", request=request, action=action))
+    require(optional(frame["conflict"]))
+    if frame["conflict"] is not None:
+        refusal = dict(kind="response", action="reject", request=frame["conflict"])
+        if refusal not in frame["intents"]:
+            raise Divergence(seq, "missing conflict rejection")
+        expected.append(refusal)
+    responses = [i for i in frame["intents"] if i["kind"] == "response"]
+    if responses != expected:
+        raise Divergence(seq, "reserved response")
+    if selection is not None and not responses:
+        def pending(side):
+            return any(r["request"] == selection for r in frame[side]["requests"])
+        if pending("before") and not pending("after"):
+            raise Divergence(seq, "missing selected response")
+
+
+def _verify_checkpoints(frame):
+    seq, event, before = frame["seq"], frame["event"], frame["before"]
+    links = frame["assignments"]
+    launch = frame["launch"]
+    for link in links + ([launch] if launch is not None else []):
+        fields(link, "thread turn task")
+        require(all(identifier(v) for v in link.values()))
+    if launch is not None and (event != "reply" or not before["state"]["launching"] or
+                               launch["thread"] != before["state"]["thread"]):
+        raise Divergence(seq, "launch binding")
+    require(len({(r["thread"], r["turn"]) for r in links}) == len(links))
+
+    writes = [i for i in frame["intents"] if i["kind"] == "checkpoint"]
+    require(len(writes) == len(frame["checkpoints"]))
+    if len({(i["mode"], i["thread"], i["turn"], i["task"]) for i in writes}) != len(writes):
+        raise Divergence(seq, "duplicate checkpoint")
+    for effect, proof in zip(writes, frame["checkpoints"]):
+        permitted = checkpoint_intent(proof, before["surface"], before["controls"]["connection"])
+        if permitted != effect:
+            raise Divergence(seq, "checkpoint assignment")
+        if effect["mode"] == "refresh":
+            # A late Git observation belongs to its original stored entry.
+            continue
+        state = before["state"]
+        binding = {k: effect[k] for k in ("thread", "turn", "task")}
+        assigned = binding == launch if state["launching"] else binding in links
+        if not assigned or state["thread"] != effect["thread"]:
+            raise Divergence(seq, "checkpoint ownership")
+        # Check every carrier, including Stop replies. An exact persisted
+        # assignment can outlive a cleared foreground execution.
+        if state["turn"] is not None and (not state["linked_task"] or
+                state["turn"] != effect["turn"] or state["assignment"] != effect["turn"]):
+            raise Divergence(seq, "execution ownership")
+        after = frame["after"]
+        if after["evidence"]["interrupt"] == effect["turn"]:
+            raise Divergence(seq, "unfinished interruption")
+        # A successful Stop reply alone does not mean the turn has ended.
+        # If its identity remains present, the terminal outcome must agree.
+        if (after["state"]["turn"] == effect["turn"] and
+                after["evidence"]["outcome"] != effect["outcome"]):
+            raise Divergence(seq, "unfinished execution")
+        if event == "turn/completed":
+            route = next((r for r in frame["intents"] if r["kind"] == "route"), None)
+            if not route or route["turn"] != effect["turn"] or route["thread"] != effect["thread"]:
+                raise Divergence(seq, "completion ownership")
+
+
+def _intent(effect, frame, surface, prior, replied):
     """Re-plan the route and check issued effects without executing any."""
     require(type(effect) is dict)
     kind = effect.get("kind")
@@ -65,10 +161,6 @@ def _intent(effect, frame, surface, prior, replied, captures):
         if key in replied:
             raise Divergence(seq, "duplicate response")
         replied.add(key)
-        if action in ("answer", "skip") and action != frame["event"]:
-            raise Divergence(seq, "question response")
-        if action in ("accept", "answer", "skip") and not request_allowed(prior, request, action):
-            raise Divergence(seq, "response authority")
     elif kind == "rpc":
         fields(effect, "kind action thread turn")
         require(effect["action"] in RPC and optional(effect["thread"]) and optional(effect["turn"]))
@@ -80,19 +172,7 @@ def _intent(effect, frame, surface, prior, replied, captures):
     elif kind == "checkpoint":
         fields(effect, "kind mode thread turn task outcome")
         require(all(identifier(effect[k]) for k in ("thread", "turn", "task")))
-        proof = next(captures, None)
-        before = frame["before"]
-        permitted = checkpoint_intent(proof, surface, before["controls"]["connection"])
-        if permitted != effect:
-            raise Divergence(seq, "checkpoint assignment")
-        if effect["mode"] == "create" and frame["event"] == "turn/completed":
-            # A completion can clear the live identity before saving. Compare
-            # against the incoming event and the association at entry as well.
-            state = before["state"]
-            route = next((r for r in frame["intents"] if r.get("kind") == "route"), None)
-            if (not route or route["turn"] != effect["turn"] or route["thread"] != effect["thread"]
-                    or (state["turn"] == effect["turn"] and not state["linked_task"])):
-                raise Divergence(seq, "completion ownership")
+        require(effect["mode"] in ("create", "refresh"))
     else:
         raise ValueError("Invalid intent")
 
@@ -110,7 +190,8 @@ def replay(record, expected=_NO_ORACLE):
         require(type(expected) is list and len(expected) == len(frames))
     results, replied, segment = [], set(), 0
     for seq, frame in enumerate(frames, 1):
-        fields(frame, "seq segment event replayed before after decision intents checkpoints conflict")
+        fields(frame, "seq segment event replayed before after decision intents checkpoints conflict "
+                      "selection reservations assignments launch")
         require(type(frame["segment"]) is int and max(1, segment) <= frame["segment"] <= segment + 1)
         segment = frame["segment"]
         require(type(frame["seq"]) is int and frame["seq"] == seq and type(frame["replayed"]) is bool)
@@ -122,21 +203,10 @@ def replay(record, expected=_NO_ORACLE):
         require(frame["after"]["surface"] == surface)
         if after != check_decision(frame["decision"]):
             raise Divergence(seq, "supervision policy")
-        require(type(frame["checkpoints"]) is list and len(frame["checkpoints"]) <= MAX_INTENTS)
         require(all(type(effect) is dict for effect in frame["intents"]))
-        captures = iter(frame["checkpoints"])
         for effect in frame["intents"]:
-            _intent(effect, frame, surface, before, replied, captures)
-        writes = [(i["mode"], i["thread"], i["turn"], i["task"])
-                  for i in frame["intents"] if i["kind"] == "checkpoint"]
-        require(len(writes) == len(frame["checkpoints"]))
-        if len(set(writes)) != len(writes):
-            raise Divergence(seq, "duplicate checkpoint")
-        require(optional(frame["conflict"]))
-        if frame["conflict"] is not None:
-            refusal = dict(kind="response", action="reject", request=frame["conflict"])
-            if refusal not in frame["intents"]:
-                raise Divergence(seq, "missing conflict rejection")
+            _intent(effect, frame, surface, before, replied)
+        _verify_bindings(frame, before)
         result = dict(seq=seq, segment=segment, surface=surface, event=frame["event"], replayed=frame["replayed"],
                       before=before, after=after, intents=frame["intents"])
         if expected is not _NO_ORACLE:
@@ -189,7 +259,7 @@ def main(args=None):
         print(str(exc), file=sys.stderr)
         return 1
     except (ValueError, TypeError, KeyError, OSError, RecursionError, OverflowError):
-        print("Invalid, incomplete or unreadable input. Use a v2 trace and a complete expectations array if supplied.", file=sys.stderr)
+        print("Invalid, incomplete or unreadable input. Use a v3 trace and a complete expectations array if supplied.", file=sys.stderr)
         return 2
     return 0
 

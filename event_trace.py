@@ -9,7 +9,7 @@ from pathlib import Path
 import secrets
 
 
-FORMAT = "workbench-events-v2"
+FORMAT = "workbench-events-v3"
 MAX_BYTES = 4 * 1024 * 1024
 MAX_FRAMES = 1024
 MAX_INTENTS = 64
@@ -43,6 +43,7 @@ class Trace:
         self._size = 256
         self._key = secrets.token_bytes(32)
         self._ids = {}
+        self._tasks = {}
 
     @property
     def count(self):
@@ -55,11 +56,15 @@ class Trace:
             raise ValueError("Invalid trace identifier")
         # Use a per-recording secret. Neither identifiers nor digests leave memory.
         digest = blake2b(encode([kind, raw]), key=self._key, digest_size=16).digest()
-        if digest not in self._ids:
-            if len(self._ids) >= 65535:
+        # Sampling task ownership at entry must not renumber request/turn
+        # aliases in independently authored expectations. Allocate from the
+        # opposite end of the same bounded identifier space.
+        table = self._tasks if kind == "task" else self._ids
+        if digest not in table:
+            if len(self._ids) + len(self._tasks) >= 65535:
                 raise ValueError("Identifier capacity reached")
-            self._ids[digest] = len(self._ids) + 1
-        return self._ids[digest]
+            table[digest] = 65535 - len(table) if kind == "task" else len(table) + 1
+        return table[digest]
 
     def drop(self):
         self.dropped = min(2147483647, self.dropped + 1)
@@ -96,6 +101,7 @@ def clear(owner):
     if t is not None:
         t.recording = False
         t._ids.clear()
+        t._tasks.clear()
         t._frames.clear()
         t._key = b""
         owner._event_trace = None
@@ -128,7 +134,7 @@ def export(owner):
 
 
 @contextmanager
-def track_action(owner, job, name, replayed=False):
+def track_action(owner, job, name, replayed=False, *, selection=None):
     """Each boundary gets its own effects, including nested queued deliveries."""
     t = current(owner)
     if t is None or not t.recording:
@@ -143,12 +149,14 @@ def track_action(owner, job, name, replayed=False):
         return
     frame = None
     try:
-        from replay_policy import facts, decide
+        from replay_policy import assignments, facts, decide
         if t._sequence >= MAX_FRAMES or name not in EVENTS:
             raise ValueError("Trace capacity reached or unknown event")
         t._sequence += 1
         frame = dict(seq=t._sequence, segment=t.segment, event=name, replayed=bool(replayed),
-                     before=facts(owner, job, t.alias), intents=[], checkpoints=[], conflict=None)
+                     before=facts(owner, job, t.alias), intents=[], checkpoints=[], conflict=None,
+                     selection=t.alias("request", selection), reservations=[], launch=None,
+                     assignments=assignments(owner, job, t.alias, MAX_INTENTS))
         t._open += 1
     except Exception:
         t.drop()
@@ -224,18 +232,35 @@ def conflict(ident):
             t.drop()
 
 
+def _action(payload):
+    if payload is None:
+        return "reject"
+    if isinstance(payload, dict):
+        if payload.get("decision") in ("accept", "decline", "cancel"):
+            return payload["decision"]
+        if "answers" in payload:
+            return "skip" if payload["answers"] == {} else "answer"
+        if payload.get("permissions") == {}:
+            return "deny"
+    raise ValueError("Unknown response")
+
+
+def reserve(ident, payload, *, user):
+    """Record the one-shot ledger decision separately from the RPC attempt."""
+    active = _active.get()
+    if active:
+        t, frame, _ = active
+        try:
+            if len(frame["reservations"]) >= MAX_INTENTS:
+                raise ValueError("Too many reserved responses")
+            frame["reservations"].append(dict(user=user, request=t.alias("request", ident),
+                                              action=_action(payload)))
+        except Exception:
+            t.drop()
+
+
 def response(ident, payload):
-    def project(alias):
-        action = "reject"
-        if isinstance(payload, dict):
-            if payload.get("decision") in ("accept", "decline", "cancel"):
-                action = payload["decision"]
-            elif "answers" in payload:
-                action = "skip" if payload["answers"] == {} else "answer"
-            elif "permissions" in payload:
-                action = "deny"
-        return dict(kind="response", action=action, request=alias("request", ident))
-    _append(project)
+    _append(lambda alias: dict(kind="response", action=_action(payload), request=alias("request", ident)))
 
 
 def outgoing(owner, job, method, params):
@@ -251,6 +276,30 @@ def outgoing(owner, job, method, params):
     else:
         with track_action(owner, job, "outgoing"):
             add()
+
+
+def launch_bound(owner, job, turn):
+    """A terminal launch can acquire and finish a task in one RPC callback."""
+    active = _active.get()
+    if active is None:
+        return
+    t, frame, subject = active
+    if subject is not job or t is not current(owner) or not t.recording:
+        return
+    try:
+        if job is None:
+            thread = owner.thread_id
+            captured = owner.workflow.capture.get((thread, turn))
+            task = captured and captured["id"]
+        else:
+            thread, task = job.data["thread"], job.data["task"]
+        if task:
+            if frame["launch"] is not None:
+                raise ValueError("Ambiguous launch")
+            frame["launch"] = dict(thread=t.alias("thread", thread), turn=t.alias("turn", turn),
+                                   task=t.alias("task", task))
+    except Exception:
+        t.drop()
 
 
 def checkpoint(owner, job, entry, *, outcome, activity, task, state=None, original=None):
@@ -306,20 +355,26 @@ def observe(name, *, agent=False):
                 if agent:
                     if name == "answer":
                         card = kwargs.get("card")
-                        job = self.jobs.get(card.job_id) if card is not None else self.request_job(args[0])
+                        job = (self.jobs.get(card.job_id) if card is not None
+                               else self.request_job(args[0] if args else kwargs["ident"]))
                     elif name == "recheck":
                         job = self.selected()
                     else:
-                        job = args[0]
+                        job = args[0] if args else kwargs["job"]
                     if job is None and name != "answer":
                         raise ValueError("Missing job")
                 else:
                     job = None
                 action = name
+                selection = None
+                if name in ("answer", "decision"):
+                    index = int(agent and name == "decision")
+                    key = "request_id" if name == "decision" and not agent else "ident"
+                    selection = args[index] if len(args) > index else kwargs[key]
                 if name == "answer" and (kwargs.get("skip", False) or len(args) > 2 and args[2]):
                     action = "skip"
                 if name == "decision":
-                    action = args[2 if agent else 1]
+                    action = args[index + 1] if len(args) > index + 1 else kwargs["decision"]
                     if action not in ("accept", "decline", "cancel"):
                         raise ValueError("Unknown decision")
             except Exception:
@@ -329,7 +384,7 @@ def observe(name, *, agent=False):
             if agent and job is None:
                 # Never attribute a retired callback to the selected agent.
                 return fn(self, *args, **kwargs)
-            with track_action(owner, job, action):
+            with track_action(owner, job, action, selection=selection):
                 return fn(self, *args, **kwargs)
         return recorded
     return wrap

@@ -206,3 +206,11 @@ The request ledger reserves each response before the shared dispatch hook record
 For checkpoints, retain the authorising state and task binding at the instant the adapter schedules a write. An observer records the actual candidate entry separately. Recompute permission with the same execution policy offline and compare the two. Bare capability at event entry or exit cannot substitute for this decision. A refresh uses the original stored association, even when the operator has moved to a different conversation.
 
 A supplied expectations array is mandatory for the independent comparison verdict. The [developer matrix](RECOVERY_GUARANTEES.md#phase-31-decision-evidence) and original benchmark remain separate gates.
+
+### Phase 3.2 decision verification
+
+Both adapters report the selected request at callback entry. The shared ledger records whether a response is reserved on behalf of a user or by automatic policy. The transport hook observes the actual attempt. Offline verification requires that all three agree, including permission to decline or cancel. A detached callback can remain inert. A conflict has its own reservation and must produce one rejection.
+
+Freeze task associations before dispatch. A terminal launch reply may create a new association during the same callback, so record it immediately after the supervisor accepts the launch. Verify an attempted checkpoint against its capture policy and the independent assignment on every event path. A pending Stop or a still-running execution cannot establish completion. A recovered assignment may outlive the foreground turn. Only a previously stored entry can authorise a Git refresh.
+
+The [paired checks](RECOVERY_GUARANTEES.md#phase-32-decision-verification) compare both surfaces. Keep independent expectations and store or transport observations separate from self-consistency checks.

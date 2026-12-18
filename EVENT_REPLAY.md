@@ -6,7 +6,7 @@ Use a short trace to answer a specific question. For example, did a delayed comp
 
 ## Recording compatibility
 
-Phase 3.1 exports `workbench-events-v2`. Older development traces lack the decision evidence needed to verify task writes and disputed requests. Capture the scenario again with the updated build. The verifier rejects earlier traces, even if their visible decisions match.
+Phase 3.2 exports `workbench-events-v3`. Earlier development traces lack independent request selections, one-shot reservations and task associations at entry. Capture the scenario again with the updated build. The verifier rejects earlier traces, even if their visible decisions match.
 
 ## Record a private trace
 
@@ -16,7 +16,7 @@ Phase 3.1 exports `workbench-events-v2`. Older development traces lack the decis
 4. Choose **Export** for a new local JSON snapshot. The application shows the full path. The file has owner-only permissions in the private `traces` directory beside preferences. It is excluded from support reports and distribution builds.
 5. **Clear** stops recording and releases the in-memory data. It leaves exported files in place. Remove those files when finished.
 
-The recorder keeps up to 1,024 frames, 64 intents per frame and 4 MiB of encoded data. Excess or failed observations count as dropped. Replay refuses incomplete snapshots. Clear and capture a shorter interval if any frames were dropped.
+The recorder keeps up to 1,024 frames, up to 64 intents, reservations and task links each per frame, and 4 MiB of encoded data. Excess or failed observations count as dropped. Replay refuses incomplete snapshots. Clear and capture a shorter interval if any frames were dropped.
 
 ## Verify offline
 
@@ -40,10 +40,10 @@ Use `--expect` for independent verification. Supply a JSON array with one object
 
 ## Interpreting an observation
 
-- A response marks an attempt after the request ID was reserved. A conflict requires a single recorded rejection, including when transport fails. A server resolution can legitimately produce no outgoing action.
+- A click records the selected request alias separately from the ledger reservation and the transport attempt. Approve, Decline, Cancel, Answer and Skip must match the selection and its permissions. A stale click can produce no response. Automatic refusals have no button selection. A conflict requires a single recorded rejection, including when transport fails. A server resolution can legitimately produce no outgoing action.
 - Submit and Skip share the same permission check and have distinct action labels. A delayed click on a detached question card cannot respond to a replacement with the same request ID.
-- A checkpoint uses the decision at the store boundary. Replay compares its task, execution, terminal outcome and activity with that decision. A later Git refresh can update the original checkpoint. Deleted or unchanged records do not generate new write attempts.
-- An attempt cannot establish delivery or durable storage. Independent tests compare the recorder with the simulated transport and disposable task store.
+- A checkpoint uses the decision at the store boundary. Replay compares its task, execution, terminal outcome and activity with that decision and the original assignment. This applies whether completion arrives before or after the Stop reply. A fast launch can establish its own binding within the reply. A recovered task needs the exact persisted association. A later Git refresh can update the original checkpoint. Deleted or unchanged records do not generate new write attempts.
+- Consistency alone cannot authenticate a trace. An attempt cannot establish delivery or durable storage. Independent tests compare the recorder with the simulated transport and disposable task store.
 
 If you supply `--expect`, the entire array must be present. An empty array, JSON `null` or an incomplete set of steps returns exit code 2. Omitting the option runs the consistency check alone.
 

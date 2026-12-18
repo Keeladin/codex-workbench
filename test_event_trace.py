@@ -66,6 +66,18 @@ class RecordedPolicy(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
+    def test_legacy_recordings_and_incomplete_decision_bindings_are_not_verifiable(self):
+        _, t = exercise(self.root)
+        for version in ("workbench-events-v1", "workbench-events-v2"):
+            with self.assertRaises(ValueError):
+                offline.replay(dict(t.snapshot(), format=version))
+        for key in ("assignments", "reservations", "selection", "launch"):
+            with self.subTest(key=key):
+                doc = t.snapshot()
+                del doc["frames"][1][key]
+                with self.assertRaises(ValueError):
+                    offline.replay(doc)
+
     def test_independent_contract_on_both_supervisors(self):
         for agent in (True, False):
             with self.subTest(agent=agent):
@@ -217,7 +229,8 @@ assert not set(sys.modules).intersection(('gi','backend','private_state','workfl
                 saved = dict(task=secret, thread=secret, turn=secret)
                 trace.checkpoint(win, None, dict(saved), task=secret, outcome="completed",
                                  activity=(secret, secret), original=saved)
-            trace.response(secret, {"decision": "decline", "text":secret})
+            # Exercise a real, automatic ledger refusal in the outer frame.
+            win.resolved_requests.reply_once(win.rpc, secret, {}, {"decision": "decline", "text":secret})
         data = t.snapshot()
         self.assertNotIn(secret, json.dumps(data))
         rows = offline.replay(data)

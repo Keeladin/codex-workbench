@@ -160,6 +160,39 @@ def execution_facts(state, evidence, alias):
                       interrupt=alias("turn", ticket.turn_id) if ticket else None))
 
 
+def assignments(owner, job, alias, limit):
+    """Freeze scoped task links before a handler can clear live state.
+
+    A resumed chat may have no live turn yet. Only its original pending
+    assignments count, never the currently selected task or newest message.
+    """
+    rows = {}
+
+    def add(thread, turn, task):
+        if not (thread and turn and task):
+            return
+        if rows.setdefault((thread, turn), task) != task or len(rows) > limit:
+            raise ValueError("Ambiguous or excessive checkpoint associations")
+
+    if job is not None:
+        data = job.data
+        add(data.get("thread"), data.get("assignment_turn"), data.get("task"))
+    else:
+        workflow = owner.workflow
+        thread = owner.session.state.thread
+        if thread:
+            for (key, turn), task in getattr(workflow, "capture", {}).items():
+                if key == thread:
+                    add(thread, turn, task["id"])
+            board = getattr(workflow, "board", None)
+            for task in board["tasks"] if board else ():
+                pending = task.get("pending")
+                if pending and pending["thread"] == thread:
+                    add(thread, pending["turn"], task["id"])
+    return [dict(thread=alias("thread", thread), turn=alias("turn", turn), task=alias("task", task))
+            for (thread, turn), task in rows.items()]
+
+
 def facts(owner, job, alias):
     """Only aliases, closed enums, counters and booleans cross the boundary."""
     pool = owner.agents

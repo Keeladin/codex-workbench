@@ -14,6 +14,7 @@ import event_trace
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parent / "packaging"), *sys.path]):
     import check_recovery as fixture
+    import check_approvals
 
 
 def captures(record):
@@ -167,6 +168,111 @@ class CheckpointTrace(unittest.TestCase):
                 doc = self.check_writes("create")
                 self.assertEqual(doc["frames"][-1]["event"], "reply")
                 self.rejects(doc, lambda d: captures(d)[0].update(turn=1111))
+
+    def completion_record(self, agent, linked, order):
+        """Drive the same interrupted turn to persistence on either side of Stop."""
+        with self.scenario(agent, linked):
+            if order == "direct":
+                self.complete()
+            else:
+                stop = self.win.agents.stop_dialog if agent else self.win.stop_turn
+                stop()
+                self.win.rpc.request.assert_called_once_with(
+                    "turn/interrupt", dict(threadId=fixture.THREAD, turnId=fixture.TURN))
+
+                def acknowledge():
+                    fixture.deliver(self.win, dict(id=101, result={}))
+
+                first, last = ((self.complete, acknowledge) if order == "completion first"
+                               else (acknowledge, self.complete))
+                first()
+                interim = self.check_writes()
+                decision = interim["frames"][-1]["decision"]
+                self.assertTrue(decision["busy"])
+                self.assertFalse(decision["can_checkpoint"])
+                self.assertEqual(self.store.load()["checkpoints"], [])
+                last()
+            doc = self.check_writes("create") if linked else self.check_writes()
+            self.assertEqual(len(self.store.load()["checkpoints"]), int(linked))
+            final = doc["frames"][-1]
+            self.assertEqual(final["event"], "reply" if order == "completion first" else "turn/completed")
+            self.assertEqual(final["before"]["state"]["linked_task"], linked)
+            return doc
+
+    def test_checkpoint_ownership_at_completion_and_stop_reply(self):
+        for agent, order in product((False, True), ("direct", "completion first", "reply first")):
+            with self.subTest(agent=agent, order=order):
+                linked = self.completion_record(agent, True, order)
+                unlinked = self.completion_record(agent, False, order)
+                donor = linked["frames"][-1]
+                entry = unlinked["frames"][-1]["before"]["state"]
+                write, = captures(linked)
+                for field in ("thread", "turn"):
+                    self.assertEqual(entry[field], write[field])
+
+                # A matching attempt and proof from another task board must not
+                # authorise a write for this otherwise identical unlinked turn.
+                for parts in ("attempt", "proof", "both"):
+                    with self.subTest(parts=parts):
+                        def borrow(doc):
+                            frame = doc["frames"][-1]
+                            if parts != "proof":
+                                frame["intents"].append(deepcopy(write))
+                            if parts != "attempt":
+                                frame["checkpoints"] = deepcopy(donor["checkpoints"])
+                        self.rejects(unlinked, borrow)
+
+                # Keep the write and its evidence intact. Only the execution at
+                # entry to the handler differs, even when that handler is a reply.
+                for field in ("linked_task", "assignment", "thread", "turn"):
+                    with self.subTest(field=field):
+                        value = False if field == "linked_task" else 1111
+                        self.rejects(linked, lambda d: d["frames"][-1]["before"]["state"].update({field: value}))
+
+    def test_write_cannot_move_ahead_of_completion_or_acknowledgement(self):
+        for agent, order in product((False, True), ("completion first", "reply first")):
+            with self.subTest(agent=agent, order=order):
+                doc = self.completion_record(agent, True, order)
+                for index in (0, 1):
+                    def move(d):
+                        target, source = d["frames"][index], d["frames"][-1]
+                        write, = captures(d)
+                        source["intents"].remove(write)
+                        target["intents"].append(write)
+                        target["checkpoints"] = source["checkpoints"]
+                        source["checkpoints"] = []
+                    self.rejects(doc, move)
+
+    def test_assignment_snapshot_independent_of_checkpoint_and_proof(self):
+        for agent in (False, True):
+            with self.subTest(agent=agent):
+                doc = self.completion_record(agent, True, "completion first")
+
+                def retarget(d):
+                    captures(d)[0]["task"] = 1111
+                    d["frames"][-1]["checkpoints"][0]["task"] = 1111
+
+                self.rejects(doc, retarget)
+                self.rejects(doc, lambda d: d["frames"][-1]["assignments"].clear())
+                self.rejects(doc, lambda d: d["frames"][-1]["assignments"][0].update(task=True))
+
+    def test_terminal_launch_binds_and_saves_within_a_single_reply(self):
+        from test_launch_consistency import LaunchConsistency
+        for agent, linked in product((False, True), repeat=2):
+            with self.subTest(agent=agent, linked=linked), tempfile.TemporaryDirectory() as home:
+                win, job, _, acknowledge = LaunchConsistency().launch(
+                    check_approvals, Path(home), agent, linked)
+                trace = event_trace.start(win)
+                with event_trace.track_action(win, job, "reply"):
+                    acknowledge(dict(turn=dict(id=check_approvals.TURN, status="completed",
+                                               itemsView="full", items=[])))
+                doc = trace.snapshot()
+                self.assertEqual(len(win.workflow.store.load()["checkpoints"]), int(linked))
+                self.assertEqual(len(captures(doc)), int(linked))
+                event_replay.replay(doc)
+                if linked:
+                    self.rejects(doc, lambda d: d["frames"][0].update(launch=None))
+                    self.rejects(doc, lambda d: d["frames"][0]["launch"].update(turn=1111))
 
     def test_pending_recovery_uses_only_confirmed_work(self):
         for agent, newer in product((False, True), repeat=2):
