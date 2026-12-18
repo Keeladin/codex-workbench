@@ -1,6 +1,6 @@
 # Shared execution supervision
 
-The Linux 1.1.0 candidate packages the supervision changes reviewed at
+The accepted Linux 1.1.0 reference (`190521e`) packages the supervision changes reviewed at
 `59f7e65`. Earlier engineering builds shared the 1.0.18 version string with
 the original Linux package (`8a5385e`). Use commit IDs and artifact hashes
 when comparing those builds. This change requires no state migration,

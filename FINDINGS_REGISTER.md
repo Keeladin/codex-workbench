@@ -19,6 +19,8 @@ This is the original intake for each issue. Use `list` for the current dispositi
 | D17 | Phase 2.2 | G02 | Conflicting history received during Recheck could enable approval of an older file revision | High · hold |
 | D18 | Phase 2.2 | G02 | Completed changes occupied all 512 preview slots and prevented review of fresh work | Medium · schedule |
 | D19 | Phase 2.3 | G02 | A command approval button stayed enabled after the operation evidence limit made the command unverifiable | Low · backlog |
+| D20 | 1.1.0 | Packaging | Installed documentation refers to files only present in the source archive | Low · documentation pass |
+| D21 | 1.1.0 | GTK startup | The optional GUI diagnostic crashed once during icon lookup | Medium · next Linux maintenance build |
 
 The independent review of `f9efc63` found the same failures on `29d05c4`. Their introduction is unknown. The original 48 comparisons all passed on the candidate. Another 21 of 38 exploratory cases passed. Keep these groups separate and preserve the original fixtures for the next correction.
 
@@ -32,7 +34,7 @@ Independent review reopened D15 and D16 on `5149b41`. D15 includes the resolutio
 
 D17 and D18 also reproduced on `5149b41`. The first affected revision is unknown. Keep the [Phase 2.3 comparison](RECOVERY_GUARANTEES.md#phase-23-file-revision-integrity-and-preview-retention) separate from the fixed benchmark. Recheck an established turn with conflicting revisions, then confirm the correct revision. Exercise a fresh request after 511, 512 and 513 completions. Until the independent reviewer verifies the candidate, decline disputed changes and use a fresh turn when the review limit is reached.
 
-Independent review closed D17 on `9c50d7c` and confirmed the D18 capacity fix. The reviewer reopened D18 as a High acceptance failure when a completed file operation reopened after a failed read. D19 covers a separate display inconsistency at the retention limit. The [Phase 2.4 comparison](RECOVERY_GUARANTEES.md#phase-24-operation-lifecycle-finality) records both controls and the developer retest. The reviewer verified and closed D18 and D19 on `59f7e65`. The Linux 1.1.0 package requires its own acceptance checks.
+Independent review closed D17 on `9c50d7c` and confirmed the D18 capacity fix. The reviewer reopened D18 as a High acceptance failure when a completed file operation reopened after a failed read. D19 covers a separate display inconsistency at the retention limit. The [Phase 2.4 comparison](RECOVERY_GUARANTEES.md#phase-24-operation-lifecycle-finality) records both controls and the developer retest. The reviewer verified and closed D18 and D19 on `59f7e65`. The owner accepted [Linux 1.1.0](RECOVERY_GUARANTEES.md#accepted-linux-reference) on `190521e` after all 67 checks passed. D09 through D19 were closed. D20 and D21 remain deferred under the release criteria.
 
 ## Where findings live
 

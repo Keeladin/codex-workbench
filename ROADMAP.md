@@ -11,6 +11,8 @@ Phase numbers describe engineering dependencies. Each phase needs evidence befor
 | Phase | Objective | What demonstrates readiness |
 | --- | --- | --- |
 | 2.2 | Evidence ingestion and retention | A resolved request still identifies the running turn. Equivalent operation details produce the same approval decision across delivery orders. Evicted details require fresh verification. |
+| 2.3 | File revision integrity and preview retention | Stale verification cannot replace a newer patch. Completed operations release their preview slots. |
+| 2.4 | Operation lifecycle finality | An exact completed operation stays closed through failed Rechecks and late replay. Unverifiable commands show why approval is disabled. |
 | 3 | Unified live event processing and recorded event replay | Chat and Agents use one event pipeline. Replaying a sanitised trace reproduces each intermediate permission, lock and intended action against independent expectations, with no external effects. |
 | 4 | Persistent execution and decision ledger | After a restart, Workbench distinguishes queued, dispatched, uncertain and confirmed actions. It reconciles uncertain delivery before any retry and prevents duplicate replies and checkpoints. |
 | 5 | Structured agent assignments and verified handovers | An assignment records the role, scope, worktree, starting revision, permissions and acceptance checks. A handover ties commands, changed files, test outcomes and outstanding work to the exact turn and final workspace snapshot. |
@@ -22,7 +24,11 @@ Phase numbers describe engineering dependencies. Each phase needs evidence befor
 
 ## Current decision
 
-At adoption, Phase 2.2 was awaiting independent review of `6b77ef8` on `architecture/supervision`. D15 covers execution evidence after decision resolution. D16 covers consistent operation validation and retention. The [findings register](FINDINGS_REGISTER.md) and [release criteria](RELEASE_ACCEPTANCE.md#release-decision) govern current status. Keep the Windows port on hold pending Linux acceptance and owner approval.
+On 18 December 2026 the owner accepted [Linux v1.1.0](RECOVERY_GUARANTEES.md#accepted-linux-reference) at `190521e` as the reference build. Phases 2.2–2.4 are complete. The supervision branch joined `main` in `a4ce98a`. The release tag and its three artifacts remain the reference for comparisons. Rebuilding from a later checkout includes subsequent project library changes.
+
+The owner authorised Phase 3 on the separate `architecture/events` branch. Unify live delivery for Chat and Agents and make sanitised event traces replayable offline. Verify intermediate locks, authority, checkpoint eligibility and intended actions against independent expectations. Keep persistent action recovery in Phase 4. Windows remains on hold pending a separate owner decision.
+
+The [findings register](FINDINGS_REGISTER.md) tracks D20 and D21 for maintenance. Use the [release criteria](RELEASE_ACCEPTANCE.md#release-decision) for subsequent candidates.
 
 For supervision changes, retain the original tests and the fixed **544-case benchmark**. Run the same cases against pinned control and candidate revisions. Require all 256 execution-order, 240 operation-notification and 48 retention cases to pass on the candidate. Report exploratory cases separately and preserve any new failure of a [recovery guarantee](RECOVERY_GUARANTEES.md) with a matched control. A passing benchmark alone cannot close a finding.
 

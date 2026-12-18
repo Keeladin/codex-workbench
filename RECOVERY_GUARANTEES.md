@@ -174,6 +174,28 @@ Compare the same named cases and simulated callback effects on both revisions. A
 
 The reviewer verified and closed D18 and D19 on `59f7e65`. All three suites above passed. A separate set of 296 checks improved from 112 passes on `9c50d7c` to 296 on `59f7e65`. These included retention warnings, one-shot decline, pending approvals for unrelated operations and replay after resolution. Preserve these cases separately. The Linux 1.1.0 candidate has its own build and acceptance record.
 
+## Accepted Linux reference
+
+On 18 December 2026 the owner accepted [v1.1.0](https://github.com/Keeladin/codex-workbench/releases/tag/v1.1.0) for Ubuntu 26.04.1 LTS, GNOME Wayland and Codex CLI 0.178.0. Pin `190521efee898fe52fdac39049687a6f4ab19eff` for all reference comparisons. The merge into main preserves the roadmap, which changes the packaging inputs. Use the tagged archive for reproducible rebuilds.
+
+| Acceptance evidence | Verified result |
+| --- | --- |
+| Independent release checklist | 67 passed, zero failed, blocked or unrun. Includes all 15 previously blocked and 31 previously incomplete checks. |
+| Packaging and installation | 55 installed files and modes matched. Reproducible archive, desktop launcher, upgrade, reinstall, removal and saved user state passed. Owner confirmed ordinary desktop use. |
+| Offline, native, protocol | 209 offline tests, 88 native GTK checks on each of two runs, 43 CLI loopback checks and 15 distribution tests passed. |
+| Supervision | 544 fixed cases and separate 388, 380 and 296 case suites passed. Recorded effects matched the engineering control. |
+| Additional comparisons | 48 recovery comparisons on both controls, 38 recovery cases, 76 approval checks and 120 request replay checks passed. |
+
+Counts overlap. Retain the independent expectations and prior passing effects. Store raw traces, individual results and diagnostic data privately.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `SHA256SUMS` | `e9808eed00441771d59e9f26b32bf9959a52d04aa626445ee66812ef687cdc0a` |
+| `codex-workbench-1.1.0.tar.gz` | `18a2c152e09daee203e3ec73eb6a3fedd10d1149a6814a4a3868f24273806523` |
+| `codex-workbench_1.1.0_all.deb` | `5dcc35db66f0172f83e4022d132fcbbd340c727579bcc0702e73c56bd2d4d5d2` |
+
+D20 stays with the packaging maintainer for the next documentation pass. Use the source archive for missing references. D21 stays with the Linux desktop maintainer for the next maintenance build. One optional self-test crashed during GTK icon lookup. Ten repeats and five normal starts passed. The cause is unknown. Retest ordinary startup and the mandatory GTK suite if it recurs. Escalate a failure in normal use or a required check.
+
 ## Verification matrix
 
 The desktop comparison below uses the 1.0.16 runner on both releases. Counts are passing cases out of the cases in that group. These fixtures exercise selected boundaries. Continue running the other checks below and the full [release checklist](RELEASE_ACCEPTANCE.md).
