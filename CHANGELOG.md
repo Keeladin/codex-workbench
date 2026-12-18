@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.18 — 2026-12-18
+
+- Verify command approvals in chat and Agents against the operation type, command text and working directory. Recheck cannot restore a command approval from an unrelated file change with the same ID.
+- Disable approval when a later event contradicts the displayed operation. Check the current preview again when the user clicks Approve once. Old buttons stay invalid after recovery.
+- Add 76 repeatable approval checks alongside the 48 original comparisons and 38 recovery checks. Exercise the native approval buttons with mock responses.
+
 ## 1.0.17 — 2026-12-18
 
 - Keep steering and decisions disabled until the exact active turn returns complete activity. A verified running turn still permits Stop and Recheck.

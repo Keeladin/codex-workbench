@@ -32,8 +32,33 @@ class _FileRevision:
     closed: bool = False
 
 
+@dataclass(frozen=True)
+class _Operation:
+    """The operation bound to one item, independent of the rendered widget."""
+    method: str
+    command: str | None = None
+    cwd: str | None = None
+
+    @classmethod
+    def from_item(cls,item):
+        if item.get("type")=="fileChange":
+            return cls(FILE_APPROVAL)
+        if item.get("type")!="commandExecution":
+            return None
+        command,cwd=item.get("command"),item.get("cwd")
+        if not all(isinstance(v,str) and v.strip() and len(v)<=80000 and "\0" not in v
+                   for v in (command,cwd)) or not Path(cwd).is_absolute():
+            return None
+        return cls(COMMAND_APPROVAL,command,cwd)
+
+    def matches(self,observed):
+        return (observed is not None and self.method==observed.method
+                and (self.command is None or self.command==observed.command)
+                and (self.cwd is None or self.cwd==observed.cwd))
+
+
 class FilePreviews:
-    """Scoped patch evidence shared by foreground and background approvals.
+    """Scoped command and patch evidence shared by both approval surfaces.
 
     Explicit revisions survive failed checks on this connection. History
     cannot roll one back. A missing, ambiguous or conflicting item leaves
@@ -41,11 +66,38 @@ class FilePreviews:
     """
     def __init__(self):
         self.files={}
-        self.conflicts=set()
+        self.conflicts={}
+        # A request can arrive on either side of its item. Keep the requested
+        # operation separate from what the server most recently reported.
+        self.expected={}
+        self.observed={}
 
     def clear(self):
         self.files.clear()
         self.conflicts.clear()
+        self.expected.clear()
+        self.observed.clear()
+
+    def _record(self,key,operation,*,verified=False):
+        if key not in self.observed and len(self.observed)>=512:
+            # Never evict a pending decision to make space for a new operation.
+            victim=next((k for k in self.observed if k not in self.expected),None)
+            if victim is None:return
+            del self.observed[victim]
+        previous=self.observed.get(key)
+        self.observed[key]=operation
+        expected=self.expected.get(key)
+        if expected and not expected.matches(operation):
+            self._block(key)
+        elif verified:
+            self.conflicts.pop(key,None)
+        elif operation and previous and previous!=operation:
+            self._block(key)
+
+    def _block(self,key):
+        # Each contradiction is a new observation, even on a disputed item.
+        self.conflicts[key]=object()
+        if len(self.conflicts)>512:raise ProtocolError("Too many conflicting item identities")
 
     def invalidate(self,params):
         """Retain only the outer scope and IDs, never the disputed contents."""
@@ -54,9 +106,19 @@ class FilePreviews:
         item=params.get("item")
         ids=(params.get("itemId"),item.get("id") if isinstance(item,dict) else None)
         keys={(*scope,i) for i in ids if isinstance(i,str) and valid_id(i)}
-        self.conflicts.update(keys)
-        if len(self.conflicts)>512:raise ProtocolError("Too many conflicting item identities")
+        for key in keys:self._block(key)
         return keys
+
+    def start_check(self):
+        """A history request can settle only evidence known when it began."""
+        return self.conflicts.copy(),self.observed.copy()
+
+    def retire(self,params,remaining):
+        """Release the binding after the last request for this item leaves."""
+        key=self.key(params)
+        if not all(isinstance(k,str) for k in key):return
+        if not any(self.key(r.get("params",{}))==key for r in remaining):
+            self.expected.pop(key,None)
 
     def needs_capture(self,thread,turn):
         # Conflicts can predate launch acknowledgement and model creation.
@@ -68,10 +130,52 @@ class FilePreviews:
         return all(isinstance(k,str) for k in key) and key in self.conflicts
 
     def review(self,method,params,command=None):
+        key=self.key(params)
+        if method not in REVIEWABLE or not all(isinstance(k,str) and valid_id(k) for k in key):
+            return approval_preview(method,params,None)
+        observed=self.observed.get(key)
+        if method==COMMAND_APPROVAL:
+            # Only fill missing fields from a known command. Pin those values
+            # too, so a later start cannot silently rewrite the request.
+            values=[]
+            for field in ("command","cwd"):
+                value=params.get(field,(command or {}).get(field))
+                values.append(value if isinstance(value,str) and len(value)<=80000 else None)
+            requested=_Operation(method,*values)
+        else:
+            requested=_Operation(method)
+        if key not in self.expected and len(self.expected)>=512:
+            return ("Unverified operation","Review limit reached.",False,"Decline or cancel this request.")
+        original=self.expected.setdefault(key,requested)
+        if (not original.matches(requested) or
+                (key in self.observed and not requested.matches(observed))):
+            self._block(key)
         if self.blocked(params):
-            return ("Unverified operation","Item identity conflict.",False,
+            return ("Unverified operation","Operation details conflict.",False,
                     "Recheck the turn to verify the operation or decline this request.")
-        return approval_preview(method,params,self.item(params) if method==FILE_APPROVAL else command)
+        preview=approval_preview(method,params,self.item(params) if method==FILE_APPROVAL else command)
+        if preview[2]:
+            self.expected[key]=requested
+        return preview
+
+    @staticmethod
+    def cache_command(cache,key,item):
+        operation=_Operation.from_item(item)
+        if operation is None or operation.method!=COMMAND_APPROVAL:
+            cache.pop(key,None)
+            return
+        if key not in cache and len(cache)>=512:
+            cache.pop(next(iter(cache)))
+        cache[key]={"command":operation.command,"cwd":operation.cwd}
+
+    def can_accept(self,method,params,command,shown,token,current_token):
+        """Validate the actual click against the same evidence as the card."""
+        if token is None or token is not current_token or not shown[2]:return False
+        if method==COMMAND_APPROVAL and command is not None:
+            current=_Operation.from_item({"type":"commandExecution",**command})
+            original=self.expected.get(self.key(params))
+            if not original or not original.matches(current):return False
+        return self.review(method,params,command)==shown
 
     @staticmethod
     def key(params):
@@ -97,19 +201,24 @@ class FilePreviews:
             changes=params.get("changes")
         elif method in ("item/started","item/completed"):
             item=params.get("item") or {}
-            if not isinstance(item,dict) or item.get("type")!="fileChange":return None
-            item_id=item.get("id")
+            item_id=item["id"]
             changes=item.get("changes")
         else:return None
         key=params.get("threadId"),params.get("turnId"),item_id
         if not all(isinstance(k,str) and valid_id(k) for k in key):return None
+        if not updated and item["type"]!="fileChange":
+            relevant=item["type"]=="commandExecution" or key in self.expected or key in self.observed
+            live=method=="item/started" and item.get("status","inProgress")=="inProgress"
+            self._record(key,_Operation.from_item(item) if live else None)
+            return key if relevant else None
+        self._record(key,_Operation(FILE_APPROVAL))
         prior=self.files.get(key)
-        if prior is None and len(self.files)>=512:return None
+        if prior is None and len(self.files)>=512:return key
         if method=="item/completed":
             self.files[key]=_FileRevision(None,False,False,True)
         elif prior and (prior.closed or (not updated and prior.updated)):
             # Late starts do not undo patch updates or reopen finished items.
-            return None
+            return key if key in self.conflicts else None
         else:
             text=_patch_text(changes)
             if prior and not updated and prior.text!=text:
@@ -117,11 +226,13 @@ class FilePreviews:
             self.files[key]=_FileRevision(text,updated,bool(text and not checking))
         return key
 
-    def reconcile(self,thread,turn):
+    def reconcile(self,thread,turn,*,started=None):
+        disputes,observations=started if started is not None else self.start_check()
         scope=(thread,turn["id"])
         current={}
         # Missing or foreign items cannot clear an identity conflict.
-        items=turn.get("items") if complete_activity(turn,thread) else None
+        items=(turn.get("items") if turn.get("status","inProgress")=="inProgress"
+               and complete_activity(turn,thread) else None)
         if items is not None:
             for item in items:
                 if not isinstance(item,dict) or not isinstance(item.get("id"),str) or not valid_id(item["id"]):continue
@@ -142,19 +253,31 @@ class FilePreviews:
         for key,text in current.items():
             if text and key not in self.files and len(self.files)<512:
                 self.files[key]=_FileRevision(text,False,True)
+        # A matching ID alone never resolves a conflict. Verify the active
+        # operation and its exact command or current complete patch first.
         restored={}
         for item in items or ():
             key=(*scope,item["id"])
-            if key not in self.conflicts or item.get("status","inProgress")!="inProgress":continue
-            if item["type"]=="fileChange":
+            if self.conflicts.get(key) is not disputes.get(key):
+                continue
+            operation=_Operation.from_item(item)
+            # The request itself may still be queued. Never replace live
+            # details received during this read with contradictory history.
+            if key in self.observed and (key not in observations or self.observed[key] is not observations[key]):
+                if self.observed[key]!=operation:
+                    self._block(key)
+                    continue
+            active=item.get("status","inProgress")=="inProgress"
+            if key in self.conflicts and item.get("status")!="inProgress":active=False
+            if operation and operation.method==FILE_APPROVAL:
                 entry=self.files.get(key)
-                if not entry or not entry.verified or entry.closed:continue
-            elif item["type"]=="commandExecution":
-                if not all(isinstance(item.get(k),str) and item[k].strip() and len(item[k])<=80000
-                           for k in ("command","cwd")):continue
+                active=active and bool(entry and entry.verified and not entry.closed)
+            elif operation and active:
                 restored[key]=item
-            else:continue
-            self.conflicts.remove(key)
+            if not active or not operation:
+                self._record(key,None)
+                continue
+            self._record(key,operation,verified=True)
         return restored
 
 
@@ -197,7 +320,7 @@ def approval_preview(method, params, item):
         else:
             accept=(kind=="command" and isinstance(command,str) and bool(command.strip())
                     and isinstance(cwd,str) and bool(cwd.strip()) and Path(cwd).is_absolute() and "\0" not in command and "\0" not in cwd)
-        if kind!="command":
+        if kind!="command" or any(isinstance(v,str) and len(v)>80000 for v in (command,cwd)):
             accept=False
         if item.get("command") and params.get("command") and item["command"]!=params["command"]:accept=False
         if item.get("cwd") and params.get("cwd") and item["cwd"]!=params["cwd"]:accept=False

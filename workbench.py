@@ -64,7 +64,7 @@ from qol_ui import accessible, name_controls, icon_button, ConversationFind, Act
 from settings_ui import SettingsWindow, shortcut_label
 from diagnostics_model import token_usage
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
-    COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, approval_preview, verified_resume_policy, FilePreviews)
+    COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, verified_resume_policy, FilePreviews)
 
 DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
 MIN_SIDE_WIDTHS = {"workspaces":245,"inspector":300}
@@ -1261,6 +1261,9 @@ class Workbench(Adw.ApplicationWindow):
             params=record["params"]
             title,preview,allow,warning=self.file_previews.review(
                 record["method"],params,self.review_items.get(record["item_key"]))
+            if (key and record["method"]==COMMAND_APPROVAL and allow and
+                    (title,preview,allow,warning)==(record["title"],record["preview"],record["accept"],record["warning"])):
+                continue
             record.update(token=object(),title=title,preview=preview,accept=allow,warning=warning)
             changed=True
         if changed:
@@ -1303,16 +1306,17 @@ class Workbench(Adw.ApplicationWindow):
         if not record or decision not in ("accept","decline","cancel"):return
         if reviewed_token is not None and reviewed_token is not record["token"]:
             self.set_status("Approval changed · review the latest request");return
-        if decision=="accept" and (not record["accept"] or self.file_previews.blocked(record["params"])):return
-        if decision=="accept" and record["method"]==FILE_APPROVAL:
-            params=record["params"]
-            _,preview,allow,_=approval_preview(FILE_APPROVAL,params,self.file_previews.item(params))
-            if reviewed_token is not record["token"] or not allow or preview!=record["preview"]:return
+        if decision=="accept":
+            shown=record["title"],record["preview"],record["accept"],record["warning"]
+            if not self.file_previews.can_accept(record["method"],record["params"],
+                    self.review_items.get(record["item_key"]),shown,reviewed_token,record["token"]):
+                return
         if record["threadId"]!=self.thread_id or record["turnId"]!=self.turn_id or not self.busy:return
         if not self.ready or not self.session.execution.can_interact:return
         if decision=="accept" and (self.active_approval_policy=="never" or self.active_sandbox_mode=="unknown"):return
         # Remove before sending to make the callback one-shot; never replay an uncertain result.
         self.approvals.pop(request_id,None)
+        self.file_previews.retire(record["params"],self.approvals.values())
         self.render_approvals();self.update_controls()
         try:
             if not self.rpc:raise RuntimeError("App-server disconnected")
@@ -1462,7 +1466,8 @@ class Workbench(Adw.ApplicationWindow):
             params={**params,"turnId":record["turnId"]}
         self.resolved_requests.remember(params)
         if not record or not self.resolved_requests.matches(ident,record):return
-        self.approvals.pop(ident,None)
+        if self.approvals.pop(ident,None) is not None:
+            self.file_previews.retire(record["params"],self.approvals.values())
         self.remove_questions(ident)
         self.render_approvals();self.update_controls()
 
@@ -2700,6 +2705,7 @@ class Workbench(Adw.ApplicationWindow):
         self.save_draft()
         self.session.begin_operation("reconcile" if recover else "resume",ident)
         self.deferred_events.clear()
+        approval_check=self.file_previews.start_check()
         def need_file_history():
             return (any(r["method"]==FILE_APPROVAL or self.file_previews.blocked(r["params"])
                         for r in self.approvals.values())
@@ -2876,7 +2882,7 @@ class Workbench(Adw.ApplicationWindow):
             self.request("thread/resume",{"threadId":ident,"excludeTurns":True},resumed,failed)
         def finish(result,thread):
             self.archived_draft_keys.discard(key)
-            conflicts={k for k in self.file_previews.conflicts if k[0]==ident}
+            conflicts={k:v for k,v in self.file_previews.conflicts.items() if k[0]==ident}
             self.switch_thread(ident)
             self.file_previews.conflicts.update(conflicts)
             self.session.hydrate(thread)
@@ -2897,10 +2903,9 @@ class Workbench(Adw.ApplicationWindow):
                     if p.get("threadId")==ident and p.get("turnId")==self.turn_id:
                         self.file_previews.observe(event.get("method"),p,checking=True)
                 current=next((t for t in thread.get("turns",[]) if t.get("id")==self.turn_id),None)
-                restored=self.file_previews.reconcile(ident,current or {"id":self.turn_id})
+                restored=self.file_previews.reconcile(ident,current or {"id":self.turn_id},started=approval_check)
                 for command_key,item in restored.items():
-                    if len(self.review_items)>=512:self.review_items.pop(next(iter(self.review_items)))
-                    self.review_items[command_key]=AgentPool.approval_item(item)
+                    self.file_previews.cache_command(self.review_items,command_key,item)
                 self.refresh_item_reviews()
             preserve=recover and self.history_view_context==self.draft_key()
             if not preserve:
@@ -3277,7 +3282,10 @@ class Workbench(Adw.ApplicationWindow):
         if (not replayed and self.thread_id and p.get("threadId")==self.thread_id
                 and (deferred or (self.turn_id and p.get("turnId")==self.turn_id))):
             key=self.file_previews.observe(method,p,checking=deferred or not self.session.execution.can_interact)
-            if key:self.refresh_item_reviews(key)
+            if key:
+                item=p.get("item") if method=="item/started" else None
+                self.file_previews.cache_command(self.review_items,key,item or {})
+                self.refresh_item_reviews(key)
         # Inspect identity before dispatch, including a question or approval
         # which precedes both the turn/start notice and the runtime edge.
         if self.thread_id and p.get("threadId")==self.thread_id and (request or deferred):
@@ -3417,9 +3425,6 @@ class Workbench(Adw.ApplicationWindow):
         elif method=="item/started":
             item=p.get("item",{})
             if item.get("type")=="userMessage":self.remember_user_item(p.get("turnId"),item)
-            if item.get("type")=="commandExecution":
-                if len(self.review_items)>=512:self.review_items.pop(next(iter(self.review_items)))
-                self.review_items[(p.get("threadId"),p.get("turnId"),item.get("id"))]=AgentPool.approval_item(item)
             self.log("Started: "+str(item.get("type","item")))
         elif method=="turn/completed":
             if p.get("threadId")==self.thread_id and self.thread_id:self.complete_turn(p.get("turn",{}))

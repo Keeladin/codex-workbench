@@ -501,6 +501,90 @@ class PermissionPolicyTests(unittest.TestCase):
                 self.assertTrue(cache.review(method,scope,recovered.get(cache.key(scope)))[2])
                 self.assertFalse(cache.blocked(scope))
 
+    def test_command_review_binds_supplied_and_item_derived_details(self):
+        from permission_policy import FilePreviews,COMMAND_APPROVAL
+        scope=dict(threadId="chat",turnId="turn",itemId="item")
+        op=dict(type="commandExecution",id="item",command="pwd",cwd="/tmp",status="inProgress")
+        for params in (scope,dict(scope,command="pwd"),dict(scope,command="pwd",cwd="/tmp")):
+            with self.subTest(params=params):
+                ledger=FilePreviews()
+                ledger.observe("item/started",dict(scope,item=op))
+                shown=ledger.review(COMMAND_APPROVAL,params,op)
+                self.assertTrue(shown[2])
+                token=object()
+                self.assertTrue(ledger.can_accept(COMMAND_APPROVAL,params,op,shown,token,token))
+                for stale in (None,object()):
+                    self.assertFalse(ledger.can_accept(COMMAND_APPROVAL,params,op,shown,stale,token))
+                # Change only the backing data, bypassing the refresh handler.
+                for changed in (dict(op,command="other"),dict(op,cwd="/elsewhere"),dict(op,command=""),
+                                dict(op,type="fileChange"),{}):
+                    self.assertFalse(ledger.can_accept(COMMAND_APPROVAL,params,changed,shown,token,token))
+                ledger.observe("item/started",dict(scope,item=dict(op,command="changed")))
+                ledger.observe("item/started",dict(scope,item=op))
+                self.assertFalse(ledger.can_accept(COMMAND_APPROVAL,params,op,shown,token,token))
+                ledger.reconcile("chat",dict(id="turn",status="inProgress",items=[op]))
+                self.assertTrue(ledger.review(COMMAND_APPROVAL,params,op)[2])
+
+    def test_dispute_requires_fresh_full_operation_evidence(self):
+        from permission_policy import FilePreviews,COMMAND_APPROVAL,FILE_APPROVAL
+        scope=dict(threadId="chat",turnId="turn",itemId="item")
+        command=dict(id="item",type="commandExecution",command="pwd",cwd="/tmp",status="inProgress")
+        file=dict(id="item",type="fileChange",status="inProgress",changes=[dict(path="demo",diff="+fixture")])
+        for method,correct,wrong in ((COMMAND_APPROVAL,command,file),(FILE_APPROVAL,file,command)):
+            with self.subTest(method=method):
+                params=dict(scope,command="pwd",cwd="/tmp") if method==COMMAND_APPROVAL else scope
+                ledger=FilePreviews()
+                ledger.observe("item/started",dict(scope,item=correct))
+                self.assertTrue(ledger.review(method,params)[2])
+                ledger.invalidate(scope)
+                active=dict(id="turn",status="inProgress",items=[correct])
+                before=ledger.start_check()
+                ledger.invalidate(scope)
+                ledger.reconcile("chat",active,started=before)
+                self.assertFalse(ledger.review(method,params)[2])
+                for bad in (dict(active,items=[]),dict(active,status="interrupted"),dict(active,items=[wrong]),
+                            dict(active,itemsView="summary"),dict(active,items=[dict(correct,status="completed")]),
+                            dict(active,items=[dict(correct,type="agentMessage")])):
+                    ledger.reconcile("chat",bad)
+                    self.assertTrue(ledger.blocked(scope))
+                    self.assertFalse(ledger.review(method,params)[2])
+                ledger.reconcile("chat",active)
+                self.assertTrue(ledger.review(method,params)[2])
+
+    def test_command_recheck_cannot_assume_missing_details(self):
+        from permission_policy import FilePreviews,COMMAND_APPROVAL
+        params=dict(threadId="chat",turnId="turn",itemId="cmd",command="pwd",cwd="/tmp")
+        op=dict(type="commandExecution",id="cmd",command="pwd",cwd="/tmp",status="inProgress")
+        ledger=FilePreviews()
+        ledger.review(COMMAND_APPROVAL,params)
+        ledger.invalidate(params)
+        for field in ("command","cwd","status"):
+            item=op.copy()
+            del item[field]
+            ledger.reconcile("chat",dict(id="turn",status="inProgress",items=[item]))
+            self.assertFalse(ledger.review(COMMAND_APPROVAL,params)[2])
+        ledger.reconcile("chat",dict(id="turn",status="inProgress",items=[op]))
+        self.assertTrue(ledger.review(COMMAND_APPROVAL,params)[2])
+
+    def test_command_review_retirement_and_long_turns(self):
+        from permission_policy import FilePreviews,COMMAND_APPROVAL
+        ledger=FilePreviews()
+        params=dict(threadId="chat",turnId="turn",itemId="cmd",command="pwd",cwd="/tmp")
+        op=dict(type="commandExecution",id="cmd",command="pwd",cwd="/tmp",status="inProgress")
+        ledger.review(COMMAND_APPROVAL,params)
+        ledger.observe("item/started",dict(params,item=dict(op,cwd="/tmp/other")))
+        for index in range(600):
+            item=dict(op,id="cmd-"+str(index))
+            p=dict(params,itemId=item["id"])
+            ledger.observe("item/started",dict(p,item=item))
+            self.assertTrue(ledger.review(COMMAND_APPROVAL,p)[2])
+            ledger.retire(p,[])
+            ledger.observe("item/completed",dict(p,item=dict(item,status="completed")))
+        self.assertLessEqual(len(ledger.observed),512)
+        self.assertEqual(set(ledger.expected),{ledger.key(params)})
+        self.assertEqual(set(ledger.conflicts),{ledger.key(params)})
+        self.assertFalse(ledger.review(COMMAND_APPROVAL,params)[2])
+
     def test_file_preview_scope_freshness_and_completion(self):
         from permission_policy import FilePreviews
         cache=FilePreviews()

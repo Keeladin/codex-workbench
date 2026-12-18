@@ -9,6 +9,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import unittest.mock
 from release_info import VERSION,APP_ID,ICON_NAME
 ROOT=Path(__file__).resolve().parent
 spec=importlib.util.spec_from_file_location("workbench_packager",ROOT/"packaging/build_release.py")
@@ -105,6 +106,27 @@ class FindingsRegisterTests(unittest.TestCase):
 
 
 class RecoveryCoverageTests(unittest.TestCase):
+    def test_approval_cases_require_both_supervisors_and_click_evidence(self):
+        spec=importlib.util.spec_from_file_location("approval_checks",ROOT/"packaging/check_approvals.py")
+        runner=importlib.util.module_from_spec(spec)
+        with unittest.mock.patch.object(sys,"path",list(sys.path)):
+            spec.loader.exec_module(runner)
+        self.assertEqual({k:len(v) for k,v in runner.REQUIRED.items()},{"D10":40,"D13":36})
+        cases={}
+        for key,names in runner.REQUIRED.items():
+            for name in names:
+                seen=dict(initial=True,eligible=False,replaced=True,stale_sent=False,accepted=False,replies=0)
+                if key=="D10":seen["blocked"]=True
+                cases[name]=dict(passed=True,observed=seen)
+        self.assertTrue(runner.report(VERSION,cases)["passed"])
+        key="D13 agents unlinked repeat directory"
+        cases[key]["passed"]=False
+        self.assertFalse(runner.report(VERSION,cases)["passed"])
+        del cases[key]["observed"]["stale_sent"]
+        with self.assertRaises(ValueError):runner.report(VERSION,cases)
+        cases["substitution"]=cases.pop(key)
+        with self.assertRaises(ValueError):runner.report(VERSION,cases)
+
     def test_independent_recovery_cases_preserve_exact_boundaries(self):
         spec=importlib.util.spec_from_file_location("extra_comparison",ROOT/"packaging/check_recovery.py")
         runner=importlib.util.module_from_spec(spec)
@@ -197,7 +219,7 @@ class DistributionTests(unittest.TestCase):
             names={m.name.split("/",1)[1] for m in members};self.assertEqual(names,set(builder.SOURCE))
             self.assertTrue({"AGENTS.md","FINDINGS_REGISTER.md","packaging/findings.py",
                              "RECOVERY_GUARANTEES.md","packaging/compare_releases.py",
-                             "packaging/compare_agent_recovery.py","packaging/check_recovery.py"}<=names)
+                             "packaging/compare_agent_recovery.py","packaging/check_recovery.py","packaging/check_approvals.py"}<=names)
             self.assertFalse(any(".workbench-findings" in name or name.startswith("reviews/") for name in names))
             self.assertTrue(all("__pycache__" not in name and not name.endswith(".key") and ".git/" not in name for name in names))
     def test_launcher_without_display_or_state(self):

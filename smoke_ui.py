@@ -1196,6 +1196,73 @@ def main():
         win.decide_approval(19470,"decline",card["token"])
         close_approval_turn(active)
         print("PASS D10 foreground approval revoked until scoped recovery, stale callback remains inert",flush=True)
+        # D10 and D13 share the same visible controls. Keep prior buttons
+        # alive so a delayed click exercises the original signal handler.
+        def approve_once(rows):
+            button,=[b for b in widgets(rows,Gtk.Button) if b.get_label()=="Approve once"]
+            return button
+
+        def command_buttons(thread,turn,cwd,rows,recheck,reply,base):
+            for ix,case in enumerate(("ownership","command","cwd")):
+                rid=base+ix
+                scope={"threadId":thread,"turnId":turn,"itemId":"operation-"+case}
+                expected={"id":scope["itemId"],"status":"inProgress","type":"commandExecution",
+                          "command":"echo fixture","cwd":cwd}
+                before=len(rpc.responses)
+                if case=="cwd":
+                    notification("item/started",{**scope,"item":expected})
+                win.handle_message({"id":rid,"method":"item/commandExecution/requestApproval",
+                                    "params":{**scope,"command":expected["command"],"cwd":cwd}})
+                original=approve_once(rows)
+                assert original.is_sensitive()
+                mismatch={"ownership":{"turnId":"foreign"},"command":{"command":"echo other"},
+                          "cwd":{"cwd":cwd+"/elsewhere"}}[case]
+                notification("item/started",{**scope,"item":{**expected,**mismatch}})
+                disabled=approve_once(rows)
+                original.emit("clicked")
+                assert len(rpc.responses)==before and not disabled.is_sensitive(),case
+
+                # A matching ID alone cannot authorise a different operation,
+                # a different command or directory, or a completed item.
+                for wrong in (dict(patch_item("UNRELATED"),id=expected["id"]),
+                              dict(id=expected["id"],type="agentMessage",text="Unrelated"),
+                              dict(expected,command="echo other"),dict(expected,cwd=cwd+"/elsewhere"),
+                              dict(expected,status="completed")):
+                    assert recheck.get_visible() and recheck.is_sensitive(),case
+                    recheck.emit("clicked")
+                    reply(wrong)
+                    blocked=approve_once(rows)
+                    blocked.emit("clicked")
+                    assert len(rpc.responses)==before and not blocked.is_sensitive(),(case,wrong["type"])
+
+                # An earlier history request cannot clear a newer conflict,
+                # even if the item was already disputed when Recheck began.
+                assert recheck.get_visible() and recheck.is_sensitive()
+                recheck.emit("clicked")
+                notification("item/started",{**scope,"item":{**expected,**mismatch}})
+                reply(expected)
+                raced=approve_once(rows)
+                raced.emit("clicked")
+                assert not raced.is_sensitive() and len(rpc.responses)==before,case
+                assert recheck.get_visible() and recheck.is_sensitive()
+                recheck.emit("clicked")
+                reply(expected)
+                current=approve_once(rows)
+                assert current.is_sensitive()
+                for stale in (original,disabled,blocked,raced):stale.emit("clicked")
+                assert len(rpc.responses)==before
+                current.emit("clicked")
+                current.emit("clicked")
+                assert rpc.responses[before:]==[(rid,{"decision":"accept"})]
+
+        active=approval_turn("command-review")
+        def main_command_reply(item):
+            resume_active()
+            result("thread/turns/list",{"data":[dict(active,items=[item])]})
+        command_buttons(win.thread_id,active["id"],str(project),win.approval_rows,
+                        win.reconnect_btn,main_command_reply,19600)
+        close_approval_turn(active)
+        print("PASS D10/D13 main chat command buttons require current operation, command and directory",flush=True)
         # The target may switch while resuming a stored task. An update
         # received before that switch still outranks an older history item.
         active=approval_turn("reopen")
@@ -2320,7 +2387,8 @@ def main():
             win.handle_message(request)
             assert 2200 in a.requests and not b.requests and not win.approvals and win.tabs.get_visible_child_name()=="agents"
             assert not pool.buttons["steer"].get_sensitive()
-            pool.decide(a,2200,"accept");assert rpc.responses[-1]==(2200,{"decision":"accept"})
+            approve_once(pool.request_box).emit("clicked")
+            assert rpc.responses[-1]==(2200,{"decision":"accept"})
             win.handle_message({**request,"id":2201,"params":{**request["params"],"threadId":b.data["thread"],"turnId":"agent-turn-b"}})
             assert rpc.responses[-1]==(2201,{"decision":"decline"}) and not b.requests
             q={"id":2202,"method":"item/tool/requestUserInput","params":{"threadId":b.data["thread"],"turnId":"agent-turn-b","questions":questions,"isBlocking":True}}
@@ -2393,6 +2461,13 @@ def main():
             pool.decide(a,19491,"decline",reviewed_token=file_card["token"])
             assert not a.requests
             print("PASS D10 agent revokes a visible approval on conflicting live ownership",flush=True)
+            def agent_command_reply(item):
+                pool_result("thread/resume",a_recovered)
+                pool_result("thread/turns/list",{"data":[{"id":"agent-turn-a","status":"inProgress","items":[item]}]})
+            command_buttons(a.data["thread"],"agent-turn-a",tree_a.path,pool.request_box,
+                            pool.buttons["recheck"],agent_command_reply,19610)
+            assert not a.requests
+            print("PASS D10/D13 Agents command buttons require current operation, command and directory",flush=True)
             # A different effective policy is not eligible to present or accept approvals.
             pool.disconnected();select_agent(a);pool.recheck()
             win.handle_message({**request,"id":2206})

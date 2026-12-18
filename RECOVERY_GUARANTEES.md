@@ -9,7 +9,7 @@ Each independent review starts with this table. Each row describes an observable
 | ID | Rule | Where to check |
 | --- | --- | --- |
 | G01 | Foreground and background recovery must verify execution independently of activity size or task linkage. A fresh, matching idle observation releases the workspace. Incomplete active recovery permits only exact Stop and Recheck. | `inspect_execution_history` in [agent_pool_model.py](agent_pool_model.py), [workbench.py](workbench.py) and [agent_pool_ui.py](agent_pool_ui.py) |
-| G02 | Validate live item ownership before rendering, caching or enabling decisions. Require explicit complete activity and matching thread, turn and item identities for a recovered checkpoint. A missing list is unknown. An explicit full empty list can establish zero activity. | `validate_item`, `validate_activity` and `complete_activity` in [execution_evidence.py](execution_evidence.py), [session_history.py](session_history.py), [workflow_ui.py](workflow_ui.py) and Agents |
+| G02 | Validate live item ownership before rendering, caching or enabling decisions. Bind decisions to their operation type and exact command and directory or current patch. Revalidate on click in both supervisors. Only a fresh check can settle a conflict. Require explicit complete activity and matching thread, turn and item identities for a recovered checkpoint. A missing list is unknown. An explicit full empty list can establish zero activity. | `validate_item`, `validate_activity` and `complete_activity` in [execution_evidence.py](execution_evidence.py), [session_history.py](session_history.py), [workflow_ui.py](workflow_ui.py) and Agents |
 | G03 | A retry reads details only for the confirmed original assignment. Withhold superseded handovers and preserve the task link for manual review. Never resend a prompt. | `request_turn_page` and `AgentPool.retry_checkpoint` |
 | G04 | Recognise a competing writer only for the target of the failed resume. Keep uncertain work locked and retry manually after the other client releases the conversation. | `writer_resume_error` in [session_controller.py](session_controller.py), foreground Retry and agent Recheck |
 | G05 | Retrying details can replace the selected placeholder only. Pagination must preserve message order. | `HistoryPager` and `Workbench.render_history` |
@@ -30,10 +30,11 @@ The first observed version is evidence of a failure by that version. A regressio
 | D06 | G05 | 1.0.14 reused the position of a retried notice for older pages after 15 new turns. | 1.0.15 separated the insertion positions. |
 | D07 | G06 | Replay hid a failed command in 1.0.14 after passing in 1.0.13. Omission counts were already unstable in 1.0.12. | 1.0.15 deduplicates retired operation identities. |
 | D08 | G07 | Previews silently dropped command 101 and path 81 by 1.0.12. | 1.0.15 labels partial results and prioritises failures. |
-| D09 | G01, G02 | Main chat can restore steering and pending decisions with incomplete active history. `Workbench.open_thread` treats only a failed detail read as limited. A metadata-only lookup or inline turn without `items` can bypass that flag. | Open in 1.0.15 and 1.0.16. Require `complete_activity` for the matching active turn on every resume path. Preserve exact Stop and Recheck while fetching missing details, regardless of task linkage. |
-| D10 | G02 | A live item can contradict the thread or turn in its envelope. In 1.0.16 `TurnActivity.event` rejects it, but both supervisors still process the message, command and file preview. A matching outer request can then offer the wrong patch for approval. | Open in both builds. Check nested ownership before preview updates, buffering, replay, rendering or caching in `Workbench.handle_message` and `AgentPool.message`. Invalidate ambiguous reviews until a matching revision is verified. |
-| D11 | G03 | Main chat's Retry checkpoint reads the newest turn's items before checking whether the pending task still owns the head. Revalidating page one can repeat that read. The stale checkpoint is withheld. | Open in both builds. For an idle checkpoint retry in `Workbench.open_thread`, verify ownership from headers before fetching any details. Keep ordinary transcript loading separate. |
-| D12 | G01, G03 | A new turn arriving during an agent checkpoint retry invalidates the read. `AgentPool.retry_checkpoint.current` clears the ticket without refreshing the disabled Recheck button. The workspace stays locked. | Open in both builds. Refresh actions when the matching ticket is retired for a still registered job. Discard stale results without changing a newer ticket or granting control of the new turn. |
+| D09 | G01, G02 | Main chat can restore steering and pending decisions with incomplete active history. `Workbench.open_thread` treats only a failed detail read as limited. A metadata-only lookup or inline turn without `items` can bypass that flag. | Independently closed on 1.0.17. Require `complete_activity` for the matching active turn on every resume path. Preserve exact Stop and Recheck while fetching missing details, regardless of task linkage. |
+| D10 | G02 | A live item can contradict the thread or turn in its envelope. In 1.0.16 `TurnActivity.event` rejects it, but both supervisors still process the message, command and file preview. A matching outer request can then offer the wrong patch for approval. | 1.0.17 passed the original checks. A reused ID still allowed a file change to restore a command. 1.0.18 also checks the active operation and complete details. Check nested ownership before preview updates, buffering, replay, rendering or caching in `Workbench.handle_message` and `AgentPool.message`. Invalidate ambiguous reviews until a matching revision is verified. |
+| D11 | G03 | Main chat's Retry checkpoint reads the newest turn's items before checking whether the pending task still owns the head. Revalidating page one can repeat that read. The stale checkpoint is withheld. | Independently closed on 1.0.17. For an idle checkpoint retry in `Workbench.open_thread`, verify ownership from headers before fetching any details. Keep ordinary transcript loading separate. |
+| D12 | G01, G03 | A new turn arriving during an agent checkpoint retry invalidates the read. `AgentPool.retry_checkpoint.current` clears the ticket without refreshing the disabled Recheck button. The workspace stays locked. | Independently closed on 1.0.17. Refresh actions when the matching ticket is retired for a still registered job. Discard stale results without changing a newer ticket or granting control of the new turn. |
+| D13 | G02 | A command or directory mismatch arriving after the request updated the cache without changing the pending approval. The old callbacks accepted it on 1.0.16 and 1.0.17. | 1.0.18 binds the requested operation, retires contradicted buttons and repeats the shared preview check on click. |
 
 ## Verification matrix
 
@@ -48,6 +49,21 @@ The desktop comparison below uses the 1.0.16 runner on both releases. Counts are
 | G05 | 2 | 2/2 | 2/2 | Retry versus no retry after 15 new turns. |
 | G06 | 4 | 4/4 | 4/4 | Row identities, newest failure, omissions and command totals after replay. |
 | G07 | 2 | 2/2 | 2/2 | Command 101 and path 81. |
+
+### Linux 1.0.18 candidate
+
+The 1.0.17 independent review closed D09, D11 and D12. D10 reopened under G02 and D13 was reproduced on both 1.0.16 and 1.0.17. The earliest failing build is unknown. These are developer results on the same fixtures, separate from independent verification.
+
+| Check | 1.0.17 | 1.0.18 | Scope |
+| --- | ---: | ---: | --- |
+| Original comparisons | 48/48 | 48/48 | Preserve G01–G07. |
+| Additional recovery cases | 38/38 | 38/38 | Preserve the original D09–D12 checks. |
+| D10 command recovery | 32/40 | 40/40 | Conflicting turn identity before and after the request. Verify empty, wrong operation, changed command, completed and exact history. |
+| D13 live command evidence | 20/36 | 36/36 | Matching, changed command and changed directory before the request, after it and after a matching start. |
+
+The [approval comparison](packaging/check_approvals.py) uses the real controllers, simulated events and a mock transport. The 76 cases cover chat and Agents with and without a linked task. The 24 failing baseline cases sent an incorrect acceptance to the mock. All 52 passing controls must continue to pass. No live command or approval is required.
+
+Both supervisors use the same decision checks in [permission_policy.py](permission_policy.py). The [GTK tests](smoke_ui.py) keep old buttons across a conflict, a wrong response, a repeated conflict during Recheck and a fresh exact response. Only the new button can send a single approval. [Offline tests](test_core.py) also exercise details supplied by the item, changes at click time, reversed operation types and cache limits during a long turn.
 
 ### Linux 1.0.17 candidate
 
@@ -113,15 +129,17 @@ Run the supplemental checks from the checkout with trusted archives. Exit 1 indi
 Run the same candidate-owned tests on two trusted builds from a Linux desktop. In a Git checkout, pass the previous release commit as the baseline. For an extracted source distribution, pass both source archives.
 
 ```sh
-/usr/bin/python3 -B packaging/compare_releases.py --baseline f9efc63
-/usr/bin/python3 -B packaging/compare_releases.py \
-  --baseline dist/v1.0.16/codex-workbench-1.0.16.tar.gz \
-  --candidate dist/v1.0.17/codex-workbench-1.0.17.tar.gz --json
-/usr/bin/python3 -IB packaging/check_recovery.py dist/v1.0.16/codex-workbench-1.0.16.tar.gz
-/usr/bin/python3 -IB packaging/check_recovery.py dist/v1.0.17/codex-workbench-1.0.17.tar.gz
+/usr/bin/python3 -B packaging/compare_releases.py --baseline 6797036
+previous=dist/v1.0.17/codex-workbench-1.0.17.tar.gz
+candidate=dist/v1.0.18/codex-workbench-1.0.18.tar.gz
+/usr/bin/python3 -B packaging/compare_releases.py --baseline "$previous" --candidate "$candidate" --json
+/usr/bin/python3 -IB packaging/check_recovery.py "$previous"
+/usr/bin/python3 -IB packaging/check_recovery.py "$candidate"
+/usr/bin/python3 -IB packaging/check_approvals.py "$previous"
+/usr/bin/python3 -IB packaging/check_approvals.py "$candidate"
 ```
 
-The 38-case runner outputs JSON. Exit 1 on 1.0.16 reproduces the baseline failures. Require exit 0 and 38 passing cases on 1.0.17. Exit 2 indicates an incomplete comparison. Check both results and keep the original 48-case comparison separate.
+Keep all three comparisons separate. The 38-case suite must pass on both builds. The approval suite returns 1 on the 1.0.17 baseline with 52 of 76 passing. Require 76 passes and exit 0 on the candidate. Exit 2 indicates incomplete evidence.
 
 The [comparison runner](packaging/compare_releases.py) uses disposable profiles, simulated RPC responses and GTK widgets. It imports and runs code from both builds. Only use trusted source. It leaves the checked-out branch alone. Pair it with the installed CLI integration suite for real transport limits and opaque cursors.
 

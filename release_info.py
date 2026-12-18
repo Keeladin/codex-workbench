@@ -1,5 +1,5 @@
 """Single source of truth for the application and release artifacts."""
-VERSION = "1.0.17"
+VERSION = "1.0.18"
 APP_ID = "za.co.jacomvp.CodexWorkbench"
 ICON_NAME = "codex-workbench"
 TESTED_CODEX_VERSION = "0.178.0"
