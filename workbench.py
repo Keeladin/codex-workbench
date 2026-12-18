@@ -48,7 +48,8 @@ from integrations_ui import IntegrationsPanel
 from workflow_ui import WorkflowPanel
 from agent_pool_ui import AgentPool
 from supervision import Controls, missing_review
-from execution_flow import ExecutionFlow, Phase, Launch, INTEGRATIONS, event_turn, validated_ack, once
+from execution_flow import (ExecutionFlow, Phase, Launch, INTEGRATIONS, event_turn, validated_ack, once,
+                            REVIEW_EVENTS, observe_review_event)
 from reconciliation import inspect_turn_history, execution_identity
 from workflow_model import report_text
 from integrations_model import INTEGRATION_METHODS,MAX_SELECTED_SKILLS
@@ -3253,10 +3254,13 @@ class Workbench(Adw.ApplicationWindow):
                 return False
         # A failed history lookup must never roll back a revision. Process
         # updates before buffering and do not replay them over verified history.
-        if (not replayed and self.thread_id and p.get("threadId")==self.thread_id
-                and (deferred or (self.turn_id and p.get("turnId")==self.turn_id))):
-            key=self.file_previews.observe(method,p,checking=deferred or not self.session.execution.can_interact)
-            if key:self.refresh_item_reviews(key)
+        if not replayed and self.thread_id and method in REVIEW_EVENTS:
+            # Keep item updates during recovery even before a binding is known.
+            # A start snapshot may only amend an already identified execution.
+            ident=p.get("turnId") if deferred and method!="turn/started" else self.turn_id
+            for key in observe_review_event(self.file_previews,m,self.thread_id,ident,
+                                            checking=deferred or not self.session.execution.can_interact):
+                self.refresh_item_reviews(key)
         # Inspect identity before dispatch, including a question or approval
         # which precedes both the turn/start notice and the runtime edge.
         if self.thread_id and p.get("threadId")==self.thread_id and (request or deferred):

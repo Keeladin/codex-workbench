@@ -36,8 +36,8 @@ The first observed version is evidence of a failure by that version. A regressio
 | D12 | G01, G03 | A new turn arriving during an agent checkpoint retry invalidates the read. `AgentPool.retry_checkpoint.current` clears the ticket without refreshing the disabled Recheck button. The workspace stays locked. | Independently closed on 1.0.17. Refresh actions when the matching ticket is retired for a still registered job. Discard stale results without changing a newer ticket or granting control of the new turn. |
 | D13 | G02 | A command or directory mismatch arriving after the request updated the cache without changing the pending approval. The old callbacks accepted it on 1.0.16 and 1.0.17. | 1.0.18 binds the requested operation, retires contradicted buttons and repeats the shared preview check on click. |
 | D14 | G02 | A repeat with a different command, directory, item ID or method was discarded before either adapter compared the content. The old button could approve an ambiguous request. | The [supervision branch](SUPERVISION.md) binds requests in the shared connection ledger before buffering. Independently closed on architecture commit `2348389`. Repeat for release. |
-| D15 | G01, G03 | A request preceded idle, renewed activity and a delayed reply for the same turn. Chat passed these orders on `a275a4b` and regressed on `2348389`. Agents already failed on `8a5385e`. | Use the shared execution identity before filtering out resolved requests. Require fresh verification. Keep initial idle and uninterrupted launches as controls. |
-| D16 | G02 | Activity saw the operation in the launch reply, but approval checks only saw live notices. The same injected command, directory, type and completion conflicts failed on all three reviewed builds. Introduction unknown. | Stage operation evidence once before decision replay. Only fresh matching verification can settle a dispute. Protect newer patches and stale controls. |
+| D15 | G01, G03 | A request preceded idle, renewed activity and a delayed reply for the same turn. Chat passed these orders on `a275a4b` and regressed on `2348389`. Agents already failed on `8a5385e`. | Record execution identity before filtering decisions, even if the resolution preceded the request in Agents. Require fresh verification. Keep initial idle and uninterrupted launches as controls. |
+| D16 | G02 | Activity saw the operation in the launch reply, but approval checks only saw live notices. The same injected command, directory, type and completion conflicts failed on all three reviewed builds. Introduction unknown. | Stage launch evidence once. Validate later start snapshots through the same path and retain uncertainty across eviction. Only fresh matching verification can settle a dispute. Protect newer patches and stale controls. |
 
 ## Supervision branch
 
@@ -107,7 +107,26 @@ The [core tests](test_execution_flow.py) also cover four request methods,
 system errors, scoped evidence, summary and completed items, delayed patches,
 and eviction at the 512-entry cache boundary. Keep the [GTK cases](smoke_ui.py)
 for the replacement Stop target and old and current buttons in both panels.
-Independent verification of the two fixes remains outstanding.
+Independent review confirmed the original cases and reopened both IDs on additional event orders.
+
+## Phase 2.2 evidence ingestion and retention
+
+The [fixed benchmark](test_launch_boundaries.py) reproduces the 544 independent cases from the review of `5149b41`. Its fixture crosses Chat and Agents, with and without an assigned task. The original launch tests, native smoke checks and long-turn tests remain separate. Keep this matrix fixed and add new controls outside it. Compare each named result before rounding or adding totals.
+
+| Rule and observation | Main `8a5385e` | Phase 2 `2348389` | Phase 2.1 `5149b41` | Phase 2.2 developer run |
+| --- | ---: | ---: | ---: | ---: |
+| D15 activity order and Stop target | 160/256 | 128/256 | 224/256 | 256/256 |
+| D16 approval and notification orders | 144/240 | 144/240 | 192/240 | 240/240 |
+| D16 retained and reintroduced identities | 26/48 | 24/48 | 40/48 | 48/48 |
+| Total | 330/544 | 296/544 | 456/544 | 544/544 |
+
+The first three columns are independent results. In the developer comparison the same driver reproduced every recorded outcome on `5149b41`. All 88 previous failures also occurred on the two older controls. The 32 activity failures were in Agents. The 48 late snapshot failures and eight eviction failures affected both supervisors. These are deliberately ordered, synthetic cases with mock transport. The figures measure coverage of those scenarios, not production incidence.
+
+- **G01 and G03.** Resolve a thread-scoped request before its delayed arrival. Test four request types with idle or error followed by renewed activity. Prevent stale interruption, release and checkpoint attribution. Recheck must target only the replacement. Keep initial-idle controls.
+- **G02.** Permute request, acknowledgement and item or turn notification. Check the current and detached callbacks against exact and conflicting command, directory, type and completion evidence. Only fresh verified controls may answer a dispute once.
+- **G02 retention.** Test 511 and 512 intervening items with and without replay. Separately exhaust the marker set, retain pinned approvals and recover actions through fresh, matching history in [extended tests](test_evidence_retention.py).
+
+Run `/usr/bin/python3 -IB test_launch_boundaries.py` from the checkout or extracted source. The driver checks a digest of the sorted case names and all three counts. Use the [acceptance procedure](RELEASE_ACCEPTANCE.md#linux-commands) for archive comparisons. Developer results do not close findings.
 
 ## Verification matrix
 

@@ -25,6 +25,8 @@ Use [the 1.0.18 matrix](RECOVERY_GUARANTEES.md#linux-1018-candidate) for develop
 
 The [Phase 2.1 comparison](RECOVERY_GUARANTEES.md#phase-21-execution-evidence-consistency) tracks D15 and D16 separately. D15 regressed in Chat and already affected Agents. D16 affected both interfaces on all three reviewed builds. Keep both findings open for independent verification on the corrected commit.
 
+Independent review reopened D15 and D16 on `5149b41`. D15 includes the resolution-before-request order in Agents. D16 includes repeated starts after acknowledgement and reappearance of evicted operations. These cases also failed on older controls. The [Phase 2.2 matrix](RECOVERY_GUARANTEES.md#phase-22-evidence-ingestion-and-retention) records the fixed benchmark. Both IDs require independent verification and closure on the corrected revision.
+
 ## Where findings live
 
 The primary development checkout holds one private JSON file per finding in `.workbench-findings/`. Run the [register tool](packaging/findings.py) there. The directory is ignored by Git and excluded from the Debian package and source archive. It survives branch switches in that checkout. Clones, linked worktrees and extracted releases do not share these files.

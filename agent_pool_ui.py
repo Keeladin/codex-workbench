@@ -2,7 +2,8 @@
 from rpc_protocol import ProtocolError,HistoryOverflow
 from session_history import inspect_execution_history, request_turn_page
 from execution_evidence import valid_live_item,ExecutionEvidence,InterruptResult,complete_activity
-from execution_flow import ExecutionFlow, Phase, Launch, validated_ack, once
+from execution_flow import (ExecutionFlow, Phase, Launch, validated_ack, once,
+                            REVIEW_EVENTS, observe_review_event)
 import copy
 from pathlib import Path
 import threading
@@ -548,11 +549,11 @@ class AgentPool(Gtk.Box):
             target=req["turn"] if req else job.data["turn"]
             self.owner.resolved_requests.remember({**p,"turnId":target} if req and not p.get("turnId") else p)
             if rid is not None and (not p.get("turnId") or p["turnId"]==target):
-                job.reviewed.add(rid)
                 if req:self.remove_request(job,rid);self.changed()
                 return True
             if not (job.reconciling or job.launch_pending):return True
-        if "id" in m and m["id"] in job.reviewed and self.owner.resolved_requests.matches(m["id"],p):return True
+        # A delayed request can still identify running work after resolution.
+        # The ledger vetoes both buffered replay and direct replies.
         completed=(p.get("turn") or {}).get("id") if method=="turn/completed" else None
         active_notice=method=="thread/status/changed" and (p.get("status") or {}).get("type")=="active"
         active_evidence=execution_identity(m)
@@ -594,9 +595,10 @@ class AgentPool(Gtk.Box):
             changed=True
         if changed:
             job.data["pending_turns"]=pending;self.save()
-        if not replayed and not job.launch_pending and job.event_scope(p):
-            key=job.file_previews.observe(method,p,checking=job.reconciling or not job.assignment_verified)
-            if key:self.refresh_item_reviews(job,key)
+        if not replayed and not job.launch_pending and job.active and method in REVIEW_EVENTS:
+            for key in observe_review_event(job.file_previews,m,job.data["thread"],job.data["turn"],
+                                            checking=job.reconciling or not job.assignment_verified):
+                self.refresh_item_reviews(job,key)
         if (job.reconciling or job.launch_pending) and method:
             job.flow.collect(m)
             if changed:self.changed()
@@ -1095,7 +1097,7 @@ class AgentPool(Gtk.Box):
                 if job.data["status"] in ("not-started","failed"):self.restore_launch_task(job.data)
                 job.live=False;job.policy_verified=False;job.steering=False;job.reconciling=False;job.launch_pending=False;job.flow=None
             self.clear_requests(job)
-            job.reviewed.clear();job.file_previews.clear()
+            job.file_previews.clear()
         self.changed(True)
 
     def close(self):

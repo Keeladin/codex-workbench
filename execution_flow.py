@@ -16,6 +16,7 @@ START = "turn/started"
 END = "turn/completed"
 RUNTIME = "thread/status/changed"
 LIFECYCLE = {START, END, RUNTIME}
+REVIEW_EVENTS = {START, "item/started", "item/completed", "item/fileChange/patchUpdated"}
 INTEGRATIONS = {"skills/changed", "mcpServer/oauthLogin/completed", "mcpServer/startupStatus/updated"}
 MAX_ATTEMPTS = 3
 
@@ -37,6 +38,32 @@ def event_turn(event):
     if event.get("method") in (START, END):
         return (params.get("turn") or {}).get("id")
     return params.get("turnId")
+
+
+def validate_lifecycle(method, thread, turn, params):
+    validate_turns([turn], thread)
+    if ((method == END) != (turn["status"] in TERMINAL)
+            or params.get("turnId", turn["id"]) != turn["id"]):
+        raise ProtocolError("Conflicting lifecycle event")
+
+
+def observe_review_event(previews, event, thread, ident, *, checking=False):
+    """Fold a matching notification into review evidence without claiming a turn.
+
+    A repeated start can carry new operations even after acknowledgement.
+    Validate the whole snapshot before applying any item, then refresh only
+    affected pending decisions. A notification cannot settle a dispute.
+    """
+    method, params = event.get("method"), event.get("params") or {}
+    if (not thread or not ident or "id" in event or method not in REVIEW_EVENTS
+            or params.get("threadId") != thread or event_turn(event) != ident):
+        return ()
+    if method == START:
+        turn = params["turn"]
+        validate_lifecycle(method, thread, turn, params)
+        return previews.observe_turn(thread, turn, checking=checking)
+    key = previews.observe(method, params, checking=checking)
+    return (key,) if key else ()
 
 
 def validated_ack(result, thread, retired):
@@ -164,10 +191,7 @@ class ExecutionFlow:
                 turn = dict(id=turn.get("id"), status=turn.get("status"),
                             threadId=turn.get("threadId", self.thread), itemsView="notLoaded")
                 event = dict(event, params=dict(p, turn=turn))
-            validate_turns([turn], self.thread)
-            if ((method == END) != (turn["status"] in TERMINAL)
-                    or p.get("turnId", turn["id"]) != turn["id"]):
-                raise ProtocolError("Conflicting lifecycle event")
+            validate_lifecycle(method, self.thread, turn, p)
         self._events.append(event)
 
     def close(self):
@@ -242,13 +266,7 @@ class ExecutionFlow:
             raise ProtocolError("No active launch")
         previews.observe_turn(self.thread, turn)
         for event in self._events:
-            if "id" in event or event_turn(event) != turn["id"]:
-                continue
-            method, params = event["method"], event["params"]
-            if method == START:
-                previews.observe_turn(self.thread, params["turn"])
-            elif method in ("item/started", "item/completed", "item/fileChange/patchUpdated"):
-                previews.observe(method, params)
+            observe_review_event(previews, event, self.thread, turn["id"])
 
     def resume_plan(self, inline, status, *, known=None, retired=(), unbound=False,
                     guarded=False, needs_details=False):

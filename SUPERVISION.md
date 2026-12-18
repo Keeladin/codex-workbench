@@ -53,6 +53,16 @@ When adding an input path, send equivalent observations through each path in
 both request orders. Check the target, workspace, replies, old callbacks and
 task records before and after Recheck. See the [Phase 2.1 cases](test_launch_consistency.py).
 
+### Resolution and retention
+
+Record a request's scoped execution identity before deciding whether it can be answered. Only the connection ledger controls reply eligibility. A thread-scoped resolution can precede the request and omit the turn ID. The subsequent request still establishes execution activity. The ledger must still veto replay, duplicate replies and old buttons.
+
+The launch buffer and the live adapters both use `observe_review_event` for operation evidence. Validate the whole matching start before applying items, refresh affected pending reviews and leave assignment ownership unchanged. Preserve explicit patch updates. An observation can expose a dispute. Only a fresh complete verification can resolve one.
+
+Retain up to 512 live observations and 512 evicted keys without payloads. Never displace a pending binding. When a lost key returns, mark its observation unverified. If the keys overflow, require verification of every new admission until the scope is cleared. A read begun before loss cannot validate the replay. An unchanged, pinned operation can still recover while unrelated observations rotate.
+
+Run the [fixed benchmark](test_launch_boundaries.py) and [long-turn controls](test_evidence_retention.py) in addition to the original [launch tests](test_launch_consistency.py). Keep new adversarial traces separate from the original benchmark.
+
 ## Decision boundary
 
 | Responsibility | Owner | Adapter responsibility |

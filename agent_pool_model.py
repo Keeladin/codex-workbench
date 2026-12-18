@@ -147,7 +147,6 @@ class AgentJob:
         self.tokens=None
         self.requests={}
         self.file_previews=FilePreviews()
-        self.reviewed=set()
         self.steering=False
         self.reconciling=False
         self.checkpoint_read=None

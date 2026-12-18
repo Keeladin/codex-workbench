@@ -1307,17 +1307,27 @@ def main():
         def launch_command(cwd):
             return dict(id="inline-command",type="commandExecution",status="inProgress",command="echo other",cwd=cwd)
 
-        def launch_button(thread,turn,cwd,rows,recheck,reply,rid):
-            # D16. The command arrived inside turn/start with a different value.
+        def launch_button(thread,turn,cwd,rows,recheck,reply,rid,*,late=False):
+            # D16. The same conflict can arrive with the acknowledgement
+            # or in a later start snapshot while a button is already visible.
             item=dict(launch_command(cwd),command="echo fixture")
+            if late:item["id"]="late-command"
             before=len(rpc.responses)
             win.handle_message(dict(id=rid,method="item/commandExecution/requestApproval",
                                     params=dict(threadId=thread,turnId=turn,itemId=item["id"],command=item["command"],cwd=cwd)))
+            if late:
+                original=approve_once(rows)
+                assert original.is_sensitive()
+                snapshot=dict(id=turn,status="inProgress",itemsView="full",items=[dict(item,command="echo other")])
+                notification("turn/started",dict(threadId=thread,turn=snapshot))
+                original.emit("clicked")
             blocked=approve_once(rows)
             assert not blocked.is_sensitive() and recheck.get_visible() and recheck.is_sensitive()
             blocked.emit("clicked")
+            assert len(rpc.responses)==before
             recheck.emit("clicked");reply(item)
             current=approve_once(rows)
+            if late:original.emit("clicked")
             blocked.emit("clicked")
             assert current.is_sensitive() and len(rpc.responses)==before
             current.emit("clicked");current.emit("clicked")
@@ -1328,7 +1338,8 @@ def main():
             resume_active()
             result("thread/turns/list",{"data":[dict(active,items=[item])]})
         launch_button(win.thread_id,active["id"],str(project),win.approval_rows,win.reconnect_btn,main_command_reply,19640)
-        print("PASS D16 chat requires fresh verification of an inline command before approval",flush=True)
+        launch_button(win.thread_id,active["id"],str(project),win.approval_rows,win.reconnect_btn,main_command_reply,19643,late=True)
+        print("PASS D16 chat requires fresh verification after inline and late command conflicts",flush=True)
         command_buttons(win.thread_id,active["id"],str(project),win.approval_rows,
                         win.reconnect_btn,main_command_reply,19600)
         replay_command_request(win.thread_id,active["id"],str(project),win.approval_rows,win.approvals,19620)
@@ -2447,7 +2458,8 @@ def main():
                 pool_result("thread/turns/list",{"data":[{"id":"agent-turn-a","status":"inProgress","items":[item]}]})
             select_agent(a)
             launch_button(a.data["thread"],"agent-turn-a",tree_a.path,pool.request_box,pool.buttons["recheck"],agent_command_reply,19641)
-            print("PASS D16 Agents requires fresh verification of an inline command before approval",flush=True)
+            launch_button(a.data["thread"],"agent-turn-a",tree_a.path,pool.request_box,pool.buttons["recheck"],agent_command_reply,19644,late=True)
+            print("PASS D16 Agents requires fresh verification after inline and late command conflicts",flush=True)
             # A second agent can start despite the main composer being locked.
             assert pool.can_launch()
             pool.validate_and_launch(str(project),tree_b,"Second fixture","Reviewer","read-only","never",None,"Inspect fixture",{})
@@ -2487,7 +2499,7 @@ def main():
             notification("serverRequest/resolved",{"threadId":a.data["thread"],"turnId":"agent-turn-a","requestId":2205})
             assert len(rpc.responses)==before and not a.requests
             pool_result("thread/turns/list",{"data":[{"id":"agent-turn-a","status":"inProgress","items":[]}],"nextCursor":None})
-            assert 2205 in a.reviewed
+            assert win.resolved_requests.matches(2205,dict(threadId=a.data["thread"],turnId="agent-turn-a"))
             assert set(a.requests)=={2203,2204} and len(rpc.responses)==before and pool.can_answer_questions(2204)
             pool.decide(a,2203,"decline");pool.answer_questions(2204,{},skip=True)
             assert not a.requests and rpc.responses[-2:]==[(2203,{"decision":"decline"}),(2204,{"answers":{}})]
@@ -2656,6 +2668,45 @@ def main():
                 pool.jobs.pop(job.data["id"]);pool.changed(True)
                 assert wf.mutate(lambda board:board["tasks"].remove(next(t for t in board["tasks"] if t["id"]==linked["id"])))
             print("PASS background Stop in all six orders of error, completion and rejected interrupt",flush=True)
+            # D15. The server resolves a request before it reaches Agents.
+            # Its delayed identity still guards the launch against a new turn.
+            tid="resolution-before-request"
+            linked=record(title="Resolved launch",notes="",status="Blocked",thread="")
+            assert wf.mutate(lambda board:board["tasks"].insert(0,linked))
+            meta=thread_payload(tid,tree_a,"read-only","on-request")
+            pool.launch(str(project),tree_a,tid,"Reviewer","read-only","on-request",linked,"Fixture",{})
+            pool_result("thread/start",meta)
+            wait_for(lambda:any(m=="turn/start" and i in pool.pending for i,m,_ in rpc.calls))
+            job=next(j for j in pool.jobs.values() if j.data["thread"]==tid)
+            select_agent(job)
+            before=len(rpc.responses)
+            old=dict(id="resolved-agent-turn",status="completed",items=[])
+            replacement=dict(id="next-agent-turn",status="inProgress",items=[])
+            notification("serverRequest/resolved",dict(threadId=tid,requestId=19645))
+            win.handle_message(dict(id=19645,method="item/commandExecution/requestApproval",
+                                    params=dict(threadId=tid,turnId=old["id"],itemId="delayed",
+                                                command="pwd",cwd=tree_a.path,startedAtMs=1)))
+            for state in ({"type":"idle"},{"type":"active","activeFlags":[]}):
+                notification("thread/status/changed",dict(threadId=tid,status=state))
+            pool_result("turn/start",{"turn":old})
+            assert win.busy and job.needs_recheck and not job.requests and len(rpc.responses)==before
+            assert pool.buttons["recheck"].is_sensitive() and not pool.buttons["stop"].is_sensitive()
+            assert not any(c["task"]==linked["id"] for c in wf.board["checkpoints"])
+            pool.buttons["recheck"].emit("clicked")
+            meta["thread"]["status"]={"type":"active"}
+            pool_result("thread/resume",meta)
+            pool_result("thread/turns/list",{"data":[replacement,old]})
+            assert not job.assignment_verified and not job.requests and len(rpc.responses)==before
+            assert pool.buttons["stop"].is_sensitive() and not pool.buttons["steer"].is_sensitive()
+            pool.buttons["stop"].emit("clicked");pool.dialog.response("apply")
+            assert rpc.calls[-1][1:]==("turn/interrupt",{"threadId":tid,"turnId":replacement["id"]})
+            pool_result("turn/interrupt",{})
+            notification("turn/completed",dict(threadId=tid,turn=dict(replacement,status="interrupted")))
+            wait_for(lambda:not pool.blocking)
+            assert not win.busy and not any(c["task"]==linked["id"] for c in wf.board["checkpoints"])
+            pool.jobs.pop(job.data["id"]);pool.changed(True)
+            assert wf.mutate(lambda board:board["tasks"].remove(next(t for t in board["tasks"] if t["id"]==linked["id"])))
+            print("PASS D15 Agents keeps resolved evidence and stops only the replacement",flush=True)
             # Regression: definitive launch rejection restores the exact task; a
             # disconnect before dispatch retires a provably unsent agent.
             rejected_task=record(title="Rejected fixture",notes="",status="Blocked",thread="")

@@ -3,7 +3,8 @@ import unittest
 from itertools import permutations
 
 from execution_evidence import RequestLedger
-from execution_flow import (END, RUNTIME, START, ExecutionFlow, Launch, Phase, validated_ack)
+from execution_flow import (END, RUNTIME, START, ExecutionFlow, Launch, Phase, validated_ack,
+                            observe_review_event)
 from permission_policy import COMMAND_APPROVAL, FILE_APPROVAL, FilePreviews
 from reconciliation import RecheckHistory
 from rpc_protocol import ProtocolError
@@ -156,6 +157,45 @@ class ExecutionFlowTests(unittest.TestCase):
         self.assertFalse(previews.preview(COMMAND_APPROVAL, scope)[2])
         previews.reconcile("t", dict(LIVE, items=[command]))
         self.assertTrue(previews.preview(COMMAND_APPROVAL, scope)[2])
+
+    def test_late_snapshot_is_scoped_and_atomic(self):
+        previews = FilePreviews()
+        scope = dict(threadId="t", turnId="a", itemId="op", command="pwd", cwd="/tmp")
+        command = dict(id="op", type="commandExecution", status="inProgress",
+                       command="pwd", cwd="/tmp")
+        previews.observe_turn("t", dict(LIVE, items=[command]))
+        self.assertTrue(previews.preview(COMMAND_APPROVAL, scope)[2])
+        changed = dict(command, command="pwd -P")
+        notice = event(START, turn=dict(LIVE, items=[changed]))
+        for foreign in (event(START, threadId="other", turn=notice["params"]["turn"]),
+                        event(START, turn=dict(LIVE, id="older", items=[changed]))):
+            self.assertFalse(observe_review_event(previews, foreign, "t", "a"))
+        for bad in (changed, dict(command, id="op2", threadId="other"),
+                    dict(command, id="op2", turnId="older")):
+            with self.assertRaises(ValueError):
+                observe_review_event(previews, event(START, turn=dict(LIVE, items=[changed, bad])), "t", "a")
+        with self.assertRaises(ProtocolError):
+            observe_review_event(previews, event(START, turnId="older", turn=LIVE), "t", "a")
+        self.assertTrue(previews.preview(COMMAND_APPROVAL, scope)[2])
+        self.assertEqual(observe_review_event(previews, notice, "t", "a"), (("t", "a", "op"),))
+        # Replaying the original exact value cannot lift a dispute.
+        observe_review_event(previews, event(START, turn=dict(LIVE, items=[command])), "t", "a")
+        self.assertFalse(previews.preview(COMMAND_APPROVAL, scope)[2])
+        previews.reconcile("t", dict(LIVE, items=[command]))
+        self.assertTrue(previews.preview(COMMAND_APPROVAL, scope)[2])
+
+    def test_late_turn_cannot_overwrite_a_newer_explicit_patch(self):
+        scope = dict(threadId="t", turnId="a", itemId="op")
+        updated = [dict(path="example", diff="+latest")]
+        old = dict(id="op", type="fileChange", status="inProgress",
+                   changes=[dict(path="example", diff="+old")])
+        previews = FilePreviews()
+        observe_review_event(previews, event("item/fileChange/patchUpdated", **scope, changes=updated),
+                             "t", "a")
+        self.assertTrue(previews.preview(FILE_APPROVAL, scope)[2])
+        keys = observe_review_event(previews, event(START, turn=dict(LIVE, items=[old])), "t", "a")
+        self.assertEqual(keys, (("t", "a", "op"),))
+        self.assertEqual(previews.item(scope), dict(changes=updated))
 
     def test_recovery_uses_scoped_headers_and_discards_stale_activity(self):
         flow = ExecutionFlow(Phase.RESUME, "t", 5, 12)

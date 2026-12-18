@@ -61,6 +61,9 @@ def _active_item(item):
     return item.get("completedAtMs") is None and item.get("status","inProgress")=="inProgress"
 
 
+_EVIDENCE_LIMIT=512
+
+
 class FilePreviews:
     """Scoped command and patch evidence shared by both approval surfaces.
 
@@ -75,6 +78,12 @@ class FilePreviews:
         # operation separate from what the server most recently reported.
         self.expected={}
         self.observed={}
+        # Keep only identities of dropped operations, never their payloads.
+        # None means even this bounded record filled up. Until turn retirement
+        # every newly admitted identity then needs a fresh verification.
+        self.evicted=set()
+        self.unverified=set()  # Subset of observed, never a second history.
+        self._loss_epoch=object()
         self.truncated=False
 
     def clear(self):
@@ -82,18 +91,41 @@ class FilePreviews:
         self.conflicts.clear()
         self.expected.clear()
         self.observed.clear()
+        self.evicted=set()
+        self.unverified.clear()
+        self._loss_epoch=object()
         self.truncated=False
 
+    def _forget(self,key):
+        self.truncated=True
+        self._loss_epoch=object()
+        self.unverified.discard(key)
+        if self.evicted is not None and key not in self.evicted:
+            if len(self.evicted)<_EVIDENCE_LIMIT:
+                self.evicted.add(key)
+            else:
+                self.evicted=None
+
+    def _uncertain(self,key):
+        if key in self.observed:return key in self.unverified
+        return self.evicted is None or key in self.evicted
+
     def _record(self,key,operation,*,verified=False):
-        if key not in self.observed and len(self.observed)>=512:
-            # After eviction an absent item may have contradicted the request.
-            # Require item evidence on cache misses until this turn is retired.
-            self.truncated=True
-            # Never evict a pending decision to make space for a new operation.
-            victim=next((k for k in self.observed if k not in self.expected),None)
-            if victim is None:return
-            del self.observed[victim]
         known=key in self.observed
+        if not known:
+            # Move an existing marker back into the live set before taking
+            # another slot. Replaying the same 1,024 IDs must not overflow.
+            lost=self._uncertain(key)
+            if self.evicted is not None:self.evicted.discard(key)
+            if len(self.observed)>=_EVIDENCE_LIMIT:
+                # Never evict a pending decision, even if all slots are pinned.
+                victim=next((k for k in self.observed if k not in self.expected),None)
+                if victim is None:
+                    self._forget(key)
+                    return
+                del self.observed[victim]
+                self._forget(victim)
+            if lost or self.evicted is None:self.unverified.add(key)
         previous=self.observed.get(key)
         self.observed[key]=operation
         expected=self.expected.get(key)
@@ -101,6 +133,7 @@ class FilePreviews:
             self._block(key)
         elif verified:
             self.conflicts.pop(key,None)
+            self.unverified.discard(key)
         elif operation and known and previous!=operation:
             # A completed or unrelated item is recorded as None. A late
             # start with the same identity cannot make it actionable again.
@@ -123,7 +156,7 @@ class FilePreviews:
 
     def start_check(self):
         """A history request can settle only evidence known when it began."""
-        return self.conflicts.copy(),self.observed.copy()
+        return self.conflicts.copy(),self.observed.copy(),self._loss_epoch
 
     def retire(self,params,remaining):
         """Release the binding after the last request for this item leaves."""
@@ -135,11 +168,12 @@ class FilePreviews:
     def needs_capture(self,thread,turn):
         # Conflicts can predate launch acknowledgement and model creation.
         scope=thread,turn["id"]
-        return any(key[:2]==scope for key in self.conflicts) and not complete_activity(turn,thread)
+        pending=any(k[:2]==scope and self._uncertain(k) for k in self.expected)
+        return (pending or any(k[:2]==scope for k in self.conflicts)) and not complete_activity(turn,thread)
 
     def blocked(self,params):
         key=self.key(params)
-        return all(isinstance(k,str) for k in key) and key in self.conflicts
+        return all(isinstance(k,str) for k in key) and (key in self.conflicts or self._uncertain(key))
 
     def review(self,method,params,command=None):
         key=self.key(params)
@@ -160,10 +194,12 @@ class FilePreviews:
             return ("Unverified operation","Review limit reached.",False,"Decline or cancel this request.")
         original=self.expected.setdefault(key,requested)
         if (not original.matches(requested) or
-                ((self.truncated or key in self.observed) and not requested.matches(observed))):
+                (not self._uncertain(key) and (self.truncated or key in self.observed)
+                 and not requested.matches(observed))):
             self._block(key)
         if self.blocked(params):
-            return ("Unverified operation","Operation details conflict.",False,
+            reason="Operation details conflict." if key in self.conflicts else "Prior operation details are unavailable."
+            return ("Unverified operation",reason,False,
                     "Recheck the turn to verify the operation or decline this request.")
         preview=approval_preview(method,params,self.item(params) if method==FILE_APPROVAL else command)
         if preview[2]:
@@ -172,7 +208,7 @@ class FilePreviews:
 
     def _command(self,key):
         operation=self.observed.get(key)
-        if key in self.conflicts or operation is None or operation.method!=COMMAND_APPROVAL:
+        if key in self.conflicts or key in self.unverified or operation is None or operation.method!=COMMAND_APPROVAL:
             return None
         return {"command":operation.command,"cwd":operation.cwd}
 
@@ -206,16 +242,18 @@ class FilePreviews:
         key=self.key(params)
         if not all(isinstance(k,str) for k in key):return False
         entry=self.files.get(key)
-        return bool(key not in self.conflicts and entry and entry.verified and entry.text and not entry.closed)
+        return bool(not self.blocked(params) and entry and entry.verified and entry.text and not entry.closed)
 
     def item(self,params):
         if not self.available(params):return None
         return {"changes":json.loads(self.files[self.key(params)].text)}
 
-    def observe_turn(self,thread,turn):
-        """Observe validated launch items without granting Recheck authority."""
+    def observe_turn(self,thread,turn,*,checking=False):
+        """Record a validated snapshot and identify pending cards to refresh."""
+        touched=[]
         for item in turn.get("items",()):
             key=(thread,turn["id"],item["id"])
+            if key in self.expected:touched.append(key)
             if turn.get("itemsView","full")!="full" or not item.get("status"):
                 # Unlike an item/started notice, a launch snapshot must
                 # establish that the operation is still active.
@@ -223,7 +261,8 @@ class FilePreviews:
                 continue
             live=turn["status"]=="inProgress" and _active_item(item)
             self.observe("item/started" if live else "item/completed",
-                         dict(threadId=thread,turnId=turn["id"],item=item))
+                         dict(threadId=thread,turnId=turn["id"],item=item),checking=checking)
+        return tuple(touched)
 
     def observe(self,method,params,*,checking=False):
         if not valid_live_item(method,params):
@@ -261,7 +300,10 @@ class FilePreviews:
         return key
 
     def reconcile(self,thread,turn,*,started=None):
-        disputes,observations=started if started is not None else self.start_check()
+        disputes,observations,epoch=started if started is not None else self.start_check()
+        # The read can settle earlier losses only. Loading the verified
+        # history itself may rotate the cache, so take this snapshot first.
+        lost_during_read=epoch is not self._loss_epoch
         scope=(thread,turn["id"])
         current={}
         # Missing or foreign items cannot clear an identity conflict.
@@ -294,6 +336,11 @@ class FilePreviews:
             key=(*scope,item["id"])
             if self.conflicts.get(key) is not disputes.get(key):
                 continue
+            # A pinned record with identical evidence can be verified while
+            # unrelated operations keep rotating through the cache.
+            if (lost_during_read and self._uncertain(key) and
+                    (not observations.get(key) or self.observed.get(key) is not observations[key])):
+                continue
             operation=_Operation.from_item(item)
             # The request itself may still be queued. Never replace live
             # details received during this read with contradictory history.
@@ -302,7 +349,7 @@ class FilePreviews:
                     self._block(key)
                     continue
             active=_active_item(item)
-            if key in self.conflicts and item.get("status")!="inProgress":active=False
+            if (key in self.conflicts or self._uncertain(key)) and item.get("status")!="inProgress":active=False
             if operation and operation.method==FILE_APPROVAL:
                 entry=self.files.get(key)
                 active=active and bool(entry and entry.verified and not entry.closed)
