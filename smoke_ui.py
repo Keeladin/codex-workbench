@@ -869,6 +869,28 @@ def main():
             prompt.set_text("");win.cancel_pending()
         print("PASS all four early request types in four launch orders, including a failed history check",flush=True)
 
+        # D15. A resolved request is still proof the earlier turn ran.
+        launched={"id":"request-first","status":"inProgress","items":[]}
+        newer=dict(launched,id="replacement-after-idle")
+        prompt.set_text("Verify replacement");send_prompt()
+        scope={"threadId":win.thread_id,"turnId":launched["id"]}
+        win.handle_message({**live_request,"id":19642,"params":{**live_request["params"],**scope}})
+        notification("serverRequest/resolved",{**scope,"requestId":19642})
+        for state in ("idle","active"):notification("thread/status/changed",{"status":{"type":state}})
+        result("turn/start",{"turn":launched})
+        assert_locked("Verify replacement")
+        assert not win.approvals and win.reconnect_btn.is_sensitive() and win.reconnect_btn.get_visible()
+        win.reconnect_btn.emit("clicked");resume_active()
+        result("thread/turns/list",{"data":[newer,dict(launched,status="completed")]})
+        assert win.stop_btn.is_sensitive() and not win.can_steer()
+        win.stop_btn.emit("clicked")
+        assert rpc.calls[-1][1]=="turn/interrupt" and rpc.calls[-1][2]["turnId"]==newer["id"]
+        result("turn/interrupt",{})
+        notification("turn/completed",{"turn":dict(newer,status="interrupted")})
+        assert not win.busy and not any(c["turn"] in (launched["id"],newer["id"]) for c in wf.board["checkpoints"])
+        prompt.set_text("");win.cancel_pending()
+        print("PASS D15 resolved launch request requires Recheck before Stop can target the replacement",flush=True)
+
         # Exercise identical delivery orders through both sets of real controls.
         stop_orders=list(permutations(("error","completion","rejection")))
         def reject_interrupt(thread,live,order):
@@ -1079,8 +1101,8 @@ def main():
             assert sum(c["turn"]==live["id"] for c in wf.board["checkpoints"])==int(not newer)
             win.cancel_pending()
         print("PASS held foreground ownership across workflow reload with no stored answers",flush=True)
-        def approval_turn(tag):
-            active={"id":"approval-"+tag,"status":"inProgress","items":[]}
+        def approval_turn(tag,items=()):
+            active={"id":"approval-"+tag,"status":"inProgress","items":list(items)}
             win.sandbox_dropdown.set_selected(0);win.approval_dropdown.set_selected(1)
             prompt.set_text("Review "+tag);send_prompt();result("turn/start",{"turn":active})
             assert win.can_steer() and win.session.bound_policy==(active["id"],("read-only","on-request"))
@@ -1282,10 +1304,31 @@ def main():
                 current.emit("clicked")
                 assert rpc.responses[before:]==[(rid,{"decision":"accept"})]
 
-        active=approval_turn("command-review")
+        def launch_command(cwd):
+            return dict(id="inline-command",type="commandExecution",status="inProgress",command="echo other",cwd=cwd)
+
+        def launch_button(thread,turn,cwd,rows,recheck,reply,rid):
+            # D16. The command arrived inside turn/start with a different value.
+            item=dict(launch_command(cwd),command="echo fixture")
+            before=len(rpc.responses)
+            win.handle_message(dict(id=rid,method="item/commandExecution/requestApproval",
+                                    params=dict(threadId=thread,turnId=turn,itemId=item["id"],command=item["command"],cwd=cwd)))
+            blocked=approve_once(rows)
+            assert not blocked.is_sensitive() and recheck.get_visible() and recheck.is_sensitive()
+            blocked.emit("clicked")
+            recheck.emit("clicked");reply(item)
+            current=approve_once(rows)
+            blocked.emit("clicked")
+            assert current.is_sensitive() and len(rpc.responses)==before
+            current.emit("clicked");current.emit("clicked")
+            assert rpc.responses[before:]==[(rid,{"decision":"accept"})]
+
+        active=approval_turn("command-review",[launch_command(str(project))])
         def main_command_reply(item):
             resume_active()
             result("thread/turns/list",{"data":[dict(active,items=[item])]})
+        launch_button(win.thread_id,active["id"],str(project),win.approval_rows,win.reconnect_btn,main_command_reply,19640)
+        print("PASS D16 chat requires fresh verification of an inline command before approval",flush=True)
         command_buttons(win.thread_id,active["id"],str(project),win.approval_rows,
                         win.reconnect_btn,main_command_reply,19600)
         replay_command_request(win.thread_id,active["id"],str(project),win.approval_rows,win.approvals,19620)
@@ -2390,13 +2433,21 @@ def main():
             notification("turn/started",{"threadId":a.data["thread"],"turn":{"id":"agent-turn-a","status":"inProgress"}})
             win.handle_message(early)
             assert a.launch_pending and not a.requests and len(rpc.responses)==before and not a.assignment_verified
-            pool_result("turn/start",{"turn":{"id":"agent-turn-a","status":"inProgress"}})
+            pool_result("turn/start",{"turn":{"id":"agent-turn-a","status":"inProgress","items":[launch_command(tree_a.path)]}})
             assert a.data["status"]=="running" and wf.item("tasks") is not None
             assert a.assignment_verified and a.data["assignment_turn"]=="agent-turn-a" and 2199 in a.requests
             pool.decide(a,2199,"decline")
             assert rpc.responses[-1]==(2199,{"decision":"decline"})
             assert win.busy and not win.new_btn.get_sensitive() and not win.git_inspector.commit_btn.get_sensitive()
             assert win.prompt_text()=="Foreground draft" and win.thread_id=="foreground-fixture"
+            a_recovered=thread_payload(a.data["thread"],tree_a,"workspace-write","on-request")
+            a_recovered["thread"]["status"]={"type":"active"}
+            def agent_command_reply(item):
+                pool_result("thread/resume",a_recovered)
+                pool_result("thread/turns/list",{"data":[{"id":"agent-turn-a","status":"inProgress","items":[item]}]})
+            select_agent(a)
+            launch_button(a.data["thread"],"agent-turn-a",tree_a.path,pool.request_box,pool.buttons["recheck"],agent_command_reply,19641)
+            print("PASS D16 Agents requires fresh verification of an inline command before approval",flush=True)
             # A second agent can start despite the main composer being locked.
             assert pool.can_launch()
             pool.validate_and_launch(str(project),tree_b,"Second fixture","Reviewer","read-only","never",None,"Inspect fixture",{})
@@ -2428,8 +2479,6 @@ def main():
             # Regression: preserve requests received before resume and turn listing confirm identity.
             pool.disconnected();assert a.data["status"]==b.data["status"]=="unverified"
             select_agent(a);pool.recheck()
-            a_recovered=thread_payload(a.data["thread"],tree_a,"workspace-write","on-request")
-            a_recovered["thread"]["status"]={"type":"active"}
             before=len(rpc.responses)
             win.handle_message({**request,"id":2203})
             pool_result("thread/resume",a_recovered)
@@ -2490,9 +2539,6 @@ def main():
             pool.decide(a,19491,"decline",reviewed_token=file_card["token"])
             assert not a.requests
             print("PASS D10 agent revokes a visible approval on conflicting live ownership",flush=True)
-            def agent_command_reply(item):
-                pool_result("thread/resume",a_recovered)
-                pool_result("thread/turns/list",{"data":[{"id":"agent-turn-a","status":"inProgress","items":[item]}]})
             command_buttons(a.data["thread"],"agent-turn-a",tree_a.path,pool.request_box,
                             pool.buttons["recheck"],agent_command_reply,19610)
             replay_command_request(a.data["thread"],"agent-turn-a",tree_a.path,pool.request_box,a.requests,19630)

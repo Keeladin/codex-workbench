@@ -8,8 +8,8 @@ Each independent review starts with this table. Each row describes an observable
 
 | ID | Rule | Where to check |
 | --- | --- | --- |
-| G01 | Foreground and background recovery must verify execution independently of activity size or task linkage. A fresh, matching idle observation releases the workspace. Incomplete active recovery permits only exact Stop and Recheck. | [ExecutionFlow](execution_flow.py), `inspect_execution_history` in [reconciliation.py](reconciliation.py), [supervision.py](supervision.py) and the two UI adapters |
-| G02 | Validate live item ownership before rendering, caching or enabling decisions. Bind decisions to their operation type and exact command and directory or current patch. Revalidate on click in both supervisors. Fresh verification can settle conflicting item evidence. Contradictory pending request content permanently retires that RPC ID for the connection. Require explicit complete activity and matching thread, turn and item identities for a recovered checkpoint. A missing list is unknown. An explicit full empty list can establish zero activity. | `validate_item`, `validate_activity` and `complete_activity` in [execution_evidence.py](execution_evidence.py), [session_history.py](session_history.py), [workflow_ui.py](workflow_ui.py) and Agents |
+| G01 | A matching request is execution evidence even after resolution. Require Recheck after renewed activity makes a launch reply ambiguous. Foreground and background recovery must verify execution independently of activity size or task linkage. A fresh, matching idle observation releases the workspace. Incomplete active recovery permits only exact Stop and Recheck. | [ExecutionFlow](execution_flow.py), `inspect_execution_history` in [reconciliation.py](reconciliation.py), [supervision.py](supervision.py) and the two UI adapters |
+| G02 | Apply equivalent launch and live operation evidence before any approval. Validate live item ownership before rendering, caching or enabling decisions. Bind decisions to their operation type and exact command and directory or current patch. Revalidate on click in both supervisors. Fresh verification can settle conflicting item evidence. Contradictory pending request content permanently retires that RPC ID for the connection. Require explicit complete activity and matching thread, turn and item identities for a recovered checkpoint. A missing list is unknown. An explicit full empty list can establish zero activity. | `validate_item`, `validate_activity` and `complete_activity` in [execution_evidence.py](execution_evidence.py), [session_history.py](session_history.py), [workflow_ui.py](workflow_ui.py) and Agents |
 | G03 | A retry reads details only for the confirmed original assignment. Withhold superseded handovers and preserve the task link for manual review. Never resend a prompt. | `request_turn_page` and `AgentPool.retry_checkpoint` |
 | G04 | Recognise a competing writer only for the target of the failed resume. Keep uncertain work locked and retry manually after the other client releases the conversation. | `writer_resume_error` in [session_controller.py](session_controller.py), foreground Retry and agent Recheck |
 | G05 | Retrying details can replace the selected placeholder only. Pagination must preserve message order. | `HistoryPager` and `Workbench.render_history` |
@@ -35,7 +35,9 @@ The first observed version is evidence of a failure by that version. A regressio
 | D11 | G03 | Main chat's Retry checkpoint reads the newest turn's items before checking whether the pending task still owns the head. Revalidating page one can repeat that read. The stale checkpoint is withheld. | Independently closed on 1.0.17. For an idle checkpoint retry in `Workbench.open_thread`, verify ownership from headers before fetching any details. Keep ordinary transcript loading separate. |
 | D12 | G01, G03 | A new turn arriving during an agent checkpoint retry invalidates the read. `AgentPool.retry_checkpoint.current` clears the ticket without refreshing the disabled Recheck button. The workspace stays locked. | Independently closed on 1.0.17. Refresh actions when the matching ticket is retired for a still registered job. Discard stale results without changing a newer ticket or granting control of the new turn. |
 | D13 | G02 | A command or directory mismatch arriving after the request updated the cache without changing the pending approval. The old callbacks accepted it on 1.0.16 and 1.0.17. | 1.0.18 binds the requested operation, retires contradicted buttons and repeats the shared preview check on click. |
-| D14 | G02 | A repeat with a different command, directory, item ID or method was discarded before either adapter compared the content. The old button could approve an ambiguous request. | The [supervision branch](SUPERVISION.md) binds requests in the shared connection ledger before buffering. Independent verification pending. |
+| D14 | G02 | A repeat with a different command, directory, item ID or method was discarded before either adapter compared the content. The old button could approve an ambiguous request. | The [supervision branch](SUPERVISION.md) binds requests in the shared connection ledger before buffering. Independently closed on architecture commit `2348389`. Repeat for release. |
+| D15 | G01, G03 | A request preceded idle, renewed activity and a delayed reply for the same turn. Chat passed these orders on `a275a4b` and regressed on `2348389`. Agents already failed on `8a5385e`. | Use the shared execution identity before filtering out resolved requests. Require fresh verification. Keep initial idle and uninterrupted launches as controls. |
+| D16 | G02 | Activity saw the operation in the launch reply, but approval checks only saw live notices. The same injected command, directory, type and completion conflicts failed on all three reviewed builds. Introduction unknown. | Stage operation evidence once before decision replay. Only fresh matching verification can settle a dispute. Protect newer patches and stale controls. |
 
 ## Supervision branch
 
@@ -76,7 +78,36 @@ the installed CLI. The first failing release is unknown.
 Keep the original 48 recovery comparisons, the 38 D09–D12 checks, 76 D10
 and D13 checks, and all 120 D14 cases as separate acceptance groups.
 The four groups passed on each architecture snapshot using the candidate's
-runners. Only an independent retest can close D14.
+runners. The independent reviewer subsequently closed D14 on `2348389`.
+
+## Phase 2.1 execution evidence consistency
+
+Keep the two launch suites separate from the original comparisons. All
+revisions use the 1.0.18 version string. Pin the Git revision and archive
+digest. The first three columns are independent results. The last column
+records developer checks on the Phase 2.1 source.
+
+| Controller fixture | Main `8a5385e` | Phase 1 `a275a4b` | Phase 2 `2348389` | Phase 2.1 |
+| --- | ---: | ---: | ---: | ---: |
+| D15 request first, including resolved | 8/16 | 8/16 | 0/16 | 16/16 |
+| D15 start first | 4/8 | 4/8 | 8/8 | 8/8 |
+| D15 initial idle or uninterrupted | 16/16 | 16/16 | 16/16 | 16/16 |
+| D16 inline launch items | 8/40 | 8/40 | 8/40 | 40/40 |
+| D16 matching notification fixtures | 40/40 | 40/40 | 40/40 | 40/40 |
+
+Run `/usr/bin/python3 -B -m unittest test_launch_consistency test_execution_flow`.
+The [controller suite](test_launch_consistency.py) crosses both supervisors
+with both task modes. Its 40 D15 cases include eight follow-up verifications
+where Stop must target only the replacement. Its 80 D16 cases include 32
+follow-ups where stale clicks stay inert and one fresh approval succeeds.
+These are mock responses and deliberately ordered events. They do not
+establish how often these events occur with a live provider.
+
+The [core tests](test_execution_flow.py) also cover four request methods,
+system errors, scoped evidence, summary and completed items, delayed patches,
+and eviction at the 512-entry cache boundary. Keep the [GTK cases](smoke_ui.py)
+for the replacement Stop target and old and current buttons in both panels.
+Independent verification of the two fixes remains outstanding.
 
 ## Verification matrix
 

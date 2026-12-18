@@ -208,16 +208,15 @@ class ExecutionFlow:
         return Launch.INSPECT if other else Launch.BIND
 
     def launch_runtime(self, ident):
-        """Fold the first active signal and start into one observation.
+        """Fold starts, scoped requests and runtime activity before replay.
 
-        An idle before either can be the initial state. An idle after
-        execution was seen must survive the acknowledgement so a later
-        active edge cannot be mistaken for a duplicate.
+        Resolution retires the decision, not the evidence that work ran.
+        Only idle before the first observation can be initialisation.
         """
         seen = finished = went_idle = False
         latest = "active"
         for event in self._events:
-            if event["method"] == START and event_turn(event) == ident:
+            if execution_identity(event) == ident:
                 seen = True
             elif event["method"] == END and event_turn(event) == ident:
                 finished = True
@@ -231,6 +230,25 @@ class ExecutionFlow:
                     went_idle = True
                     latest = status
         return latest, False
+
+    def prepare_reviews(self, turn, previews):
+        """Apply operation evidence for a bound launch before the first decision.
+
+        The acknowledgement is a baseline. Fold scoped notifications over
+        it in arrival order, including any explicit patch revisions. Activity
+        replay must not feed earlier versions through the approval model again.
+        """
+        if not self.open or self.phase is not Phase.LAUNCH:
+            raise ProtocolError("No active launch")
+        previews.observe_turn(self.thread, turn)
+        for event in self._events:
+            if "id" in event or event_turn(event) != turn["id"]:
+                continue
+            method, params = event["method"], event["params"]
+            if method == START:
+                previews.observe_turn(self.thread, params["turn"])
+            elif method in ("item/started", "item/completed", "item/fileChange/patchUpdated"):
+                previews.observe(method, params)
 
     def resume_plan(self, inline, status, *, known=None, retired=(), unbound=False,
                     guarded=False, needs_details=False):

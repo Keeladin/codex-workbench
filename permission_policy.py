@@ -57,6 +57,10 @@ class _Operation:
                 and (self.cwd is None or self.cwd==observed.cwd))
 
 
+def _active_item(item):
+    return item.get("completedAtMs") is None and item.get("status","inProgress")=="inProgress"
+
+
 class FilePreviews:
     """Scoped command and patch evidence shared by both approval surfaces.
 
@@ -71,19 +75,25 @@ class FilePreviews:
         # operation separate from what the server most recently reported.
         self.expected={}
         self.observed={}
+        self.truncated=False
 
     def clear(self):
         self.files.clear()
         self.conflicts.clear()
         self.expected.clear()
         self.observed.clear()
+        self.truncated=False
 
     def _record(self,key,operation,*,verified=False):
         if key not in self.observed and len(self.observed)>=512:
+            # After eviction an absent item may have contradicted the request.
+            # Require item evidence on cache misses until this turn is retired.
+            self.truncated=True
             # Never evict a pending decision to make space for a new operation.
             victim=next((k for k in self.observed if k not in self.expected),None)
             if victim is None:return
             del self.observed[victim]
+        known=key in self.observed
         previous=self.observed.get(key)
         self.observed[key]=operation
         expected=self.expected.get(key)
@@ -91,7 +101,9 @@ class FilePreviews:
             self._block(key)
         elif verified:
             self.conflicts.pop(key,None)
-        elif operation and previous and previous!=operation:
+        elif operation and known and previous!=operation:
+            # A completed or unrelated item is recorded as None. A late
+            # start with the same identity cannot make it actionable again.
             self._block(key)
 
     def _block(self,key):
@@ -148,7 +160,7 @@ class FilePreviews:
             return ("Unverified operation","Review limit reached.",False,"Decline or cancel this request.")
         original=self.expected.setdefault(key,requested)
         if (not original.matches(requested) or
-                (key in self.observed and not requested.matches(observed))):
+                ((self.truncated or key in self.observed) and not requested.matches(observed))):
             self._block(key)
         if self.blocked(params):
             return ("Unverified operation","Operation details conflict.",False,
@@ -200,6 +212,19 @@ class FilePreviews:
         if not self.available(params):return None
         return {"changes":json.loads(self.files[self.key(params)].text)}
 
+    def observe_turn(self,thread,turn):
+        """Observe validated launch items without granting Recheck authority."""
+        for item in turn.get("items",()):
+            key=(thread,turn["id"],item["id"])
+            if turn.get("itemsView","full")!="full" or not item.get("status"):
+                # Unlike an item/started notice, a launch snapshot must
+                # establish that the operation is still active.
+                self._record(key,None)
+                continue
+            live=turn["status"]=="inProgress" and _active_item(item)
+            self.observe("item/started" if live else "item/completed",
+                         dict(threadId=thread,turnId=turn["id"],item=item))
+
     def observe(self,method,params,*,checking=False):
         if not valid_live_item(method,params):
             self.invalidate(params)
@@ -215,15 +240,15 @@ class FilePreviews:
         else:return None
         key=params.get("threadId"),params.get("turnId"),item_id
         if not all(isinstance(k,str) and valid_id(k) for k in key):return None
+        live=updated or (method=="item/started" and _active_item(item))
         if not updated and item["type"]!="fileChange":
             relevant=item["type"]=="commandExecution" or key in self.expected or key in self.observed
-            live=method=="item/started" and item.get("status","inProgress")=="inProgress"
             self._record(key,_Operation.from_item(item) if live else None)
             return key if relevant else None
         self._record(key,_Operation(FILE_APPROVAL))
         prior=self.files.get(key)
         if prior is None and len(self.files)>=512:return key
-        if method=="item/completed":
+        if not live:
             self.files[key]=_FileRevision(None,False,False,True)
         elif prior and (prior.closed or (not updated and prior.updated)):
             # Late starts do not undo patch updates or reopen finished items.
@@ -248,7 +273,7 @@ class FilePreviews:
                 key=(*scope,item["id"])
                 if key in current:
                     current[key]=None
-                elif item.get("type")=="fileChange" and item.get("status","inProgress")=="inProgress":
+                elif item.get("type")=="fileChange" and _active_item(item):
                     current[key]=_patch_text(item.get("changes"))
                 else:current[key]=None
         # Matching IDs and lifecycle status do not establish patch freshness.
@@ -276,7 +301,7 @@ class FilePreviews:
                 if self.observed[key]!=operation:
                     self._block(key)
                     continue
-            active=item.get("status","inProgress")=="inProgress"
+            active=_active_item(item)
             if key in self.conflicts and item.get("status")!="inProgress":active=False
             if operation and operation.method==FILE_APPROVAL:
                 entry=self.files.get(key)

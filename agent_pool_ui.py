@@ -380,6 +380,7 @@ class AgentPool(Gtk.Box):
                         self.drain_events(job,False)
                         self.changed(True)
                         return
+                    flow.prepare_reviews(turn,job.file_previews)
                     self.turn(job,turn)
                     self.drain_events(job,True,terminal=turn["status"] in TERMINAL)
                 def turn_failed(kind):
@@ -827,7 +828,7 @@ class AgentPool(Gtk.Box):
                     req["token"]=object()
         for effect in effects:
             if effect.request:self.server_request(job,effect.event)
-            else:self.message(effect.event,replayed=flow.phase is Phase.RESUME)
+            else:self.message(effect.event,replayed=True)
         if restored and job.requests:self.show_decisions(job)
         else:self.changed()
 

@@ -27,6 +27,32 @@ Use one decision model for both interfaces. Separate the following identities.
 - A task owns a checkpoint only through the original capture or its verified
   persisted association. A later link to the same thread is insufficient.
 
+## Execution evidence consistency
+
+**Equivalent evidence in the same execution state must produce the same
+safety decision in Chat and Agents.** Compare the permitted effects with an
+independent expectation. Agreement between two callers of a shared function
+can conceal a defect in that function.
+
+- Count a scoped request as evidence that its turn ran, even when the server
+  has already resolved the request. Resolution removes permission to answer.
+  An idle or error transition followed by renewed activity requires fresh
+  verification before Stop, approval, release or checkpoint attribution.
+  Preserve the ordinary initial idle case.
+- After binding a launch, `ExecutionFlow.prepare_reviews` feeds validated
+  inline items and matching buffered updates to `FilePreviews` before any
+  queued decision is displayed. The later UI replay updates Activity without
+  applying the approval evidence twice. Explicit patch updates take precedence
+  over late starts. A launch snapshot cannot settle an existing dispute.
+- A summary, a completion time or an operation of another type cannot
+  establish an active command. Once the bounded cache has evicted evidence,
+  a miss cannot establish that the request was unopposed. Require fresh
+  verification. Keep the existing limit and the current pending bindings.
+
+When adding an input path, send equivalent observations through each path in
+both request orders. Check the target, workspace, replies, old callbacks and
+task records before and after Recheck. See the [Phase 2.1 cases](test_launch_consistency.py).
+
 ## Decision boundary
 
 | Responsibility | Owner | Adapter responsibility |

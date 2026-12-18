@@ -3054,6 +3054,7 @@ class Workbench(Adw.ApplicationWindow):
             if not self.session.acknowledge_submission(generation,confirmed,flow.events,policy=policy):
                 if self.session.unbound_activity:self.hold_foreground()
                 return
+            flow.prepare_reviews(confirmed,self.file_previews)
             self.active_sandbox_mode,self.active_approval_policy=policy
             terminal=confirmed["status"] in TERMINAL
             self.turn_started({"id":ident,"status":"inProgress"} if terminal else confirmed,
@@ -3084,7 +3085,7 @@ class Workbench(Adw.ApplicationWindow):
         flow=self.session.flow
         for effect in flow.drain(self.resolved_requests,turn=ident,verified=bool(ident)):
             if effect.request:self.handle_server_request(effect.event)
-            else:self.handle_message(effect.event)
+            else:self.handle_message(effect.event,replayed=True)
 
     def turn_started(self,turn,*,acknowledged=False):
         # Repeated start notifications cannot capture a newly linked task.

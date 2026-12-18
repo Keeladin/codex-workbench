@@ -4,6 +4,7 @@ from itertools import permutations
 
 from execution_evidence import RequestLedger
 from execution_flow import (END, RUNTIME, START, ExecutionFlow, Launch, Phase, validated_ack)
+from permission_policy import COMMAND_APPROVAL, FILE_APPROVAL, FilePreviews
 from reconciliation import RecheckHistory
 from rpc_protocol import ProtocolError
 
@@ -67,6 +68,94 @@ class ExecutionFlowTests(unittest.TestCase):
                 flow.collect(frame)
             for ack in (LIVE, DONE):
                 self.assertIs(flow.launch_plan(ack, retired=set()), Launch.RECHECK)
+
+    def test_request_identity_is_scoped_and_survives_resolution(self):
+        for method in (COMMAND_APPROVAL, FILE_APPROVAL, "item/permissions/requestApproval",
+                       "item/tool/requestUserInput"):
+            for status in ("idle", "systemError"):
+                flow = ExecutionFlow(Phase.LAUNCH, "t", 1, 6)
+                flow.collect(dict(request(4), method=method))
+                flow.collect(event("serverRequest/resolved", requestId=4, turnId="a"))
+                flow.collect(runtime(status))
+                self.assertEqual(flow.launch_runtime("a"), (status, False))
+                flow.collect(runtime("active"))
+                self.assertEqual(flow.launch_runtime("a"), ("active", True))
+                self.assertEqual(flow.launch_runtime("b"), ("active", False))
+                for ack in (LIVE, DONE):
+                    self.assertIs(flow.launch_plan(ack, retired=set()), Launch.RECHECK)
+
+    def test_launch_preserves_latest_patch_and_disputes(self):
+        scope = dict(threadId="t", turnId="a", itemId="op")
+        item = dict(id="op", type="fileChange", status="inProgress",
+                    changes=[dict(path="demo", diff="+old")])
+        turn = dict(LIVE, items=[item])
+        revision = [dict(path="demo", diff="+latest")]
+        for disputed in (False, True):
+            flow = ExecutionFlow(Phase.LAUNCH, "t", 1, 5)
+            previews = FilePreviews()
+            if disputed:
+                previews.invalidate(scope)
+            flow.collect(dict(request(4), method=FILE_APPROVAL))
+            flow.collect(event("item/fileChange/patchUpdated", **scope, changes=revision))
+            flow.collect(event(START, turn=turn))
+            flow.prepare_reviews(turn, previews)
+            self.assertEqual(previews.preview(FILE_APPROVAL, scope)[2], not disputed)
+            if disputed:
+                previews.reconcile("t", turn)
+                self.assertFalse(previews.available(scope))
+                previews.reconcile("t", dict(LIVE, items=[dict(item, changes=revision)]))
+            self.assertEqual(previews.item(scope)["changes"], revision)
+            flow.close()
+            with self.assertRaises(ProtocolError):
+                flow.prepare_reviews(turn, previews)
+
+    def test_ambiguous_operation_cannot_reopen_on_a_late_start(self):
+        scope = dict(threadId="t", turnId="a", itemId="op", command="pwd", cwd="/tmp")
+        command = dict(id="op", type="commandExecution", status="inProgress",
+                       command="pwd", cwd="/tmp")
+        live = dict(LIVE, items=[command])
+        for turn in (dict(live, itemsView="summary"), dict(live, status="completed"),
+                     dict(LIVE, items=[{k:v for k,v in command.items() if k!="status"}]),
+                     dict(LIVE, items=[dict(command, completedAtMs=1)]),
+                     dict(LIVE, items=[dict(id="op", type="agentMessage")])):
+            with self.subTest(turn=turn):
+                previews = FilePreviews()
+                flow = ExecutionFlow(Phase.LAUNCH, "t", 1, 4)
+                flow.collect(event("item/started", **scope, item=command))
+                flow.prepare_reviews(turn, previews)
+                self.assertFalse(previews.preview(COMMAND_APPROVAL, scope)[2])
+                previews.reconcile("t", turn)
+                self.assertFalse(previews.preview(COMMAND_APPROVAL, scope)[2])
+                previews.reconcile("t", live)
+                self.assertTrue(previews.preview(COMMAND_APPROVAL, scope)[2])
+
+    def test_launch_observes_only_the_bound_operation_before_dispatch(self):
+        scope = dict(threadId="t", turnId="a", itemId="op", command="pwd", cwd="/tmp")
+        command = dict(id="op", type="commandExecution", status="inProgress",
+                       command="pwd", cwd="/tmp")
+        live = dict(LIVE, items=[command])
+        for identity, allowed in (("a", False), ("older", True)):
+            flow = ExecutionFlow(Phase.LAUNCH, "t", 1, 4)
+            previews = FilePreviews()
+            flow.collect(request(1))
+            flow.collect(event("item/started", turnId=identity, item=dict(command, cwd="/other")))
+            flow.prepare_reviews(live, previews)
+            self.assertEqual(previews.preview(COMMAND_APPROVAL, scope)[2], allowed)
+            self.assertNotIn(("t", "older", "op"), previews.observed)
+
+    def test_launch_cache_eviction_cannot_erase_a_contradiction(self):
+        scope = dict(threadId="t", turnId="a", itemId="op", command="pwd", cwd="/tmp")
+        command = dict(id="op", type="commandExecution", status="inProgress",
+                       command="pwd", cwd="/tmp")
+        items = [dict(command, cwd="/other")] + [dict(id=f"m{i}", type="agentMessage")
+                                                for i in range(512)]
+        flow = ExecutionFlow(Phase.LAUNCH, "t", 1, 4)
+        previews = FilePreviews()
+        flow.prepare_reviews(dict(LIVE, items=items), previews)
+        self.assertLessEqual(len(previews.observed), 512)
+        self.assertFalse(previews.preview(COMMAND_APPROVAL, scope)[2])
+        previews.reconcile("t", dict(LIVE, items=[command]))
+        self.assertTrue(previews.preview(COMMAND_APPROVAL, scope)[2])
 
     def test_recovery_uses_scoped_headers_and_discards_stale_activity(self):
         flow = ExecutionFlow(Phase.RESUME, "t", 5, 12)
