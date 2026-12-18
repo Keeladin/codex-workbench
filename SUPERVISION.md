@@ -214,3 +214,11 @@ Both adapters report the selected request at callback entry. The shared ledger r
 Freeze task associations before dispatch. A terminal launch reply may create a new association during the same callback, so record it immediately after the supervisor accepts the launch. Verify an attempted checkpoint against its capture policy and the independent assignment on every event path. A pending Stop or a still-running execution cannot establish completion. A recovered assignment may outlive the foreground turn. Only a previously stored entry can authorise a Git refresh.
 
 The [paired checks](RECOVERY_GUARANTEES.md#phase-32-decision-verification) compare both surfaces. Keep independent expectations and store or transport observations separate from self-consistency checks.
+
+### Phase 3.3 recovered task ownership
+
+A resumed turn can have two different answers to these questions. May the operator steer or approve work? Which task owns the finished result?
+
+`owns_checkpoint` checks the association frozen at entry or established by a verified launch. An existing live assignment must match the turn. A Chat turn adopted on resume can lack that assignment. In that case the task board must identify the exact conversation and turn. A transient capture alone cannot supply this link. Agents still require their delegated assignment.
+
+`checkpoint_intent` independently verifies terminal status, activity and eligibility at the time of the attempted write. Both checks must pass for a new checkpoint, whichever callback carries it. Neither check grants live authority. The [recovery matrix](RECOVERY_GUARANTEES.md#phase-33-recovered-task-ownership) compares the replayed attempts against the store.

@@ -347,5 +347,162 @@ class CheckpointTrace(unittest.TestCase):
                     self.rejects(doc, lambda d: captures(d)[1].update(thread=1111))
 
 
+class RecoveredCheckpointTrace(unittest.TestCase):
+    """D28. A read failure or changed reviewer can restrict a resumed turn."""
+
+    def resume(self, case, reviewer, outage):
+        w, job = case.win, case.job
+        w.history, w.report_failure = Mock(), Mock()
+        w.rpc.failure_reason = w.rpc.health = None
+        w.disconnected()
+        w.workflow.board = case.store.load()
+        if job is None:
+            w.session.select(fixture.THREAD)
+            w.agent_activity = None
+        w.rpc = Mock()
+        w.rpc.request.side_effect = count(101)
+        w.ready = True
+        event_trace.clear(w)
+        case.trace = event_trace.start(w)
+        if job:
+            w.agents.recheck()
+        else:
+            w.recover_clicked()
+
+        # Use real RPC callbacks so each response can schedule the next read.
+        reads = []
+        for ticket, call in enumerate(w.rpc.request.call_args_list, 101):
+            self.assertLess(ticket, 109)
+            method, params = call.args
+            self.assertEqual(params["threadId"], fixture.THREAD)
+            if method == "thread/resume":
+                result = dict(thread=dict(id=fixture.THREAD, cwd=str(w.project), status=dict(type="active")),
+                              sandbox=dict(type="readOnly", networkAccess=False),
+                              approvalPolicy="on-request", approvalsReviewer=reviewer)
+            elif method == "thread/turns/list":
+                result = dict(data=[dict(case.turn, status="inProgress", itemsView="notLoaded")])
+            else:
+                self.assertEqual(method, "thread/items/list")
+                reads.append(params["turnId"])
+                if outage:
+                    fixture.deliver(w, dict(id=ticket, error=dict(code=-32603, message="No activity")))
+                    continue
+                result = dict(data=[])
+            fixture.deliver(w, dict(id=ticket, result=result))
+        self.assertEqual(reads, [fixture.TURN])
+        controls = w.agents.controls(job) if job else w.controls()
+        self.assertTrue(controls.can_stop)
+        self.assertEqual(controls.interactive, reviewer == "user" and not outage)
+        if not controls.interactive:
+            self.assertFalse(controls.can_steer)
+        case.check_writes()
+
+    def recovered_record(self, agent=False, linked=True, outage=True, full=True,
+                         order="direct", reviewer="user"):
+        case = CheckpointTrace()
+        with case.scenario(agent, linked):
+            self.resume(case, reviewer, outage)
+            w = case.win
+            case.turn["itemsView"] = "full" if full else "notLoaded"
+            if order == "direct":
+                case.turn["status"] = "completed"
+                case.complete()
+            else:
+                ticket = 101 + w.rpc.request.call_count
+                stop = w.agents.stop_dialog if agent else w.stop_turn
+                stop()
+                self.assertEqual(w.rpc.request.call_args.args, (
+                    "turn/interrupt", dict(threadId=fixture.THREAD, turnId=fixture.TURN)))
+
+                def acknowledge():
+                    fixture.deliver(w, dict(id=ticket, result={}))
+
+                first, last = ((case.complete, acknowledge) if order == "completion first"
+                               else (acknowledge, case.complete))
+                first()
+                case.check_writes()
+                last()
+            w.rpc.respond.assert_not_called()
+            w.rpc.reject.assert_not_called()
+            # Chat can hydrate missing activity from the completion itself.
+            # Agents with a failed activity read defer to a separate Recheck.
+            save = linked and (not outage or (full and not agent))
+            self.assertEqual(case.store.load()["checkpoints"], [entry for _, entry in case.writes])
+            return case.check_writes("create") if save else case.check_writes()
+
+    def test_recovered_chat_requires_the_matching_link_and_terminal_proof(self):
+        for reviewer, order in product(("user", "auto_review"), ("direct", "completion first", "reply first")):
+            outage = reviewer == "user"
+            doc = self.recovered_record(outage=outage, full=outage, order=order, reviewer=reviewer)
+            frame = doc["frames"][-1]
+            entry = frame["before"]["state"]
+            self.assertTrue(entry["adopted"] and entry["linked_task"])
+            self.assertIsNone(entry["assignment"])
+            self.assertTrue(frame["checkpoints"][0]["state"]["activity_complete"])
+            # Hold the write and other evidence fixed, changing one fact at a time.
+            for path, value in (
+                (("assignments",), []),
+                (("assignments", 0, "task"), 1111),
+                (("assignments", 0, "turn"), 1111),
+                (("assignments", 0, "thread"), 1111),
+                (("before", "state", "linked_task"), False),
+                (("before", "state", "adopted"), False),
+                (("before", "state", "assignment"), 1111),
+                (("before", "state", "turn"), 1111),
+                (("before", "state", "thread"), 1111),
+                (("before", "state", "superseded"), True),
+                (("before", "state", "disputed"), True),
+                (("before", "evidence", "excluded"), True),
+                (("before", "evidence", "thread"), 1111),
+                (("checkpoints", 0, "state", "activity_complete"), False),
+                (("checkpoints", 0, "state", "assignment"), None),
+                (("checkpoints", 0, "activity"), [1111, 1112]),
+                (("checkpoints", 0, "evidence", "outcome"), "failed"),
+            ):
+                with self.subTest(reviewer=reviewer, order=order, altered=path):
+                    mutated = deepcopy(doc)
+                    target = mutated["frames"][-1]
+                    for key in path[:-1]:
+                        target = target[key]
+                    target[path[-1]] = value
+                    with self.assertRaises(event_replay.Divergence):
+                        event_replay.replay(mutated)
+
+    def test_only_adopted_chat_can_lack_a_live_assignment(self):
+        for agent in (False, True):
+            with self.subTest(agent=agent):
+                doc = self.recovered_record(agent=agent, outage=False)
+                state = doc["frames"][-1]["before"]["state"]
+                self.assertIsNotNone(state["turn"])
+                self.assertEqual(state["assignment"], state["turn"])
+                state["assignment"] = None
+                with self.assertRaises(event_replay.Divergence):
+                    event_replay.replay(doc)
+                if agent:
+                    state["adopted"] = True
+                    with self.assertRaises(event_replay.Divergence):
+                        event_replay.replay(doc)
+                    state.update(turn=None, phase="unverified", adopted=False)
+                    with self.assertRaises(event_replay.Divergence):
+                        event_replay.replay(doc)
+
+    def test_adopted_turn_cannot_borrow_an_in_memory_capture(self):
+        from replay_policy import facts
+        case = CheckpointTrace()
+        with case.scenario(False, linked=False):
+            self.resume(case, "user", outage=True)
+            case.win.workflow.capture[(fixture.THREAD, fixture.TURN)] = {"id": "stale"}
+            state = facts(case.win, None, case.trace.alias)["state"]
+            self.assertTrue(state["adopted"])
+            self.assertFalse(state["linked_task"])
+
+    def test_replay_matches_store_across_recovery_and_stop_orders(self):
+        for reviewer, order in product(("user", "auto_review"), ("direct", "completion first", "reply first")):
+            for agent, linked, outage, full in product((False, True), repeat=4):
+                with self.subTest(reviewer=reviewer, order=order, agent=agent, linked=linked,
+                                  outage=outage, full=full):
+                    self.recovered_record(agent, linked, outage, full, order, reviewer)
+
+
 if __name__ == "__main__":
     unittest.main()

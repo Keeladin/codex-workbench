@@ -47,6 +47,7 @@ The first observed version is evidence of a failure by that version. A regressio
 | D25 | G02 | Two valid question actions were represented by the same class. | Distinguish answer and skip while omitting all answer content. |
 | D26 | G02 | A queued callback lost its originating job after request retirement. | Use the original question card and job. Never apply a stale callback to a replacement. |
 | D27 | G02 | A response could agree with an available action while contradicting the actual click. | Check every user choice against the selected request, permission, ledger reservation and matching attempt. Check automatic refusals separately. |
+| D28 | G02, G03 | The entry check conflated interactive assignment with ownership of a recovered result. | Require exact persisted task, thread and turn evidence for a resumed Chat turn without a live assignment. Verify terminal eligibility separately. Never grant interaction from task ownership. |
 
 ## Supervision branch
 
@@ -203,6 +204,21 @@ Counts overlap. Retain the independent expectations and prior passing effects. S
 D20 stays with the packaging maintainer for the next documentation pass. Use the source archive for missing references. D21 stays with the Linux desktop maintainer for the next maintenance build. One optional self-test crashed during GTK icon lookup. Ten repeats and five normal starts passed. The cause is unknown. Retest ordinary startup and the mandatory GTK suite if it recurs. Escalate a failure in normal use or a required check.
 
 ## Verification matrix
+
+### Phase 3.3 recovered task ownership
+
+The independent reviewer reproduced a regression in `cdfae94`. On a limited Chat resume, a matching checkpoint reached the task store, but offline replay rejected the unedited trace. The same fixtures passed on `0aa55fb`. The original v3 recordings from the 96 developer control runs also replay successfully with the corrected verifier. No recapture or permission change is required.
+
+| Developer comparison | `0aa55fb` | `cdfae94` | Phase 3.3 |
+| --- | ---: | ---: | ---: |
+| Original reviewer setting | 48/48 | 45/48 | 48/48 |
+| Reviewer changed during resume | 48/48 | 39/48 | 48/48 |
+| Chat | 48/48 | 36/48 | 48/48 |
+| Agents | 48/48 | 48/48 | 48/48 |
+
+The rows group the same 96 cases in two ways. Cross both surfaces with linked and unlinked work, successful and failed activity reads, full and metadata-only completions, direct completion and both Stop orders. Each of the three builds recorded the same 30 task writes. All 96 allowed exact Stop after recovery, 72 withheld interaction and none sent an approval or rejection. Compare the individual records as well as the totals.
+
+Keep `RecoveredCheckpointTrace` in `test_checkpoint_trace.py` as a required test. For each restriction and each completion order, change one of 17 facts in an otherwise valid Chat recording. All 102 copies must fail. Keep the original D23 and D27 cases, independent expectations and the fixed benchmark separate. Require independent confirmation on the exact candidate.
 
 ### Phase 3.2 decision verification
 

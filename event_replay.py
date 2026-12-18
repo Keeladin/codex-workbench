@@ -11,7 +11,7 @@ from event_trace import (FORMAT, MAX_BYTES, MAX_FRAMES, MAX_INTENTS, EVENTS,
                          RPC, RESPONSES, ROUTES, encode)
 from execution_flow import Phase
 from live_events import Kind, plan
-from replay_policy import check_decision, checkpoint_intent, decide, request_allowed
+from replay_policy import check_decision, checkpoint_intent, decide, owns_checkpoint, request_allowed
 
 
 class Divergence(Exception):
@@ -108,16 +108,8 @@ def _verify_checkpoints(frame):
         if effect["mode"] == "refresh":
             # A late Git observation belongs to its original stored entry.
             continue
-        state = before["state"]
-        binding = {k: effect[k] for k in ("thread", "turn", "task")}
-        assigned = binding == launch if state["launching"] else binding in links
-        if not assigned or state["thread"] != effect["thread"]:
+        if not owns_checkpoint(before, effect, links, launch):
             raise Divergence(seq, "checkpoint ownership")
-        # Check every carrier, including Stop replies. An exact persisted
-        # assignment can outlive a cleared foreground execution.
-        if state["turn"] is not None and (not state["linked_task"] or
-                state["turn"] != effect["turn"] or state["assignment"] != effect["turn"]):
-            raise Divergence(seq, "execution ownership")
         after = frame["after"]
         if after["evidence"]["interrupt"] == effect["turn"]:
             raise Divergence(seq, "unfinished interruption")

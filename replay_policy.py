@@ -205,8 +205,10 @@ def facts(owner, job, alias):
         workflow = owner.workflow
         captured = getattr(workflow, "capture", {})
         pending_task = getattr(workflow, "pending_task", None)
-        linked = (state.thread, state.turn) in captured or bool(
-            pending_task and pending_task(state.turn))
+        # An adopted turn has no live assignment. Its link must survive a
+        # reload from the task board, independently of any in-memory capture.
+        captured_here = not state.adopted and (state.thread, state.turn) in captured
+        linked = captured_here or bool(pending_task and pending_task(state.turn))
         state = replace(state, linked_task=linked)
     controls = pool.controls(job) if agent else owner.controls()
     pending = bool(not agent and state.thread and owner.workflow.pending_outcomes(state.thread))
@@ -278,6 +280,34 @@ _valid_checkpoint = _record(
     activity=lambda v: type(v) is list and len(v) == 2 and all(map(_identifier, v)),
     state=lambda v: v is None or _valid_state(v),
     evidence=lambda v: v is None or _valid_evidence(v))
+
+
+def owns_checkpoint(before, effect, links, launch):
+    """Verify task provenance at entry separately from terminal eligibility."""
+    state, evidence = before["state"], before["evidence"]
+    binding = {key: effect[key] for key in ("thread", "turn", "task")}
+    if state["thread"] != effect["thread"]:
+        return False
+    linked = binding == launch if state["launching"] else binding in links
+    if not linked or state["disputed"] or state["superseded"]:
+        return False
+    turn = effect["turn"]
+    if state["assignment"] not in (None, turn):
+        return False
+    if state["turn"] is None:
+        # Passive recovery can outlive the foreground turn. An agent
+        # still needs its delegated assignment or a confirmed new launch.
+        passive = state["phase"] not in ("running", "interrupting")
+        return passive and (before["surface"] == "chat" or state["launching"]
+                            or state["assignment"] == turn)
+    if (state["turn"] != turn or not state["linked_task"] or
+            evidence["thread"] != effect["thread"] or evidence["excluded"]):
+        return False
+    if state["assignment"] is not None:
+        return not state["adopted"]
+    # Restricted Chat recovery can retain the persisted link without
+    # restoring interactive authority. Delegated work needs its assignment.
+    return before["surface"] == "chat" and state["adopted"]
 
 
 def checkpoint_intent(proof, surface, connection):

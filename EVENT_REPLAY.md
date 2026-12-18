@@ -6,7 +6,7 @@ Use a short trace to answer a specific question. For example, did a delayed comp
 
 ## Recording compatibility
 
-Phase 3.2 exports `workbench-events-v3`. Earlier development traces lack independent request selections, one-shot reservations and task associations at entry. Capture the scenario again with the updated build. The verifier rejects earlier traces, even if their visible decisions match.
+Phases 3.2 and 3.3 use `workbench-events-v3`. Phase 3.3 can check the original v3 recordings directly. Earlier development traces lack independent request selections, one-shot reservations and task associations at entry. Capture the scenario again with the updated build. The verifier rejects earlier traces, even if their visible decisions match.
 
 ## Record a private trace
 
@@ -43,6 +43,7 @@ Use `--expect` for independent verification. Supply a JSON array with one object
 - A click records the selected request alias separately from the ledger reservation and the transport attempt. Approve, Decline, Cancel, Answer and Skip must match the selection and its permissions. A stale click can produce no response. Automatic refusals have no button selection. A conflict requires a single recorded rejection, including when transport fails. A server resolution can legitimately produce no outgoing action.
 - Submit and Skip share the same permission check and have distinct action labels. A delayed click on a detached question card cannot respond to a replacement with the same request ID.
 - A checkpoint uses the decision at the store boundary. Replay compares its task, execution, terminal outcome and activity with that decision and the original assignment. This applies whether completion arrives before or after the Stop reply. A fast launch can establish its own binding within the reply. A recovered task needs the exact persisted association. A later Git refresh can update the original checkpoint. Deleted or unchanged records do not generate new write attempts.
+- A recovered Chat turn can allow Stop while withholding steering and approvals. Its original saved task can still receive a checkpoint once complete terminal evidence matches. If a Phase 3.2 verifier rejected that recording, recheck it with Phase 3.3 and inspect the saved task before repeating any work.
 - Consistency alone cannot authenticate a trace. An attempt cannot establish delivery or durable storage. Independent tests compare the recorder with the simulated transport and disposable task store.
 
 If you supply `--expect`, the entire array must be present. An empty array, JSON `null` or an incomplete set of steps returns exit code 2. Omitting the option runs the consistency check alone.

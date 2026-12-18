@@ -27,8 +27,11 @@ This is the original intake for each issue. Use `list` for the current dispositi
 | D25 | Phase 3 | G02 | Submit and Skip appeared identical in recordings | Low · exploratory |
 | D26 | Phase 3 | G02 | A late question callback invalidated an Agents trace | Medium · exploratory |
 | D27 | Phase 3.1 | G02 | Replay accepted a response inconsistent with the selected action, permission or request | Medium · failed acceptance |
+| D28 | Phase 3.2 | G02, G03 | Replay rejected valid Chat checkpoints after interaction was restricted during recovery | Medium · failed acceptance |
 
-The [Phase 3.1 developer comparison](RECOVERY_GUARANTEES.md#phase-31-decision-evidence) records the matched tests for D22–D26. Independent review of `0aa55fb` closed D22, D24, D25 and D26. It reopened D23 for completion before a Stop reply and added D27. See the [Phase 3.2 comparison](RECOVERY_GUARANTEES.md#phase-32-decision-verification) for paired controls. Retain the independent hold until both findings are retested.
+The [Phase 3.1 developer comparison](RECOVERY_GUARANTEES.md#phase-31-decision-evidence) records the matched tests for D22–D26. Independent review of `0aa55fb` closed D22, D24, D25 and D26. It reopened D23 for completion before a Stop reply and added D27. See the [Phase 3.2 comparison](RECOVERY_GUARANTEES.md#phase-32-decision-verification) for paired controls. Independent review of `cdfae94` closed D27 and confirmed the D23 corrections. The developer has recorded the formal D23 investigation and fix on the original commits for reviewer verification.
+
+D28 appeared between `0aa55fb` and `cdfae94`. The [Phase 3.3 comparison](RECOVERY_GUARANTEES.md#phase-33-recovered-task-ownership) preserves the failing and passing cases. Keep the hold until the reviewer confirms D23 and independently verifies D28. Check the saved task before repeating any work solely because a replay failed.
 
 The independent review of `f9efc63` found the same failures on `29d05c4`. Their introduction is unknown. The original 48 comparisons all passed on the candidate. Another 21 of 38 exploratory cases passed. Keep these groups separate and preserve the original fixtures for the next correction.
 
