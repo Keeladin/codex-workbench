@@ -37,7 +37,7 @@ import time
 import uuid
 from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
 from rpc_protocol import ProtocolError,HistoryOverflow
-from execution_evidence import valid_live_item,Admission,InterruptResult,RequestLedger,ResolvedRequests,validated_page,validate_turns,unresolved_events,complete_activity
+from execution_evidence import valid_live_item,Admission,InterruptResult,RequestLedger,ResolvedRequests,validated_page,unresolved_events,complete_activity
 from private_state import read_json, write_json, private_directory
 from session_controller import (SessionController, DraftStore, PendingRequest, is_reference_slash_command,
                                 archived_resume_error, writer_resume_error, TERMINAL)
@@ -48,8 +48,8 @@ from integrations_ui import IntegrationsPanel
 from workflow_ui import WorkflowPanel
 from agent_pool_ui import AgentPool
 from supervision import Controls, missing_review
-from reconciliation import (inspect_turn_history, classify_history,
-                            terminal_conflict, disputed_outcomes, execution_identity)
+from execution_flow import ExecutionFlow, Phase, Launch, INTEGRATIONS, event_turn, validated_ack, once
+from reconciliation import inspect_turn_history, execution_identity
 from workflow_model import report_text
 from integrations_model import INTEGRATION_METHODS,MAX_SELECTED_SKILLS
 from agent_activity import TurnActivity
@@ -190,8 +190,6 @@ class Workbench(Adw.ApplicationWindow):
         self.attachments=();self.attachment_drafts={};self.attachment_chooser=None
         self.selected_skills=();self.skill_drafts={}
         self.questions={};self.notifications_enabled=True;self.attention_signature=None
-        self.deferred_events = []
-        self.launch_events = []
         self.transport_generation = 0
         self.closing = False
         self.stream_segments = {}
@@ -291,7 +289,6 @@ class Workbench(Adw.ApplicationWindow):
         self.save_draft()
         self.pending_steer=None
         self.session.select(ident)
-        self.launch_events.clear()
         self.session.restore_local_recovery(self.drafts.recovery.get(self.draft_key()))
         self.foreground_usage=None
         self.reset_agent_activity()
@@ -1484,12 +1481,12 @@ class Workbench(Adw.ApplicationWindow):
     def reject_deferred_requests(self):
         # Keep identity evidence even when verification fails. A duplicate
         # already awaiting human review must stay unanswered.
-        self.session.defer_requests(self.deferred_events)
-        for event in self.unresolved_requests(self.deferred_events):
+        flow=self.session.flow
+        self.session.defer_requests(flow.events)
+        for event in self.unresolved_requests(flow.close()):
             if "id" in event and "method" in event and self.rpc:
                 try:self.resolved_requests.reply_once(self.rpc,event["id"],event.get("params") or {})
                 except Exception:self.log("Request rejection delivery uncertain. No retry.")
-        self.deferred_events.clear()
 
     def handle_server_request(self,message):
         method=message["method"]; ident=message["id"];params=message.get("params") or {}
@@ -2304,15 +2301,12 @@ class Workbench(Adw.ApplicationWindow):
         self.agents.disconnected()
         previous=self.thread_id
         self.session.disconnected()
-        self.session.defer_requests(self.deferred_events)
-        self.session.defer_launch(self.launch_events)
-        self.launch_events.clear()
         if previous!=self.thread_id:
             self.foreground_usage=None
             self.reset_agent_activity()
             self.restore_draft();self.reset_transcript()
             self.say("Workbench","Connection lost while opening this conversation. Reconnect to restore its history.")
-        self.deferred_events.clear();self.clear_turn_reviews()
+        self.clear_turn_reviews()
         if self.agent_activity and self.agent_activity.phase not in TERMINAL:
             self.agent_activity.phase="uncertain" if self.thread_id else "unknown"
             self.agent_activity.changed()
@@ -2684,8 +2678,9 @@ class Workbench(Adw.ApplicationWindow):
             return
         self.active_sandbox_mode="unknown";self.active_approval_policy="never"
         self.clear_turn_reviews()
-        if self.launch_events:
-            self.session.defer_launch(self.launch_events)
+        flow=self.session.flow
+        if flow and flow.open and flow.phase is Phase.LAUNCH:
+            self.session.defer_launch(flow.events)
             self.drain_launch_events(None)
         self.workflow.exclude_ambiguous_turns()
         self.set_status("Execution changed · Recheck session to verify the active turn")
@@ -2701,20 +2696,23 @@ class Workbench(Adw.ApplicationWindow):
                 self.update_controls();return
         self.save_draft()
         self.session.begin_operation("reconcile" if recover else "resume",ident)
-        self.deferred_events.clear()
+        flow=self.session.flow=ExecutionFlow(Phase.RESUME,ident,self.transport_generation,500)
+        def valid():
+            return (self.ready and self.session.flow is flow
+                    and flow.matches(self.session.target,self.transport_generation))
         approval_check=self.file_previews.start_check()
         def need_file_history():
             return (any(r["method"]==FILE_APPROVAL or self.file_previews.blocked(r["params"])
                         for r in self.approvals.values())
                     or any(e.get("method") in (FILE_APPROVAL,"item/fileChange/patchUpdated")
-                           for e in self.deferred_events))
+                           for e in flow.events))
         self.update_controls()
         def failed(kind):
             if kind=="writer":
                 # A rejected first open leaves the previous selection intact.
                 # A reconnect cannot release an uncertain execution or replace
                 # a supposedly unsent draft just because another client owns it.
-                if recover or ident==self.thread_id or self.deferred_events:
+                if recover or ident==self.thread_id or flow.events:
                     self.switch_thread(ident)
                     self.session.suspend_execution()
                 self.session.end_operation()
@@ -2723,160 +2721,129 @@ class Workbench(Adw.ApplicationWindow):
                 return
             if kind=="archived":
                 if ident==self.thread_id:
-                    self.session.mark_archived(activity_uncertain=bool(self.deferred_events or self.pending_submission))
+                    self.session.mark_archived(activity_uncertain=bool(flow.events or self.pending_submission))
                     self.active_sandbox_mode="unknown";self.active_approval_policy="never";self.clear_turn_reviews()
                 self.session.end_operation()
                 self.reject_deferred_requests()
                 return
-            if recover and kind=="rpc" and not self.deferred_events and ident==self.thread_id and self.session.abandon_unsent():
+            if recover and kind=="rpc" and not flow.events and ident==self.thread_id and self.session.abandon_unsent():
+                flow.close()
                 self.save_draft()
                 self.say("Workbench","The empty or rejected-first-prompt session could not be resumed. Your draft and attachments are retained; Send or New session will create a replacement. Nothing was replayed.")
                 return
-            if recover or kind!="rpc" or self.deferred_events:
+            if recover or kind!="rpc" or flow.events:
                 self.switch_thread(ident)
                 self.session.suspend_execution()
             self.session.end_operation()
             self.reject_deferred_requests()
-        attempts=0
+            if kind=="conflict":
+                self.set_status("Execution history not confirmed · Recheck session before continuing")
+                self.update_controls()
         previously_excluded=set(self.session.excluded_turns) if self.thread_id==ident else set()
-        def check():
-            nonlocal attempts
-            attempts+=1
-            round_start=len(self.deferred_events)
-            epoch=self.session.runtime_epoch
-            def resumed(result):
-                thread=result["thread"]
-                if thread["id"]!=ident or Path(thread.get("cwd") or self.project).resolve()!=Path(self.project).resolve():
-                    raise RuntimeError("Server returned a different conversation or workspace")
-                saved=self.workflow.pending_outcomes(ident)
-                guards=self.workflow.pending_verifications(ident)
-                if saved or guards:
-                    self.switch_thread(ident)
-                    self.session.begin_operation("reconcile",ident)
-                    for assignment,others in guards.items():
-                        self.session.pending_turns.update(others | {assignment})
-                    for turn_id,outcome in saved.items():
-                        self.session.retain_terminal(turn_id,outcome)
-                same=self.thread_id==ident
-                known=(self.session.provisional_turn or self.turn_id) if same else None
-                inline=thread.get("turns",[])
-                validate_turns(inline,ident)
-                retired={t["id"] for t in inline if t["status"] in TERMINAL}
-                if same:retired.update(self.session.finished)
-                active={t["id"] for t in inline if t["status"]=="inProgress"}
-                if known:active.add(known)
-                events=self.deferred_events
-                # A pending request is evidence to verify. It must never select
-                # a turn, suppress the real assignment or enable Stop by itself.
-                for event in events:
-                    if event.get("method")=="turn/started":
-                        observed=execution_identity(event)
-                        if observed and observed not in retired:active.add(observed)
-                status=(thread.get("status") or {}).get("type")
-                requests=any("id" in e and execution_identity(e) not in retired for e in events)
-                if same and len(active)>1:
-                    for observed in active:
-                        if self.session.guard_assignment(observed):self.hold_foreground()
-                mixed=((same and self.session.unbound_activity) or terminal_conflict(inline,events)
-                       or (len(active)>1 and not (same and self.session.provisional_turn)))
-                needs_history=(mixed or requests or need_file_history()
-                               or (same and (self.session.activity_incomplete or self.session.awaiting_history
-                                             or self.session.evidence.requests or self.session.pending_turns))
-                               or any(e.get("method") in ("turn/started","turn/completed") for e in events)
-                               or (status=="active" and not any(t["status"]=="inProgress" for t in inline))
-                               or (known and any(e.get("method")=="thread/status/changed" for e in events)))
-                if not needs_history:
-                    finish(result,thread);return
+        def resumed(result,attempt,retry,error):
+            thread=result["thread"]
+            if Path(thread.get("cwd") or self.project).resolve()!=Path(self.project).resolve():
+                raise RuntimeError("Server returned a different conversation or workspace")
+            saved=self.workflow.pending_outcomes(ident)
+            guards=self.workflow.pending_verifications(ident)
+            if saved or guards:
                 self.switch_thread(ident)
                 self.session.begin_operation("reconcile",ident)
-                # We have joined the target thread. A failed listing is never
-                # equivalent to a rejected resume of an unopened conversation.
-                self.session.suspend_execution()
-                if status=="active":self.session.observe_activity()
-                self.session.defer_requests(events)
-                self.session.evidence.requests.difference_update(retired)
-                if mixed:
-                    self.session.require_recheck(*active)
+                for assignment,others in guards.items():
+                    self.session.pending_turns.update(others | {assignment})
+                for turn_id,outcome in saved.items():
+                    self.session.retain_terminal(turn_id,outcome)
+            same=self.thread_id==ident
+            known=(self.session.provisional_turn or self.turn_id) if same else None
+            inline=thread.get("turns",[])
+            status=(thread.get("status") or {}).get("type")
+            plan=flow.resume_plan(inline,status,known=known,
+                retired=self.session.finished if same else (),
+                unbound=same and self.session.unbound_activity,
+                guarded=same and self.session.provisional_turn,
+                needs_details=need_file_history() or (same and (self.session.activity_incomplete
+                    or self.session.awaiting_history or self.session.evidence.requests or self.session.pending_turns)))
+            if same and len(plan.active)>1:
+                for observed in plan.active:
+                    if self.session.guard_assignment(observed):self.hold_foreground()
+            if not plan.inspect:
+                finish(result,thread);return
+            self.switch_thread(ident)
+            self.session.begin_operation("reconcile",ident)
+            # We have joined the target thread. A failed listing is never
+            # equivalent to a rejected resume of an unopened conversation.
+            self.session.suspend_execution()
+            if status=="active":self.session.observe_activity()
+            self.session.defer_requests(flow.events)
+            self.session.evidence.requests.difference_update(plan.retired)
+            if plan.mixed:
+                self.session.require_recheck(*plan.active)
+                self.hold_foreground()
+            def current():
+                return attempt.current() and self.session.operation=="reconcile"
+            def incomplete(kind):
+                if not current():return
+                error("history")
+                self.set_status("Execution history not confirmed · Recheck session before continuing")
+                self.update_controls()
+            def dispute(identities):
+                self.session.dispute(identities)
+                self.hold_foreground()
+            def classify(history):
+                if not thread.get("cwd"):return "retry",None
+                return attempt.classify(history,status,self.session.runtime_epoch,known,
+                    self.session.pending_turns | self.session.evidence.requests,
+                    outcomes=self.session.terminal_outcomes,withheld=previously_excluded,
+                    awaiting=self.session.awaiting_history,retired=plan.retired,dispute=dispute)
+            def commit(state,turn,history):
+                if not current():return
+                original=self.session.provisional_turn
+                held=set(guards)
+                if original:held.add(original)
+                required=self.session.pending_turns | self.session.evidence.requests
+                for assignment in held:
+                    ownership=self.session.assignment_status(assignment,history,required)
+                    if ownership=="mixed":
+                        # Even a newer finished turn invalidates a snapshot
+                        # of the original task. A running replacement is Stop-only.
+                        self.session.excluded_turns.add(assignment)
+                        self.session.require_recheck(assignment,*required)
+                        self.hold_foreground()
+                    elif ownership!="verified":
+                        incomplete("history");return
+                    elif not self.workflow.guard_checkpoint(ident,assignment,None):
+                        incomplete("workflow");return
+                if state=="active" and (known or self.session.awaiting_history) and turn["id"]!=known:
+                    self.session.require_recheck(turn["id"])
                     self.hold_foreground()
-                def current():
-                    return self.session.operation=="reconcile" and self.session.target==ident and self.ready
-                def incomplete(kind):
-                    if not current():return
-                    failed("history")
-                    self.set_status("Execution history not confirmed · Recheck session before continuing")
+                if self.session.unbound_activity:
+                    if not self.workflow.exclude_ambiguous_turns():incomplete("workflow");return
+                    self.session.confirm_runtime(history.turns)
+                self.session.provisional_turn=None
+                verified=[t for t in history.turns if t["id"] in self.session.awaiting_history
+                          or (t["id"] in held and t["status"] in TERMINAL)]
+                self.session.awaiting_history.clear()
+                self.session.pending_turns.clear()
+                self.session.evidence.requests.clear()
+                self.session.evidence.history(ident,[t for t in inline if t["status"] in TERMINAL])
+                self.session.evidence.history(ident,history.turns)
+                finish(result,{**thread,"turns":[turn] if state=="active" else []})
+                if verified and state!="active":
+                    self.workflow.observe_history(verified,verified=True)
                     self.update_controls()
-                def retry():
-                    if attempts<3:check()
-                    else:incomplete("conflict")
-                def classify(history):
-                    if not thread.get("cwd") or self.session.runtime_epoch!=epoch:return "retry",None
-                    # A later manual check may prove idle for a disputed turn,
-                    # but can never restore its privileges or create a handover.
-                    disputes=disputed_outcomes(history.turns,events,self.session.terminal_outcomes,
-                                                withheld=previously_excluded)
-                    if disputes:
-                        self.session.dispute(disputes)
-                        self.hold_foreground()
-                        return "retry",None
-                    if self.session.awaiting_history-history.ids:
-                        return ("scan" if history.cursor else "retry"),None
-                    if any(t["status"]=="inProgress" and t["id"] in self.session.finished for t in history.turns):
-                        return "retry",None
-                    pending=self.session.pending_turns | self.session.evidence.requests
-                    return classify_history(status,history.turns,history.cursor,events,round_start,known,pending,retired)
-                def commit(state,turn,history):
-                    original=self.session.provisional_turn
-                    held=set(guards)
-                    if original:held.add(original)
-                    required=self.session.pending_turns | self.session.evidence.requests
-                    for assignment in held:
-                        ownership=self.session.assignment_status(assignment,history,required)
-                        if ownership=="mixed":
-                            # Even a newer finished turn invalidates a snapshot
-                            # of the original task. A running replacement is Stop-only.
-                            self.session.excluded_turns.add(assignment)
-                            self.session.require_recheck(assignment,*required)
-                            self.hold_foreground()
-                        elif ownership!="verified":
-                            incomplete("history");return
-                        elif not self.workflow.guard_checkpoint(ident,assignment,None):
-                            incomplete("workflow");return
-                    if state=="active" and (known or self.session.awaiting_history) and turn["id"]!=known:
-                        self.session.require_recheck(turn["id"])
-                        self.hold_foreground()
-                    if self.session.unbound_activity:
-                        if not self.workflow.exclude_ambiguous_turns():incomplete("workflow");return
-                        self.session.confirm_runtime(history.turns)
-                    self.session.provisional_turn=None
-                    verified=[t for t in history.turns if t["id"] in self.session.awaiting_history
-                              or (t["id"] in held and t["status"] in TERMINAL)]
-                    self.session.awaiting_history.clear()
-                    self.session.pending_turns.clear()
-                    self.session.evidence.requests.clear()
-                    self.session.evidence.history(ident,[t for t in inline if t["status"] in TERMINAL])
-                    self.session.evidence.history(ident,history.turns)
-                    # Lifecycle evidence has already been reconciled. Replaying it
-                    # here would replay the stale transition we just ruled out.
-                    self.deferred_events=[e for e in events if e.get("method") not in
-                                          ("turn/started","turn/completed","thread/status/changed")]
-                    finish(result,{**thread,"turns":[turn] if state=="active" else []})
-                    if verified and state!="active":
-                        self.workflow.observe_history(verified,verified=True)
-                        self.update_controls()
-                # Workflow ownership is separate from the current execution.
-                # Restrict item reads up front, including on a deep head recheck.
-                scope={turn_id:saved.get(turn_id) for turn_id in guards} if guards else None
-                def completion_during_read():
-                    outstanding=set(guards)|self.session.awaiting_history
-                    return any(e.get("method")=="turn/completed"
-                            and ((e.get("params") or {}).get("turn") or {}).get("id") in outstanding
-                            for e in events[round_start:])
-                inspect_execution_history(ident,self.request,current,classify,commit,retry,incomplete,self.set_status,
-                    limits=getattr(self,"history_limits",None),
-                    details=bool(status=="active" or scope or mixed or self.session.awaiting_history
-                                 or need_file_history() or self.session.activity_incomplete),
-                    retry_on_change=completion_during_read,capture_scope=scope)
-            self.request("thread/resume",{"threadId":ident,"excludeTurns":True},resumed,failed)
+            # Workflow ownership is separate from the current execution.
+            # Restrict item reads up front, including on a deep head recheck.
+            scope={turn_id:saved.get(turn_id) for turn_id in guards} if guards else None
+            def completion_during_read():
+                outstanding=set(guards)|self.session.awaiting_history
+                return any(e.get("method")=="turn/completed"
+                        and ((e.get("params") or {}).get("turn") or {}).get("id") in outstanding
+                        for e in flow.events[attempt.offset:])
+            inspect_execution_history(ident,attempt.scoped(self.request),current,classify,commit,retry,incomplete,self.set_status,
+                limits=getattr(self,"history_limits",None),
+                details=bool(status=="active" or scope or plan.mixed or self.session.awaiting_history
+                             or need_file_history() or self.session.activity_incomplete),
+                retry_on_change=completion_during_read,capture_scope=scope)
         def finish(result,thread):
             self.archived_draft_keys.discard(key)
             conflicts={k:v for k,v in self.file_previews.conflicts.items() if k[0]==ident}
@@ -2895,7 +2862,7 @@ class Workbench(Adw.ApplicationWindow):
                 self.prune_turn_requests()
                 # Pending assignments may have switched the thread before
                 # finish. Include revisions buffered before that switch too.
-                for event in self.deferred_events:
+                for event in flow.events:
                     p=event.get("params") or {}
                     if p.get("threadId")==ident and p.get("turnId")==self.turn_id:
                         self.file_previews.observe(event.get("method"),p,checking=True)
@@ -2929,10 +2896,11 @@ class Workbench(Adw.ApplicationWindow):
                             "Active turn recovered · Stop is available" if self.session.execution.can_stop else
                             "Turn identity unconfirmed · recheck session before sending" if self.session.phase=="uncertain" else
                             "Connected · conversation ready")
-            queued,self.deferred_events=self.deferred_events,[]
+            effects=flow.drain(self.resolved_requests,turn=self.turn_id,verified=True)
             # Resume verification is complete before any pending request
             # becomes actionable. Resolved requests receive no second reply.
-            for event in self.unresolved_requests(queued):self.handle_message(event,replayed=True)
+            for effect in effects:
+                self.handle_message(effect.event,replayed=True)
             if self.turn_id:
                 self.ensure_agent_turn({"id":self.turn_id},self.session.phase)
                 if self.session.execution.can_interact and self.workflow.pending_task(self.turn_id):
@@ -2943,7 +2911,7 @@ class Workbench(Adw.ApplicationWindow):
             self.load_history()
         # Rejoin without overwriting the existing thread's permissions; future turns explicitly set them.
         # A normal resume keeps the user's selected policy for subsequent turns only.
-        check()
+        flow.resume(valid,lambda:self.session.runtime_epoch,self.request,resumed,failed)
 
     def send_prompt(self,*_):
         if self.can_steer():return self.steer_prompt()
@@ -2967,7 +2935,8 @@ class Workbench(Adw.ApplicationWindow):
                 if self.agent_activity:self.agent_activity.phase="unknown";self.agent_activity.changed()
                 self.set_status("Attachment: "+str(e)[:180]);self.update_controls();return
             client_id=str(uuid.uuid4())
-            generation=self.session.begin_submission()
+            generation=self.session.begin_submission(self.transport_generation)
+            flow=self.session.flow
             self.clear_notice("workbench-turn")
             self.pending_submission=(generation,self.draft_key(),raw,display_input(inputs),attachments,client_id,skills)
             self.finish_streams();self.clear_turn_reviews()
@@ -2980,22 +2949,22 @@ class Workbench(Adw.ApplicationWindow):
             params.update(options)
             self.log("Turn permissions: "+self.active_sandbox_mode+" · "+self.active_approval_policy)
             if options:self.log("Turn settings: "+options["model"]+" · "+options.get("effort","default"))
+            def current():
+                return (self.ready and self.session.flow is flow and self.session.generation==generation
+                        and flow.matches(self.thread_id,self.transport_generation) and self.session.awaiting_launch)
             def done(result):
-                if self.session.generation!=generation:return
-                turn=result["turn"]
-                if result.get("threadId",self.thread_id)!=self.thread_id:
-                    raise ValueError("Launch acknowledgement belongs to another conversation")
+                turn=validated_ack(result,flow.thread,self.session.finished)
                 self.verify_submission(generation,turn,policy)
             def failed(kind):
                 self.session.start_failed(generation,kind=="rpc")
                 if generation==self.session.generation and not self.turn_id:
-                    self.session.defer_launch(self.launch_events)
+                    self.session.defer_launch(flow.events)
                     self.drain_launch_events(None)
                 if self.session.phase=="failed":self.pending_submission=None
                 elif self.session.phase=="uncertain":self.log("Prompt delivery uncertain; draft preserved. Recheck session; never automatically resend.")
                 if self.agent_activity and self.agent_activity.turn_id is None:
                     self.agent_activity.phase=self.session.phase;self.agent_activity.changed()
-            self.request("turn/start",params,done,failed)
+            self.request("turn/start",params,*once(current,done,failed))
         if self.thread_id and not self.session.replacement_required:send()
         else:self.new_session(after=send)
 
@@ -3059,18 +3028,30 @@ class Workbench(Adw.ApplicationWindow):
         if self.turn_id==record["turn"]:self.set_status("Steering accepted · agent running")
 
     def verify_submission(self,generation,turn,policy):
-        """Keep the launch provisional until all other observed identities are scoped."""
-        thread=self.thread_id
-        transport=self.transport_generation
-        validate_turns([turn],thread)
+        """Only the original launch transaction may bind the draft and task."""
+        flow=self.session.flow
         ident=turn["id"]
-        if ident in self.session.finished:raise ValueError("Launch returned a finished identity")
         def current():
-            return (self.ready and self.thread_id==thread and self.transport_generation==transport
+            return (self.ready and self.session.flow is flow and flow.matches(self.thread_id,self.transport_generation)
                     and self.session.generation==generation and self.session.awaiting_launch)
+        def fail(kind):
+            if not current():return
+            others=self.session.launch_candidates(ident,flow.events)
+            self.session.require_recheck(ident,*others)
+            self.hold_foreground()
         def bind(confirmed):
-            if not current() or self.disputed_launch(confirmed):return
-            if not self.session.acknowledge_submission(generation,confirmed,self.launch_events,policy=policy):
+            if not current():return
+            plan=flow.launch_plan(confirmed,retired=self.session.finished)
+            if plan is Launch.DISPUTED:
+                for event in flow.events:
+                    if event["method"]=="turn/completed" and event_turn(event)==ident:
+                        self.session.retain_terminal(ident,event["params"]["turn"]["status"])
+                self.session.dispute({ident})
+                self.hold_foreground()
+                return
+            if plan is not Launch.BIND:
+                fail("conflict");return
+            if not self.session.acknowledge_submission(generation,confirmed,flow.events,policy=policy):
                 if self.session.unbound_activity:self.hold_foreground()
                 return
             self.active_sandbox_mode,self.active_approval_policy=policy
@@ -3079,68 +3060,31 @@ class Workbench(Adw.ApplicationWindow):
                               acknowledged=True)
             if terminal:self.complete_turn(confirmed)
 
-        if not current() or self.disputed_launch(turn):return
-        candidates=self.session.launch_candidates(ident,self.launch_events)
-        if not candidates:
-            bind(turn)
-            return
-        # A second, still running turn may already exist. A declined or
-        # resolved approval does not tell us whether that turn is older.
-        self.session.pending_turns.update(candidates | {ident})
+        if not current():return
+        if flow.launch_plan(turn,retired=self.session.finished) is not Launch.INSPECT:
+            bind(turn);return
+        self.session.pending_turns.update(self.session.launch_candidates(ident,flow.events) | {ident})
         self.set_status("Verifying launch against conversation history…")
-        attempts=0
-        def failed(kind):
-            if not current():return
-            others=self.session.launch_candidates(ident,self.launch_events)
-            self.session.require_recheck(ident,*others)
-            self.hold_foreground()
-        def classify(history):
-            return self.session.classify_launch(turn,self.launch_events,history)
-        def commit(state,confirmed,history):
-            if not current():return
-            if state!="verified":
-                failed(state)
-                return
-            self.session.evidence.history(thread,history.turns[1:])
-            self.session.pending_turns.difference_update(history.ids)
-            bind(confirmed)
-        def check():
-            nonlocal attempts
-            if not current():return
-            if attempts>=3:
-                failed("conflict")
-                return
-            attempts+=1
-            def page(params,listed,error):
-                request_turn_page(self.request,params,current,listed,error,limits=self.history_limits)
-            inspect_turn_history(thread,page,current,classify,commit,check,failed,self.set_status)
-        check()
-
-    def disputed_launch(self,turn):
-        if not self.launch_events:return False
-        ident=turn.get("id")
-        conflicts=disputed_outcomes([turn],self.launch_events,fresh=False)
-        if ident not in conflicts:return False
-        for event in self.launch_events:
-            observed=(event.get("params") or {}).get("turn") or {}
-            if event.get("method")=="turn/completed" and observed.get("id")==ident:
-                self.session.retain_terminal(ident,observed.get("status"))
-        self.session.dispute({ident})
-        self.hold_foreground()
-        return True
+        def check(attempt,retry,error):
+            def classify(history):
+                return self.session.classify_launch(turn,flow.events,history)
+            def commit(state,confirmed,history):
+                if not attempt.current():return
+                if state!="verified":
+                    error(state);return
+                self.session.evidence.history(flow.thread,history.turns[1:])
+                self.session.pending_turns.difference_update(history.ids)
+                bind(confirmed)
+            def page(params,listed,failed):
+                request_turn_page(attempt.scoped(self.request),params,attempt.current,listed,failed,limits=self.history_limits)
+            inspect_turn_history(flow.thread,page,attempt.current,classify,commit,retry,error,self.set_status)
+        flow.rounds(current,lambda:self.session.runtime_epoch,check,fail)
 
     def drain_launch_events(self,ident):
-        queued,self.launch_events=self.launch_events,[]
-        for event in self.unresolved_requests(queued):
-            params=event.get("params") or {}
-            method=event["method"]
-            observed=(params.get("turn") or {}).get("id") if method in ("turn/started","turn/completed") else params.get("turnId")
-            if "id" in event:
-                # A request for a different turn is denied by the exact-ID
-                # policy. Do not feed it back as a new execution after the reply.
-                self.handle_server_request(event)
-            elif ident and method!="turn/started" and observed==ident:
-                self.handle_message(event)
+        flow=self.session.flow
+        for effect in flow.drain(self.resolved_requests,turn=ident,verified=bool(ident)):
+            if effect.request:self.handle_server_request(effect.event)
+            else:self.handle_message(effect.event)
 
     def turn_started(self,turn,*,acknowledged=False):
         # Repeated start notifications cannot capture a newly linked task.
@@ -3265,7 +3209,9 @@ class Workbench(Adw.ApplicationWindow):
             # Keep normal execution tracking while the ledger vetoes replies.
         if hasattr(self,"agents") and self.agents.message(m):return False
         p=m.get("params") or {}
-        deferred=(self.session.operation in ("resume","reconcile") and p.get("threadId")==self.session.target)
+        flow=self.session.flow
+        deferred=(self.session.operation in ("resume","reconcile") and flow is not None
+                  and flow.phase is Phase.RESUME and flow.matches(p.get("threadId"),self.transport_generation))
         # Discard conflicting payloads before launch/resume buffering, rendering,
         # or mutation of activity and approval caches. Invalidate existing cards.
         if not valid_live_item(m.get("method"),p):
@@ -3291,13 +3237,18 @@ class Workbench(Adw.ApplicationWindow):
         request="id" in m and "method" in m
         if request and self.known_request(m["id"],p):return False
         method=m.get("method")
-        if (not deferred and self.thread_id and p.get("threadId")==self.thread_id
-                and self.session.awaiting_launch and self.pending_submission):
-            observed=(p.get("turn") or {}).get("id") if method in ("turn/started","turn/completed") else p.get("turnId")
+        if (not deferred and self.session.awaiting_launch and self.pending_submission and flow
+                and flow.phase is Phase.LAUNCH and flow.matches(p.get("threadId"),self.transport_generation)):
+            observed=event_turn(m)
             if observed and observed not in self.session.finished:
-                if len(self.launch_events)>=128:raise ProtocolError("Launch event buffer full")
                 if request or method in ("turn/started","turn/completed"):self.session.active_hint=True
-                self.launch_events.append(m)
+                flow.collect(m)
+                return False
+            if method=="thread/status/changed":
+                flow.collect(m)
+                if (p.get("status") or {}).get("type")=="active":
+                    self.session.active_hint=True
+                    self.session.observe_activity()
                 return False
         # A failed history lookup must never roll back a revision. Process
         # updates before buffering and do not replay them over verified history.
@@ -3340,9 +3291,8 @@ class Workbench(Adw.ApplicationWindow):
                         self.session.retain_terminal(ident,status)
                         if self.session.unbound_activity:self.hold_foreground()
                     self.workflow.retain_outcome(self.session.target,ident,status)
-            if len(self.deferred_events)<500:
-                self.deferred_events.append(m);return False
-            raise ProtocolError("Resume event buffer full")
+            flow.collect(m)
+            return False
         if request:
             try:self.handle_server_request(m)
             except Exception:
@@ -3362,7 +3312,7 @@ class Workbench(Adw.ApplicationWindow):
                 except Exception as e:self.request_failed(record,str(e),"response")
             return False
         method=m.get("method","")
-        if method in ("skills/changed","mcpServer/oauthLogin/completed","mcpServer/startupStatus/updated"):
+        if method in INTEGRATIONS:
             self.integrations.event(method,p);return False
         if p.get("threadId") and p["threadId"]!=self.thread_id:return False
         if self.session.phase=="archived" and p.get("threadId")==self.thread_id and self.thread_id:

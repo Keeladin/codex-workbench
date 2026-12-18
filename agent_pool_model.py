@@ -11,6 +11,7 @@ from agent_activity import TurnActivity
 from permission_policy import FilePreviews
 from supervision import ExecutionState
 from execution_evidence import ExecutionEvidence, TERMINAL
+from execution_flow import Phase
 
 ROLES=("Planner","Implementer","Reviewer","Tester","Custom")
 ACTIVE={"creating","starting","running","interrupting","unverified"}
@@ -139,7 +140,6 @@ class AgentJob:
         # exact Stop but do not retroactively grant assignment permissions.
         entry.setdefault("assignment_turn","")
         self.launch_pending=False
-        self.launch_runtime_seen=False
         self.runtime_epoch=0
         self.activity=None
         self.output=""
@@ -152,7 +152,7 @@ class AgentJob:
         self.reconciling=False
         self.checkpoint_read=None
         self.writer_blocked=False
-        self.buffer=[]
+        self.flow=None
         self.live=False
         self.active_hint=False
         self.policy_verified=False
@@ -203,9 +203,7 @@ class AgentJob:
         previous=self.data.get("runtime_status","unknown")
         changed=previous!=status
         if status=="active":
-            initial=self.launch_pending and not self.launch_runtime_seen
-            if self.launch_pending:self.launch_runtime_seen=True
-            if new_runtime_activity(previous,status,self.active,initial):
+            if new_runtime_activity(previous,status,self.active):
                 self.data.update(unbound_activity=True,status="unverified",submission="attempted",untracked_turn=True)
                 self.runtime_epoch+=1
                 self.live=False;self.policy_verified=False;self.active_hint=True
@@ -239,9 +237,9 @@ class AgentJob:
         if not self.live and not self.reconciling and not self.data["turn"]:
             return False
         self.retire_evidence(ident)
-        if (not self.data["turn"] and not self.data.get("unbound_activity")
-                and not (self.launch_runtime_seen and self.data.get("runtime_status") in ("idle","systemError"))):
-            self.data["runtime_status"]="active"
+        if not self.data["turn"] and not self.data.get("unbound_activity"):
+            launching=self.flow and self.flow.open and self.flow.phase is Phase.LAUNCH
+            self.data["runtime_status"]=self.flow.launch_runtime(ident)[0] if launching else "active"
         if self.data["status"]!="interrupting":
             self.data["status"]="running" if self.policy_verified and not self.unresolved else "unverified"
         self.data["turn"]=ident;self.data["submission"]="attempted"

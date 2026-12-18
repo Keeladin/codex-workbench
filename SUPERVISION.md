@@ -94,14 +94,56 @@ states, retired clicks and actual mock responses, including uncertain
 delivery. The archive runner covers 120 additional cases. Use trusted local
 source archives only because the runner imports their code.
 
-## Remaining migration
+## Launch and reconnect transactions
 
-The adapters still own launch and reconnect buffers, some lifecycle mutations,
-GTK scheduling and persistence. This phase shares decision rules and selected
-transitions. It does not yet implement one event loop for all execution.
+Phase two moves the launch and recovery buffers, acknowledgement checks,
+retry ordering and replay selection into [execution_flow.py](execution_flow.py).
+The UI starts one transaction for the target conversation and connection.
+Every operation has its own lifetime even if the next operation selects
+the same conversation on the same connection.
 
-Move launch and reconnect ordering into explicit transitions next. Compare
-their requested effects against recorded traces before removing existing
-handlers. Keep foreground adoption and delegated ownership distinct. Preserve
-the existing file formats and the release checklist. Merge and distribution
-are separate decisions after independent review.
+| Input | Shared decision | Allowed effects |
+| --- | --- | --- |
+| Start, completion or human request before the launch reply | Retain scoped evidence within the existing queue limit | Preserve the draft and withhold newly assigned controls |
+| Valid acknowledgement, one execution | Bind the exact returned turn | Apply its matching activity once and route unresolved requests through policy |
+| Unfamiliar execution during launch | Inspect history in an existing conversation or require Recheck on a fresh delegated thread | No transfer of assignment to another turn |
+| Contradictory completion or renewed activity without an identity | Withhold authority and require verification | Preserve observations, suppress ambiguous checkpoints |
+| Reconnect or Recheck | Start a fresh attempt on the same transaction | Reconcile current runtime with scoped history and all observations to date |
+| New evidence while paging | Scan or retry under the existing limits | Revalidate the head and retire the previous attempt before requesting another |
+| Verification succeeds | Close the buffer before dispatch | Replay only exact activity and unanswered requests. Keep connection notifications such as MCP startup separate |
+| Failure or disconnect | Invalidate the operation and discard buffered payloads | Retain necessary identity and outcome evidence under the existing recovery policy |
+
+Each RPC callback can settle once. A callback must match the transaction,
+connection and current retry. A timed-out history reply cannot complete a
+later Recheck. There are at most three attempts. Each attempt records the
+runtime epoch and starting position in the event window. Earlier evidence
+can be checked against newer history without replaying obsolete lifecycle
+notifications.
+
+Initial idle followed by active can be normal launch initialization. Once
+the turn has started, a subsequent idle followed by active may belong to a
+different execution. An acknowledgement for the first turn cannot resolve
+that ambiguity.
+
+The main chat can use verified inline history and adopt running work.
+A delegated launch starts a fresh conversation and must prove its
+assignment from the launch reply. Agents still verify a fresh listing.
+These are deliberate differences in provenance. Neither path resends a
+prompt during recovery.
+
+### Verification
+
+Run the display-independent contracts and paired controller tests with
+`/usr/bin/python3 -B -m unittest test_execution_flow test_transition_replay`.
+The paired tests compare requested RPCs, Stop targets, steering, approval
+state, outgoing decisions and task linkage at every observation. The adapter
+fixtures use mock transports and disposable profiles. See the
+[comparison matrix](RECOVERY_GUARANTEES.md#phase-two-event-ordering).
+
+### Remaining boundaries
+
+The application still owns transport delivery, GTK scheduling and rendering.
+The adapters apply effects to the draft, agent registry, review aliases,
+worktrees and workflow store. They also retain their live event handlers
+outside launch and recovery. Existing file formats and version numbers are
+unchanged. This development branch requires independent review before merge.

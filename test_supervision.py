@@ -28,7 +28,7 @@ class SupervisionContract(unittest.TestCase):
     def test_the_core_has_no_display_transport_or_storage_dependency(self):
         code = """import sys
 sys.path.insert(0,sys.argv[1])
-import supervision, reconciliation, session_controller, execution_evidence
+import execution_flow, supervision, reconciliation, session_controller, execution_evidence
 assert not {'gi','workbench','backend','agent_pool_ui','workflow_ui','private_state'} & sys.modules.keys()
 """
         subprocess.run([sys.executable, "-IB", "-c", code, str(Path(__file__).resolve().parent)],

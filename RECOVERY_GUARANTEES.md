@@ -8,7 +8,7 @@ Each independent review starts with this table. Each row describes an observable
 
 | ID | Rule | Where to check |
 | --- | --- | --- |
-| G01 | Foreground and background recovery must verify execution independently of activity size or task linkage. A fresh, matching idle observation releases the workspace. Incomplete active recovery permits only exact Stop and Recheck. | `inspect_execution_history` in [reconciliation.py](reconciliation.py), [supervision.py](supervision.py) and the two UI adapters |
+| G01 | Foreground and background recovery must verify execution independently of activity size or task linkage. A fresh, matching idle observation releases the workspace. Incomplete active recovery permits only exact Stop and Recheck. | [ExecutionFlow](execution_flow.py), `inspect_execution_history` in [reconciliation.py](reconciliation.py), [supervision.py](supervision.py) and the two UI adapters |
 | G02 | Validate live item ownership before rendering, caching or enabling decisions. Bind decisions to their operation type and exact command and directory or current patch. Revalidate on click in both supervisors. Fresh verification can settle conflicting item evidence. Contradictory pending request content permanently retires that RPC ID for the connection. Require explicit complete activity and matching thread, turn and item identities for a recovered checkpoint. A missing list is unknown. An explicit full empty list can establish zero activity. | `validate_item`, `validate_activity` and `complete_activity` in [execution_evidence.py](execution_evidence.py), [session_history.py](session_history.py), [workflow_ui.py](workflow_ui.py) and Agents |
 | G03 | A retry reads details only for the confirmed original assignment. Withhold superseded handovers and preserve the task link for manual review. Never resend a prompt. | `request_turn_page` and `AgentPool.retry_checkpoint` |
 | G04 | Recognise a competing writer only for the target of the failed resume. Keep uncertain work locked and retry manually after the other client releases the conversation. | `writer_resume_error` in [session_controller.py](session_controller.py), foreground Retry and agent Recheck |
@@ -49,6 +49,34 @@ The 1.0.18 independent reviewer closed D10 and D13. D14 exercises a separate pat
 | Native buttons, two separate controls per supervisor | 2/4 | 4/4 |
 
 All 24 identical controls remained answerable once. All 96 conflicting cases on the branch withheld acceptance. These are deliberately injected requests to a mock transport. There was no live approval. The introduction version is unknown. For shared execution and decision tests see [the design](SUPERVISION.md). These results are developer evidence only.
+
+## Phase two event ordering
+
+Use the same mock callbacks and temporary profiles with both revisions.
+Phase one is `a275a4b`. Phase two is the architecture branch containing
+`execution_flow.py`. Both use the 1.0.18 version string. These are
+developer comparisons, separate from independent release verification.
+
+| G01, G02 and G03 checks | Phase one | Phase two |
+| --- | ---: | ---: |
+| Paired launch, reconnect and decision ordering | 320/320 | 320/320 |
+| Acknowledgement scope, malformed or duplicate items | 8/16 | 16/16 |
+| Completion before a rejected start reply | 2/4 | 4/4 |
+| New activity before acknowledgement, active or terminal reply | 4/8 | 8/8 |
+| Initial idle followed by normal launch | 4/4 | 4/4 |
+| Old history callbacks during a later check | 0/4 | 4/4 |
+
+The first group has 80 ordered traces across both supervisors and both
+task modes, giving 2,784 intermediate observations. The other 36 cases
+inject individual adverse conditions and matched controls. A stale callback
+is invoked directly, bypassing normal transport filtering. This checks the
+controller boundary and does not establish the frequency of such events in
+the installed CLI. The first failing release is unknown.
+
+Keep the original 48 recovery comparisons, the 38 D09–D12 checks, 76 D10
+and D13 checks, and all 120 D14 cases as separate acceptance groups.
+The four groups passed on each architecture snapshot using the candidate's
+runners. Only an independent retest can close D14.
 
 ## Verification matrix
 
