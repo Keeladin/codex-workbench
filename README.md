@@ -101,7 +101,7 @@ The integrated terminal uses GTK4 VTE (`gir1.2-vte-3.91` and `libvte-2.91-gtk4-0
 
 The [accepted Linux reference](RECOVERY_GUARANTEES.md#accepted-linux-reference) identifies the pinned v1.1.0 build, package hashes and outstanding maintenance work. The [official roadmap](ROADMAP.md) sets the phase sequence, acceptance evidence and limits on agent authority.
 
-The [orchestration design](ORCHESTRATION.md) records the owner decision for Phase 4 onward. Use the [objective contract template](ORCHESTRATION.md#objective-contract) to define the deliverable, authority and budgets. The [acceptance exercises](ORCHESTRATION.md#acceptance-exercises) cover restart, capacity, cycle prevention, automatic handovers and independent artifact verification. These are design commitments for future work.
+The [Phase 4.1 acceptance record](ORCHESTRATION.md#phase-41-acceptance) pins the engineering baseline for the [Phase 4.2 integration checks](ORCHESTRATION.md#phase-42-integration). Use the [objective contract template](ORCHESTRATION.md#objective-contract) to define the deliverable, authority and budgets. The [acceptance exercises](ORCHESTRATION.md#acceptance-exercises) cover restart, capacity, cycle prevention, automatic handovers and independent artifact verification. The roadmap distinguishes accepted engineering work from planned capabilities.
 
 Read the [review workflow and findings register](FINDINGS_REGISTER.md) before starting a review or choosing a fix. It links open issues to the [recovery guarantees](RECOVERY_GUARANTEES.md) and the [release criteria](RELEASE_ACCEPTANCE.md#release-decision). Reviewer evidence stays in the primary checkout's private register. The development history records sanitised conclusions and permanent tests.
 

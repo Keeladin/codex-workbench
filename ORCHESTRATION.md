@@ -6,6 +6,32 @@ This is the design for Phase 4 onward. The accepted Linux v1.1.0 build remains t
 
 The owner describes a deliverable, sets limits and reviews the result. Workbench handles routine handovers and correction cycles. A specialist receives the part of the objective it can verify, the constraints it must obey and the evidence it needs. The durable contract keeps the original objective visible when a conversation ends or an agent is replaced.
 
+## Phase 4.1 acceptance
+
+The owner accepted `1e32bc0` on 18 December 2026. Independent review closed D29–D31. Live execution and history verification now share the admission rules for the original start time, contract version, parent chain, worktree and conversation ownership, capacity and lifetime spending. A tighter amendment applies to later decisions. A protective Stop still requires a fresh check of its exact target.
+
+| Independent check | Accepted evidence |
+| --- | --- |
+| Stop recovery, unsent decision replacement and original integrity cases | 122/122 |
+| Contradictory histories | All 32 rejected before authorisation, send or database change. All 44 matched controls and four legal histories passed. |
+| Process interruption and concurrent decisions | 47/47 interruption cases and 42/42 races |
+| Additional boundaries and earlier writers | 38/38 and 12/12 |
+| Engineering comparisons | 327/327 offline, 63/63 ledger, 544/544 launch, 96/96 recovered completions, 89/89 GTK and 43/43 CLI. Packages rebuilt byte for byte. |
+
+Counts overlap. The reviewer repeated the history checks on the Git export, source archive and extracted Debian runtime. The desktop still used Phase 3 paths in this review. The ledger detects internal contradictions. It cannot authenticate a consistently replaced profile. Earlier schemas record the effective capacity only. Preserve each known input when explaining a capacity decision and leave missing inputs unknown.
+
+## Phase 4.2 integration
+
+The following checks define the next engineering review. Compare outgoing calls, saved effects and permissions with the accepted baselines. Keep raw receipts and private review data outside version control.
+
+| Stage | Required exercise | Evidence to inspect |
+| --- | --- | --- |
+| 4.2.1 · Worker | Submit commands through a versioned local interface. Delay validation and storage, change the selected scope and close with work pending. | Keep ledger access off the GTK thread. Deliver results on the UI thread only to the matching caller and execution. An abandoned callback cannot dispatch. |
+| 4.2.2 · Chat and Agents | Compare API and desktop launches. Race for a final slot, lower the capacity or change permissions while queued. Repeat Stop after a definitive refusal and fresh verification. Replace an unsent approval with a refusal. | Recheck authority at dispatch. Only one caller can claim a slot or answer a request. Both interfaces enforce the same scope, decision and limits. Exact Stop and Recheck remain available for verified targets. |
+| 4.2.3 · Recovery | Restart after a lost launch reply while another agent finishes. Repeat with a lost decision receipt, a saved checkpoint and conflicting history. | Reconcile runs separately. Uncertainty never causes automatic resubmission. Establish original ownership before writing a checkpoint and verify the stored result. Preserve contradictory records for investigation. Measure responsiveness during actual desktop use. |
+
+In the independent scheduling simulation with 500 prior actions, a whole action took about 96 ms inline. A 10 ms GLib timer showed a median longest gap of 95.6 ms inline and 10.3 ms with a worker. Repeat this comparison with both desktop callers. Report timer gaps separately from action duration and provider latency.
+
 ## Phase 4 foundation
 
 ### Objective contract
@@ -28,7 +54,7 @@ Every assignment references its objective and contract version, parent, role, ex
 
 ### Internal Orchestration API
 
-Design the versioned in-process interface and persistent ledger together. Chat and Agents are the first callers. Any later Director, MCP client or Gateway adapter uses the same supervision rules. No network listener, external credential or storage engine is required by this design.
+Design the versioned in-process interface and persistent ledger together. Chat and Agents are the first callers. Any later Director, MCP client or Gateway adapter uses the same supervision rules. The private ledger uses local SQLite. This interface requires no network listener or external credential.
 
 | Boundary | Responsibility |
 | --- | --- |

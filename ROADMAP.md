@@ -35,6 +35,24 @@ The owner sets the concurrent agent limit. Four is the compatibility default inh
 
 ## Current decision
 
+On 18 December 2026 the owner accepted **Phase 4.1** at `1e32bc0fb04598dd030a07b81d576176a1de10a0` on `architecture/ledger` as the engineering baseline for Phase 4.2. Independent review closed D29, D30 and D31 with zero recorded blockers. The [ledger acceptance record](ORCHESTRATION.md#phase-41-acceptance) preserves the evidence and limitations.
+
+The owner authorised **Phase 4.2 — Internal Orchestration API** on a separate `architecture/orchestration` branch from that baseline. Follow the [integration checks](ORCHESTRATION.md#phase-42-integration) in order.
+
+1. **4.2.1** — Introduce a versioned in-process API and move ledger access onto a worker.
+2. **4.2.2** — Use the same commands for Chat and Agents. Begin with launch and exact Stop, then cover steering and replies.
+3. **4.2.3** — Verify reconciliation, restart recovery and desktop responsiveness with both callers.
+
+Linux v1.1.0 remains the release reference. D20 and D21 stay deferred to Linux maintenance. Merge, publication and distribution require separate owner decisions.
+
+### Phase 3 acceptance
+
+On 18 December 2026 the owner accepted **Phase 3** at `e9816ae062bb9413a994e21756e99b3207f70b57` on `architecture/events`. Independent Linux review passed all 544 launch cases and 96 recovered completions. Replay covered 16,260 frames with no drops. D20 and D21 remain deferred to Linux maintenance.
+
+This commit is the engineering baseline for Phase 4, which covers persistent execution and decision recovery. Linux v1.1.0 remains the release reference. Merge and distribution require separate owner decisions.
+
+### Reference build and original Phase 3 brief
+
 On 18 December 2026 the owner accepted [Linux v1.1.0](RECOVERY_GUARANTEES.md#accepted-linux-reference) at `190521e` as the reference build. Phases 2.2–2.4 are complete. The supervision branch joined `main` in `a4ce98a`. The release tag and its three artifacts remain the reference for comparisons. Rebuilding from a later checkout includes subsequent project library changes.
 
 The owner authorised Phase 3 on the separate `architecture/events` branch. Unify live delivery for Chat and Agents and make sanitised event traces replayable offline. Verify intermediate locks, authority, checkpoint eligibility and intended actions against independent expectations. Keep persistent action recovery in Phase 4. Windows remains on hold pending a separate owner decision.
