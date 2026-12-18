@@ -1,7 +1,7 @@
 """Human-supervised parallel Codex conversations with exact session/turn routing."""
 from rpc_protocol import ProtocolError,HistoryOverflow
 from session_history import request_turn_page
-from execution_evidence import ExecutionEvidence,unresolved_events,complete_activity
+from execution_evidence import valid_live_item,ExecutionEvidence,unresolved_events,complete_activity
 import copy
 from pathlib import Path
 import threading
@@ -18,7 +18,7 @@ from qol_ui import accessible
 from interaction import QUESTION_METHOD,parse_questions,question_response
 from interaction_ui import QuestionCard
 from permission_policy import (SANDBOX_MODES,APPROVAL_POLICIES,PERMISSION_APPROVAL,REVIEWABLE,
-                               FILE_APPROVAL,approval_preview,turn_permissions,verified_resume_policy)
+                               FILE_APPROVAL,turn_permissions,verified_resume_policy)
 from workflow_model import WorkflowStore,checkpoint,add_checkpoint
 import worktree_model as worktrees
 
@@ -162,9 +162,10 @@ class AgentPool(Gtk.Box):
         button=self.buttons["recheck"]
         button.set_icon_name("edit-undo-symbolic" if archived else "view-refresh-symbolic")
         button.set_tooltip_text(tip);accessible(button,tip)
-        missing_file=job and any(r["method"]==FILE_APPROVAL and not job.file_previews.available(r["params"])
-                                 for r in job.requests.values())
-        self.buttons["recheck"].set_sensitive(bool(job and (job.needs_recheck or job.checkpoint_pending or missing_file) and not job.checkpoint_read and job.data["thread"] and self.connected() and not job.reconciling and not job.launch_pending and not job.evidence.interrupt))
+        missing_preview=job and any(r["method"] in REVIEWABLE and (job.file_previews.blocked(r["params"]) or
+                                  (r["method"]==FILE_APPROVAL and not job.file_previews.available(r["params"])))
+                                  for r in job.requests.values())
+        self.buttons["recheck"].set_sensitive(bool(job and (job.needs_recheck or job.checkpoint_pending or missing_preview) and not job.checkpoint_read and job.data["thread"] and self.connected() and not job.reconciling and not job.launch_pending and not job.evidence.interrupt))
         running=bool(job and job.assignment_verified and self.connected())
         self.buttons["steer"].set_sensitive(running and not job.steering and not job.requests if job else False)
         self.buttons["stop"].set_sensitive(bool(job and self.connected() and job.execution.can_stop))
@@ -424,6 +425,8 @@ class AgentPool(Gtk.Box):
     def turn(self,job,turn):
         if turn.get("status") in TERMINAL:
             if job.completed(turn):
+                if job.file_previews.needs_capture(job.data["thread"],turn):
+                    job.activity.checkpoint_details_pending=True
                 self.clear_requests(job);job.steering=False;job.live=False;job.items.clear();job.file_previews.clear();job.messages.clear()
                 if job.needs_recheck:
                     # Neither an unverified completion nor an older completion
@@ -524,6 +527,14 @@ class AgentPool(Gtk.Box):
         job=next((j for j in self.jobs.values() if j.data["thread"]==tid),None)
         if not job or (not job.active and tid==self.owner.thread_id):return False
         method=m.get("method")
+        if not valid_live_item(method,p):
+            if job.event_scope(p) or job.launch_pending or job.reconciling:
+                for disputed in job.file_previews.invalidate(p):
+                    if disputed[1]==job.data["turn"]:job.items.pop(disputed[2],None)
+                    self.refresh_item_reviews(job,disputed)
+                if job.activity and job.activity.turn_id==p.get("turnId"):
+                    job.activity.checkpoint_details_pending=True
+            return True
         # Request IDs belong to this job and connection. A resolution stays
         # final even if the history lookup currently in flight later fails.
         if method=="serverRequest/resolved":
@@ -579,13 +590,7 @@ class AgentPool(Gtk.Box):
             job.data["pending_turns"]=pending;self.save()
         if not replayed and not job.launch_pending and job.event_scope(p):
             key=job.file_previews.observe(method,p,checking=job.reconciling or not job.assignment_verified)
-            if key:
-                for req in job.requests.values():
-                    if req["method"]==FILE_APPROVAL and job.file_previews.key(req["params"])==key:
-                        req["preview"]=self.request_preview(job,FILE_APPROVAL,req["params"])
-                        req["token"]=object()
-                        self.view_request_key=None
-                self.update_actions()
+            if key:self.refresh_item_reviews(job,key)
         if (job.reconciling or job.launch_pending) and method:
             if len(job.buffer)>=200:raise ProtocolError("Agent reconciliation buffer full")
             job.buffer.append(m)
@@ -596,6 +601,9 @@ class AgentPool(Gtk.Box):
         unexpected=bool(active_evidence and active_evidence!=job.data["turn"])
         if (not was_active and (active_evidence or active_notice)) or unexpected:
             job.data.update(status="unverified",submission="attempted",untracked_turn=True)
+            # New execution supersedes the passive read immediately. Its
+            # late callback cannot own this job or delay operational Recheck.
+            job.checkpoint_read=None
             job.live=False;job.policy_verified=False;job.active_hint=True
             self.clear_requests(job)
             self.changed(True)
@@ -629,15 +637,16 @@ class AgentPool(Gtk.Box):
             return {k:item.get(k) for k in ("command","cwd") if isinstance(item.get(k),str) and len(item[k])<=80000}
         return {}
 
-    @staticmethod
-    def approval_info(method,params,item):
-        title,preview,allow,warning=approval_preview(method,params,item)
-        if len(preview)>160000:return title,preview[:160000]+"\n[Preview truncated]",False,"Request exceeds the complete-preview limit. Decline or cancel."
-        return title,preview,allow,warning
+    def refresh_item_reviews(self,job,key):
+        for req in job.requests.values():
+            if req["method"] in REVIEWABLE and job.file_previews.key(req["params"])==key:
+                req["preview"]=self.request_preview(job,req["method"],req["params"])
+                req["token"]=object()
+                self.view_request_key=None
+        self.update_actions()
 
     def request_preview(self,job,method,params):
-        item=job.file_previews.item(params) if method==FILE_APPROVAL else job.items.get(params.get("itemId"))
-        return self.approval_info(method,params,item)
+        return job.file_previews.review(method,params,job.items.get(params.get("itemId")))
 
     def server_request(self,job,m):
         p=m.get("params") or {};ident=m["id"];method=m["method"]
@@ -709,6 +718,7 @@ class AgentPool(Gtk.Box):
         req=job.requests.get(ident)
         if not req or req["method"] not in REVIEWABLE or decision not in ("accept","decline","cancel"):return
         if reviewed_token is not None and reviewed_token is not req["token"]:return
+        if decision=="accept" and job.file_previews.blocked(req["params"]):return
         if decision=="accept" and req["method"]==FILE_APPROVAL:
             if reviewed_token is not req["token"] or self.request_preview(job,FILE_APPROVAL,req["params"])!=req["preview"]:return
         if decision=="accept" and (not req["preview"][2] or job.data["approval"]=="never" or (reviewed_preview is not None and reviewed_preview!=req["preview"])):return
@@ -851,6 +861,8 @@ class AgentPool(Gtk.Box):
                     and (d["thread"],d["turn"],d["status"],d["task"])==(thread,turn,status,task)):
                 return True
             job.checkpoint_read=None
+            if self.jobs.get(d["id"]) is job and self.selected() is job:
+                self.update_actions()
             return False
         def incomplete(kind):
             if not current():return

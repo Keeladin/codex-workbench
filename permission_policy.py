@@ -1,7 +1,8 @@
 """Explicit local sandbox policies and one-shot approval request review."""
 from dataclasses import dataclass
 from pathlib import Path
-from rpc_protocol import valid_id
+from rpc_protocol import ProtocolError, valid_id
+from execution_evidence import complete_activity, valid_live_item
 import json
 
 SANDBOX_MODES = ("read-only", "workspace-write")
@@ -40,9 +41,37 @@ class FilePreviews:
     """
     def __init__(self):
         self.files={}
+        self.conflicts=set()
 
     def clear(self):
         self.files.clear()
+        self.conflicts.clear()
+
+    def invalidate(self,params):
+        """Retain only the outer scope and IDs, never the disputed contents."""
+        scope=params.get("threadId"),params.get("turnId")
+        if not all(isinstance(v,str) and valid_id(v) for v in scope):return set()
+        item=params.get("item")
+        ids=(params.get("itemId"),item.get("id") if isinstance(item,dict) else None)
+        keys={(*scope,i) for i in ids if isinstance(i,str) and valid_id(i)}
+        self.conflicts.update(keys)
+        if len(self.conflicts)>512:raise ProtocolError("Too many conflicting item identities")
+        return keys
+
+    def needs_capture(self,thread,turn):
+        # Conflicts can predate launch acknowledgement and model creation.
+        scope=thread,turn["id"]
+        return any(key[:2]==scope for key in self.conflicts) and not complete_activity(turn,thread)
+
+    def blocked(self,params):
+        key=self.key(params)
+        return all(isinstance(k,str) for k in key) and key in self.conflicts
+
+    def review(self,method,params,command=None):
+        if self.blocked(params):
+            return ("Unverified operation","Item identity conflict.",False,
+                    "Recheck the turn to verify the operation or decline this request.")
+        return approval_preview(method,params,self.item(params) if method==FILE_APPROVAL else command)
 
     @staticmethod
     def key(params):
@@ -52,13 +81,16 @@ class FilePreviews:
         key=self.key(params)
         if not all(isinstance(k,str) for k in key):return False
         entry=self.files.get(key)
-        return bool(entry and entry.verified and entry.text and not entry.closed)
+        return bool(key not in self.conflicts and entry and entry.verified and entry.text and not entry.closed)
 
     def item(self,params):
         if not self.available(params):return None
         return {"changes":json.loads(self.files[self.key(params)].text)}
 
     def observe(self,method,params,*,checking=False):
+        if not valid_live_item(method,params):
+            self.invalidate(params)
+            return None
         updated=method=="item/fileChange/patchUpdated"
         if updated:
             item_id=params.get("itemId")
@@ -88,8 +120,9 @@ class FilePreviews:
     def reconcile(self,thread,turn):
         scope=(thread,turn["id"])
         current={}
-        items=turn.get("items")
-        if isinstance(items,list):
+        # Missing or foreign items cannot clear an identity conflict.
+        items=turn.get("items") if complete_activity(turn,thread) else None
+        if items is not None:
             for item in items:
                 if not isinstance(item,dict) or not isinstance(item.get("id"),str) or not valid_id(item["id"]):continue
                 key=(*scope,item["id"])
@@ -109,6 +142,20 @@ class FilePreviews:
         for key,text in current.items():
             if text and key not in self.files and len(self.files)<512:
                 self.files[key]=_FileRevision(text,False,True)
+        restored={}
+        for item in items or ():
+            key=(*scope,item["id"])
+            if key not in self.conflicts or item.get("status","inProgress")!="inProgress":continue
+            if item["type"]=="fileChange":
+                entry=self.files.get(key)
+                if not entry or not entry.verified or entry.closed:continue
+            elif item["type"]=="commandExecution":
+                if not all(isinstance(item.get(k),str) and item[k].strip() and len(item[k])<=80000
+                           for k in ("command","cwd")):continue
+                restored[key]=item
+            else:continue
+            self.conflicts.remove(key)
+        return restored
 
 
 def turn_permissions(mode, approval, cwd):

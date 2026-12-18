@@ -368,7 +368,7 @@ def main():
         result("thread/resume",{"thread":{"id":win.thread_id,"cwd":str(project),"status":{"type":"active"}},
                "sandbox":{"type":"workspaceWrite","networkAccess":False,"writableRoots":[str(project)]},
                "approvalPolicy":"on-request","approvalsReviewer":"user"})
-        result("thread/turns/list",{"data":[{"id":"turn-1","status":"inProgress"}]})
+        result("thread/turns/list",{"data":[{"id":"turn-1","status":"inProgress","items":[]}]})
         assert win.stop_btn.get_sensitive() and win.approval_rows.get_sensitive()
         win.decide_approval(901,"decline");assert rpc.responses[-1]==(901,{"decision":"decline"})
         notification("turn/completed",{"turn":{"id":"turn-1","status":"failed","error":{"message":"fixture agent failed"}}})
@@ -1170,6 +1170,32 @@ def main():
             win.decide_approval(rid,"decline",card["token"]);assert rid not in win.approvals
             close_approval_turn(active)
         print("PASS revised foreground patches invalidate callbacks across history errors, timeouts and foreign replies",flush=True)
+        # A bad live event must revoke an already visible card and its old
+        # callback. A valid live replay alone cannot establish fresh evidence.
+        active=approval_turn("nested-scope")
+        scope={"threadId":win.thread_id,"turnId":active["id"],"itemId":"file-op"}
+        before=len(rpc.responses)
+        notification("item/started",{**scope,"item":patch_item("KNOWN")})
+        win.handle_message({"id":19470,"method":"item/fileChange/requestApproval","params":scope})
+        card=win.approvals[19470];token=card["token"]
+        assert card["accept"] and "KNOWN" in card["preview"]
+        notification("item/started",{**scope,"item":dict(patch_item("FOREIGN"),turnId="wrong")})
+        assert not card["accept"] and card["token"] is not token and win.reconnect_btn.get_visible()
+        assert "FOREIGN" not in card["preview"] and "KNOWN" not in card["preview"]
+        notification("item/started",{**scope,"item":patch_item("CURRENT")})
+        win.decide_approval(19470,"accept",token)
+        assert not card["accept"] and len(rpc.responses)==before
+        win.recover_session();resume_active()
+        result("thread/turns/list",{"data":[dict(active,items=[])]})
+        assert not card["accept"] and win.reconnect_btn.get_visible()
+        win.recover_session();resume_active()
+        result("thread/turns/list",{"data":[dict(active,items=[patch_item("CURRENT")])]})
+        assert card["accept"] and "CURRENT" in card["preview"]
+        win.decide_approval(19470,"accept",token)
+        assert len(rpc.responses)==before
+        win.decide_approval(19470,"decline",card["token"])
+        close_approval_turn(active)
+        print("PASS D10 foreground approval revoked until scoped recovery, stale callback remains inert",flush=True)
         # The target may switch while resuming a stored task. An update
         # received before that switch still outranks an older history item.
         active=approval_turn("reopen")
@@ -1367,6 +1393,11 @@ def main():
         win.decide_approval(19980,"accept",win.approvals[19980]["token"])
         assert 19980 in win.approvals and not rpc.responses
         win.cancel_pending();win.recover_session();resume_active()
+        result("thread/turns/list",{"data":[{"id":active["id"],"status":"inProgress","itemsView":"full"}]})
+        assert win.session.activity_incomplete and not win.session.execution.can_interact
+        assert win.stop_btn.get_sensitive() and win.reconnect_btn.get_visible()
+        assert 19980 in win.approvals and not win.approval_rows.get_sensitive() and not rpc.responses
+        win.cancel_pending();win.recover_session();resume_active()
         result("thread/turns/list",{"data":[active]})
         assert win.session.execution.can_interact and 19980 in win.approvals and not rpc.responses
         win.decide_approval(19980,"decline")
@@ -1380,7 +1411,7 @@ def main():
         assert wf.mutate(remove_recovery_fixture)
         for mode in ("rpc","timeout","foreign"):
             tid="active-open-"+mode
-            new={"id":"active-"+mode,"status":"inProgress"}
+            new={"id":"active-"+mode,"status":"inProgress","items":[]}
             win.open_thread(tid)
             result("thread/resume",{"thread":{"id":tid,"cwd":str(project),"status":{"type":"active"}}})
             fail_verification(mode)
@@ -1723,7 +1754,7 @@ def main():
         for index in range(3):
             thread_id=f"buffered-resume-{index}"
             old={"id":"old-execution","status":"interrupted"}
-            live={"id":"actual-execution","status":"inProgress"}
+            live={"id":"actual-execution","status":"inProgress","items":[]}
             active_meta={"id":thread_id,"cwd":str(project),"status":{"type":"active"},"turns":[]}
             win.open_thread(thread_id)
             old_request={**live_request,"id":9000+index,"params":{**live_request["params"],"threadId":thread_id,"turnId":old["id"]}}
@@ -1963,6 +1994,17 @@ def main():
         assert win.questions[805]["card"] is card and not card.skip.get_sensitive()
         header_id=next(i for i,m,p in reversed(rpc.calls) if m=="thread/turns/list" and p.get("itemsView")=="notLoaded" and i in win.pending)
         win.handle_message({"id":header_id,"result":{"data":[{"id":"recovery-turn","status":"inProgress"}]}})
+        assert win.turn_id=="recovery-turn" and win.stop_btn.get_sensitive() and not card.skip.get_sensitive()
+        assert win.reconnect_btn.get_visible() and not win.can_steer()
+        win.cancel_pending();win.recover_session()
+        result("thread/resume",{"thread":{"id":win.thread_id,"cwd":str(project),"status":{"type":"active"}},"approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"readOnly","networkAccess":False}})
+        full={"data":[{"id":"recovery-turn","status":"inProgress","items":[],"itemsView":"notLoaded"}]}
+        result("thread/turns/list",full)
+        assert rpc.calls[-1][1]=="thread/items/list" and rpc.calls[-1][2]["turnId"]=="recovery-turn"
+        assert not card.skip.get_sensitive()
+        result("thread/items/list",{"data":[]})
+        assert not card.skip.get_sensitive()
+        result("thread/turns/list",full)
         assert win.turn_id=="recovery-turn" and card.fields["choice"][0][0][1].get_active() and card.skip.get_sensitive()
         card.skip.emit("clicked")
         assert rpc.responses[-1]==(805,{"answers":{}})
@@ -2329,6 +2371,28 @@ def main():
             assert 19490 in a.requests
             pool.decide(a,19490,"decline",reviewed_token=file_card["token"]);assert not a.requests
             print("PASS agent file approval requires a matching full patch after failed Recheck",flush=True)
+            def next_patch(text):
+                return dict(patch_item(text),id="another-patch")
+            scope={**scope,"itemId":"another-patch"}
+            before=len(rpc.responses)
+            notification("item/started",{**scope,"item":next_patch("KNOWN")})
+            win.handle_message({"id":19491,"method":"item/fileChange/requestApproval","params":scope})
+            file_card=a.requests[19491];prior=file_card["token"]
+            assert file_card["preview"][2]
+            notification("item/started",{**scope,"item":dict(next_patch("FOREIGN"),threadId="foreign")})
+            assert file_card["token"] is not prior and not file_card["preview"][2]
+            assert "FOREIGN" not in file_card["preview"][1] and pool.buttons["recheck"].get_sensitive()
+            pool.decide(a,19491,"accept",reviewed_token=prior)
+            assert len(rpc.responses)==before
+            pool.recheck();pool_result("thread/resume",a_recovered)
+            pool_result("thread/turns/list",{"data":[{"id":"agent-turn-a","status":"inProgress",
+                                                    "items":[next_patch("CURRENT")]}]})
+            assert file_card["preview"][2] and "CURRENT" in file_card["preview"][1]
+            pool.decide(a,19491,"accept",reviewed_token=prior)
+            assert len(rpc.responses)==before and 19491 in a.requests
+            pool.decide(a,19491,"decline",reviewed_token=file_card["token"])
+            assert not a.requests
+            print("PASS D10 agent revokes a visible approval on conflicting live ownership",flush=True)
             # A different effective policy is not eligible to present or accept approvals.
             pool.disconnected();select_agent(a);pool.recheck()
             win.handle_message({**request,"id":2206})
@@ -2880,6 +2944,49 @@ def main():
             assert not pool.buttons["recheck"].get_sensitive() and not earlier.execution.can_checkpoint
             assert not any(c["turn"]==prior_turn["id"] for c in wf.store.load()["checkpoints"])
             print("PASS superseded checkpoint verifies paginated headers only, rejects changed head and preserves manual review",flush=True)
+
+            # A passive checkpoint read cannot disable operational Recheck
+            # after the same conversation moves to another turn (D12).
+            for timing in ("after-error","before-reply","before-error","during-recheck"):
+                key="retry-"+timing
+                linked=record(title=key,notes="",status="In progress",thread="")
+                race=unverified_agent(key,linked)
+                linked["agent"]=race.data["id"]
+                assert wf.mutate(lambda board:board["tasks"].insert(0,linked))
+                old=dict(id=race.data["turn"],status="interrupted",items=[])
+                next_turn=dict(id=key+"-new",status="inProgress",items=[])
+                page=dict(data=[dict(old,itemsView="notLoaded")])
+                resume=thread_payload(key,current_a,"read-only","never")
+                missing_details(race,resume,page)
+                pool_result("thread/turns/list",page)
+                entry=next(j for j in pool.store.load()["agents"] if j["id"]==race.data["id"])
+                race=AgentJob(entry);pool.jobs[entry["id"]]=race;select_agent(race)
+                recheck=pool.buttons["recheck"]
+                assert race.checkpoint_pending and recheck.get_sensitive()
+                recheck.emit("clicked")
+                assert race.checkpoint_read and not recheck.get_sensitive()
+                assert rpc.calls[-1][1]=="thread/turns/list"
+                if timing=="after-error":pool_error("thread/turns/list","Unavailable")
+                notification("turn/started",{"threadId":key,"turn":next_turn})
+                if timing=="before-reply":pool_result("thread/turns/list",dict(data=[old]))
+                if timing=="before-error":pool_error("thread/turns/list","Unavailable")
+                # No explicit refresh or selection change may be needed.
+                assert recheck.get_sensitive() and not race.checkpoint_read,timing
+                assert pool.blocking and not pool.can_launch() and not race.execution.can_stop
+                assert not pool.buttons["steer"].get_sensitive() and not pool.buttons["remove"].get_sensitive()
+                count=len(rpc.calls)
+                recheck.emit("clicked")
+                if timing=="during-recheck":pool_result("thread/turns/list",dict(data=[old]))
+                assert race.reconciling and not recheck.get_sensitive()
+                assert [call[1:] for call in rpc.calls[count:]]==[("thread/resume",{"threadId":key,"excludeTurns":True})]
+                pool_result("thread/resume",{**resume,"thread":{**resume["thread"],"status":{"type":"active"}}})
+                pool_result("thread/turns/list",dict(data=[next_turn,old]))
+                assert pool.blocking and race.data["turn"]==next_turn["id"] and race.execution.can_stop
+                assert not race.assignment_verified and not pool.buttons["steer"].get_sensitive()
+                notification("turn/completed",{"threadId":key,"turn":dict(next_turn,status="interrupted")})
+                wait_for(lambda:not pool.blocking)
+                assert not any(c["task"]==linked["id"] for c in wf.store.load()["checkpoints"])
+            print("PASS operational Recheck after a superseded checkpoint reply, error or in-flight retry",flush=True)
 
 
             win.cancel_pending()

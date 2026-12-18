@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from execution_evidence import ExecutionEvidence, TERMINAL, validate_turns
+from execution_evidence import ExecutionEvidence, TERMINAL, validate_turns, complete_activity
 
 def execution_identity(event):
     """Requests and starts both identify work. Telemetry and RPC replies do not."""
@@ -509,7 +509,7 @@ class SessionController:
             return
         turns = thread.get("turns") or []
         self.evidence.history(ident,turns)
-        active = [t["id"] for t in turns if t.get("id") and t.get("status") == "inProgress"
+        active = [t for t in turns if t.get("id") and t.get("status") == "inProgress"
                   and t["id"] not in self.finished]
         status = thread.get("status") or {}
         status = status.get("type") if isinstance(status, dict) else status
@@ -521,11 +521,14 @@ class SessionController:
             self.turn_id = None
             self.phase = "failed" if status == "systemError" else "idle"
         elif status == "active" or active:
-            self.turn_id = active[-1] if len(active) == 1 else None
+            self.turn_id = active[0]["id"] if len(active) == 1 else None
             self.phase = "running" if self.turn_id else "uncertain"
         else:
             self.turn_id = None
             self.phase = "uncertain"
+        # An exact identity permits Stop. Only a complete, scoped activity
+        # list can restore interaction, regardless of how the reply arrived.
+        self.activity_incomplete=bool(self.turn_id and not complete_activity(active[0],ident))
         self.verification_required=self.phase=="uncertain"
         if not self.verification_required:
             if self.assignment_turn!=self.turn_id:self.assignment_turn=None

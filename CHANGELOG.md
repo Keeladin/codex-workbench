@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.17 — 2026-12-18
+
+- Keep steering and decisions disabled until the exact active turn returns complete activity. A verified running turn still permits Stop and Recheck.
+- Reject live items with conflicting identities before displaying their contents or using them for approvals. Invalidate affected previews and old callbacks.
+- Verify foreground checkpoint ownership before reading saved activity, including when a pending turn has moved to an older page.
+- Restore Recheck immediately when new agent work supersedes a pending checkpoint retry. Ignore late replies for the retired request.
+- Preserve the 38 independent recovery cases alongside the original 48 release comparisons.
+
 ## 1.0.16 — 2026-12-18
 
 - Recover a stopped foreground turn after a lost Stop reply even without a linked task. Require a fresh matching lifecycle check when activity exceeds a read limit.

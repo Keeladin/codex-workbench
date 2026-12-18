@@ -142,6 +142,7 @@ def foreground_stop(root, total, linked, acknowledged, activity=None):
     """Replay completion during Stop, then disconnect before or after the reply."""
     from agent_activity import TurnActivity
     from workbench import SessionController, Workbench, WorkflowPanel
+    from permission_policy import FilePreviews
     from workflow_model import WorkflowStore, record
     import session_history
 
@@ -170,7 +171,7 @@ def foreground_stop(root, total, linked, acknowledged, activity=None):
         raise ValueError("Could not establish the foreground fixture")
     limits = session_history.HistoryLimits() if hasattr(session_history, "HistoryLimits") else None
     win = Mock(session=session, thread_id="thread", turn_id="T", project=str(project),
-               transport_generation=1, deferred_events=[], approvals={}, server_models={},
+               transport_generation=1, deferred_events=[], approvals={}, file_previews=FilePreviews(), server_models={},
                models=[], ready=True, pending_submission=None, history_limits=limits)
     win.unresolved_requests.return_value = []
     win.draft_key.return_value = (str(project), "thread")

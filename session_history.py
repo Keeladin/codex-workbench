@@ -45,7 +45,8 @@ class HistoryLimits:
             except (OSError,ValueError):self.path=None
 
 
-def request_turn_page(request,params,current,done,failed,*,transcript=False,limits=None,detail=None,checkpoint=None):
+def request_turn_page(request,params,current,done,failed,*,transcript=False,limits=None,detail=None,checkpoint=None,
+                      capture_scope=None):
     """Load a logical turn page without one unbounded reply of saved tool output.
 
     For supervision, only the head and any running turn need item details.
@@ -53,6 +54,8 @@ def request_turn_page(request,params,current,done,failed,*,transcript=False,limi
     handing the assembled page to the execution controller.
     """
     if not current():return
+    if capture_scope is not None and (checkpoint or transcript or detail):
+        raise ValueError("Foreground capture must be separate from transcript and delegated reads")
     if checkpoint and (transcript or detail or params.get("cursor") or params.get("itemsView")!="full"):
         raise ValueError("A checkpoint requires an exact first-page read")
     if params.get("itemsView")!="full":
@@ -88,6 +91,12 @@ def request_turn_page(request,params,current,done,failed,*,transcript=False,limi
         page=[dict(t) for t in turns]
         targets=[t for i,t in enumerate(page) if t.get("itemsView")=="notLoaded"
                  and (transcript or i==0 or t["status"]=="inProgress")]
+        if capture_scope is not None:
+            # A superseded capture still needs header reconciliation, including
+            # older cursors and the final head check. Never request its successor.
+            targets=[t for t in targets if t is page[0] and len(capture_scope)==1
+                     and t["id"] in capture_scope and capture_scope[t["id"]] in (None,t["status"])
+                     and not any(other["status"]=="inProgress" for other in page[1:])]
         if not targets:
             done(result);return
         pages=retained=0

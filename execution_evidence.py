@@ -17,6 +17,22 @@ def validate_item(item, thread_id, turn_id, seen):
     seen.add(item["id"])
 
 
+def valid_live_item(method, params):
+    """Check an item before any consumer buffers or interprets its contents."""
+    if method not in ("item/started", "item/completed") and not (
+            isinstance(method, str) and method.startswith("item/") and "item" in params):
+        return True
+    thread, turn = params.get("threadId"), params.get("turnId")
+    if not all(isinstance(key, str) and valid_id(key) for key in (thread, turn)):
+        return False
+    item = params.get("item")
+    try:
+        validate_item(item, thread, turn, set())
+    except ValueError:
+        return False
+    return params.get("itemId", item["id"]) == item["id"]
+
+
 def validate_activity(turn, thread_id):
     """Validate the whole inline batch before the first item reaches an inspector."""
     items = turn.get("items", [])

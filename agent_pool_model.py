@@ -190,7 +190,7 @@ def inspect_turn_history(thread_id,request_page,current,classify,commit,retry,fa
 
 
 def inspect_execution_history(thread_id,request,current,classify,commit,retry,failed,progress,
-                              *,limits=None,details=True,retry_on_change=None):
+                              *,limits=None,details=True,retry_on_change=None,capture_scope=None):
     """Verify the same execution even when saved activity cannot be read.
 
     Only an item read can trigger a second, independently bounded round.
@@ -244,7 +244,7 @@ def inspect_execution_history(thread_id,request,current,classify,commit,retry,fa
                     or kind not in ("rpc","timeout","oversized","limit","delivery")):
                 error(kind);return
             inspect_turn_history(thread_id,metadata_page,current,classify_metadata,commit,retry,failed,progress)
-        request_turn_page(fetch,params,current,listed,detail_failed,limits=limits)
+        request_turn_page(fetch,params,current,listed,detail_failed,limits=limits,capture_scope=capture_scope)
 
     inspect_turn_history(thread_id,request_page,current,classify,commit,retry,failed,progress)
 

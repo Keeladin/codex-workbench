@@ -452,6 +452,55 @@ class PermissionPolicyTests(unittest.TestCase):
         self.assertFalse(approval_preview(FILE_APPROVAL,p,None)[2])
 
 
+    def test_live_item_scope_checked_before_dispatch(self):
+        from execution_evidence import valid_live_item
+        scope=dict(threadId="thread",turnId="turn",itemId="op")
+        for method in ("item/started","item/completed"):
+            for kind in ("agentMessage","commandExecution","fileChange"):
+                item=dict(id="op",type=kind)
+                self.assertTrue(valid_live_item(method,dict(scope,item=item)))
+                item.update(threadId="thread",turnId="turn")
+                self.assertTrue(valid_live_item(method,dict(scope,item=item)))
+                for foreign in (None,{},dict(item,threadId="other"),dict(item,turnId="other"),
+                                dict(item,id="other"),dict(item,id=1),dict(item,threadId=None)):
+                    with self.subTest(method=method,kind=kind,foreign=foreign):
+                        self.assertFalse(valid_live_item(method,dict(scope,item=foreign)))
+                self.assertFalse(valid_live_item(method,dict(item=item,threadId="thread")))
+        self.assertTrue(valid_live_item("item/agentMessage/delta",dict(scope,delta="ok")))
+        self.assertFalse(valid_live_item("item/agentMessage/delta",dict(scope,item=dict(item,turnId="other"))))
+
+    def test_conflicting_item_cannot_reenable_a_cached_review(self):
+        from permission_policy import FilePreviews,FILE_APPROVAL,COMMAND_APPROVAL
+        scope=dict(threadId="thread",turnId="turn",itemId="op")
+        other=dict(scope,turnId="other")
+        changes=[dict(path="real.txt",diff="+real")]
+        file=dict(id="op",type="fileChange",changes=changes,status="inProgress")
+        command=dict(id="op",type="commandExecution",command="pwd",cwd="/tmp",status="inProgress")
+        for method,item in ((FILE_APPROVAL,file),(COMMAND_APPROVAL,command)):
+            with self.subTest(method=method):
+                cache=FilePreviews()
+                cache.observe("item/started",dict(scope,item=item))
+                cache.observe("item/started",dict(other,item=item))
+                self.assertTrue(cache.review(method,scope,item)[2])
+                foreign=dict(item,turnId="other")
+                cache.observe("item/completed",dict(scope,item=foreign))
+                done=dict(id="turn",status="completed")
+                self.assertTrue(cache.needs_capture("thread",done))
+                self.assertFalse(cache.needs_capture("thread",dict(done,id="other")))
+                self.assertFalse(cache.needs_capture("thread",dict(done,items=[item])))
+                self.assertFalse(cache.review(method,scope,item)[2])
+                self.assertTrue(cache.review(method,other,item)[2])
+                cache.observe("item/started",dict(scope,item=item))
+                self.assertFalse(cache.review(method,scope,item)[2])
+                live=dict(id="turn",status="inProgress")
+                for bad in (live,dict(live,items=[]),dict(live,items=[foreign]),
+                            dict(live,items=[item,item]),dict(live,items=[dict(item,status="completed")])):
+                    cache.reconcile("thread",bad)
+                    self.assertFalse(cache.review(method,scope,item)[2])
+                recovered=cache.reconcile("thread",dict(live,items=[item]))
+                self.assertTrue(cache.review(method,scope,recovered.get(cache.key(scope)))[2])
+                self.assertFalse(cache.blocked(scope))
+
     def test_file_preview_scope_freshness_and_completion(self):
         from permission_policy import FilePreviews
         cache=FilePreviews()
@@ -775,10 +824,26 @@ class GitHubAuthStatusTests(unittest.TestCase):
 
 
 class SessionControllerTests(unittest.TestCase):
+    def test_recovered_authority_depends_on_exact_active_activity(self):
+        from session_controller import SessionController
+        session=SessionController()
+        live={"id":"A","status":"inProgress"}
+        other={"id":"old","status":"completed","items":[]}
+        for fields,available in (({},False),({"itemsView":"full"},False),
+                ({"itemsView":"notLoaded","items":[]},False),({"itemsView":"summary","items":[]},False),
+                ({"items":[]},True),({"itemsView":"full","items":[]},True),({},False)):
+            with self.subTest(fields=fields):
+                session.hydrate({"id":"thread","status":{"type":"active"},"turns":[other,dict(live,**fields)]})
+                self.assertEqual(session.turn_id,"A")
+                self.assertTrue(session.busy and session.execution.can_stop)
+                self.assertEqual(session.execution.can_interact,available)
+        session.hydrate({"id":"thread","status":{"type":"idle"},"turns":[other]})
+        self.assertFalse(session.busy or session.activity_incomplete)
+
     def test_acknowledged_policy_survives_disconnect_without_queued_decisions(self):
         from session_controller import SessionController
         controller=SessionController();controller.select("thread")
-        live={"id":"active","status":"inProgress"}
+        live={"id":"active","status":"inProgress","items":[]}
         policy=("read-only","on-request")
         generation=controller.begin_submission()
         self.assertTrue(controller.acknowledge_submission(generation,live,policy=policy))

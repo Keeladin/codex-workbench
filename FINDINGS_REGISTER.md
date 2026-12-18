@@ -15,6 +15,8 @@ This is the original intake for each issue. Use `list` for the current dispositi
 
 The independent review of `f9efc63` found the same failures on `29d05c4`. Their introduction is unknown. The original 48 comparisons all passed on the candidate. Another 21 of 38 exploratory cases passed. Keep these groups separate and preserve the original fixtures for the next correction.
 
+The [1.0.17 candidate matrix](RECOVERY_GUARANTEES.md#linux-1017-candidate) records the developer retest. Preserve the original intake above. Reviewers should retest D09–D12 and use the same IDs for their verification, closure or reopening.
+
 ## Where findings live
 
 The primary development checkout holds one private JSON file per finding in `.workbench-findings/`. Run the [register tool](packaging/findings.py) there. The directory is ignored by Git and excluded from the Debian package and source archive. It survives branch switches in that checkout. Clones, linked worktrees and extracted releases do not share these files.

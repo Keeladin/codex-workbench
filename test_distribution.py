@@ -105,6 +105,22 @@ class FindingsRegisterTests(unittest.TestCase):
 
 
 class RecoveryCoverageTests(unittest.TestCase):
+    def test_independent_recovery_cases_preserve_exact_boundaries(self):
+        spec=importlib.util.spec_from_file_location("extra_comparison",ROOT/"packaging/check_recovery.py")
+        runner=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        cases={name:dict(passed=True,observed={"control":True})
+               for names in runner.REQUIRED.values() for name in names}
+        result=runner.report(VERSION,cases)
+        self.assertEqual(result["total"],38)
+        self.assertEqual({key:row["total"] for key,row in result["groups"].items()},
+                         {"D09":20,"D10":12,"D11":3,"D12":3})
+        self.assertTrue(result["passed"] and result["complete"])
+        cases["D11 13 newer"]["passed"]=False
+        self.assertFalse(runner.report(VERSION,cases)["passed"])
+        cases["replacement"]=cases.pop("D11 13 newer")
+        with self.assertRaises(ValueError):runner.report(VERSION,cases)
+
     def test_recovery_register_and_required_comparison_cases(self):
         spec=importlib.util.spec_from_file_location("recovery_comparison",ROOT/"packaging/compare_releases.py")
         runner=importlib.util.module_from_spec(spec)
@@ -181,7 +197,7 @@ class DistributionTests(unittest.TestCase):
             names={m.name.split("/",1)[1] for m in members};self.assertEqual(names,set(builder.SOURCE))
             self.assertTrue({"AGENTS.md","FINDINGS_REGISTER.md","packaging/findings.py",
                              "RECOVERY_GUARANTEES.md","packaging/compare_releases.py",
-                             "packaging/compare_agent_recovery.py"}<=names)
+                             "packaging/compare_agent_recovery.py","packaging/check_recovery.py"}<=names)
             self.assertFalse(any(".workbench-findings" in name or name.startswith("reviews/") for name in names))
             self.assertTrue(all("__pycache__" not in name and not name.endswith(".key") and ".git/" not in name for name in names))
     def test_launcher_without_display_or_state(self):

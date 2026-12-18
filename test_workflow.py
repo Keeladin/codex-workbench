@@ -54,6 +54,7 @@ def replay_interrupts(directory, *, reopen, newer=0, delivery="duplicate"):
     from types import MethodType
     from unittest.mock import Mock
     from workbench import Workbench, WorkflowPanel, SessionController
+    from permission_policy import FilePreviews
 
     class Panel:
         closed=False
@@ -68,7 +69,8 @@ def replay_interrupts(directory, *, reopen, newer=0, delivery="duplicate"):
         for acknowledged in (False,True):
             thread=f"fixture-{conflict}-{acknowledged}"
             session=SessionController();session.select(thread)
-            owner=Mock(session=session,thread_id=thread,turn_id="same-id",transport_generation=1)
+            owner=Mock(session=session,thread_id=thread,turn_id="same-id",transport_generation=1,
+                       file_previews=FilePreviews())
             owner.ensure_agent_turn.return_value=None
             owner.draft_key.return_value=(directory,thread)
             owner.complete_turn=MethodType(Workbench.complete_turn,owner)

@@ -178,6 +178,8 @@ stream_max_retries = 0
                     assert state=="active" and not controller.execution.can_stop
                     controller.hydrate({**resumed,"turns":[current]})
                 assert controller.busy and controller.turn_id==turn["id"], "Active resume failed"
+                assert controller.execution.can_stop and not controller.execution.can_interact
+                assert controller.activity_incomplete
                 print("PASS installed app-server active resume and exact turn identity",flush=True)
                 from session_history import request_turn_page
                 reads=[];pages=[];failures=[]
@@ -192,6 +194,9 @@ stream_max_retries = 0
                 latest=pages[0]["data"][0]
                 assert latest["id"]==turn["id"] and latest["status"]=="inProgress"
                 assert any(item["type"]=="userMessage" for item in latest["items"])
+                controller.hydrate({**resumed,"turns":[latest]})
+                assert not controller.activity_incomplete and controller.execution.can_stop
+                print("PASS D09 installed CLI metadata stays Stop-only until verified activity",flush=True)
                 print("PASS installed app-server turn headers, scoped item page and active identity revalidation",flush=True)
                 policy=verified_resume_policy(resume,project)
                 controller.verify_policy(policy)
@@ -602,6 +607,22 @@ stream_max_retries = 0
                     else:assert history.pages==1
                     assert state=="terminal" and found["id"]==original and found["status"]=="interrupted",(number,state,found)
                     print(f"PASS installed app-server reconciliation of original turn with {number-1} newer turns ({history.pages} page(s))",flush=True)
+
+                    # Run the foreground capture reader on these same real cursors.
+                    # A scanned older turn may settle lifecycle state, but only
+                    # the exact head can supply activity for a pending handover.
+                    from agent_pool_model import inspect_execution_history
+                    checked=[];reads.clear()
+                    def inspect(page):
+                        return reconcile_agent(runtime,page.turns,page.cursor,[],0,original,{original})
+                    def unexpected(*args):
+                        raise AssertionError(("Unexpected checkpoint verification result",args))
+                    inspect_execution_history(ident,history_request,lambda:True,inspect,
+                        lambda state,row,page:checked.append((state,row["id"],page.pages)),unexpected,
+                        unexpected,lambda _:None,capture_scope={original:"interrupted"})
+                    assert checked==[("terminal",original,history.pages)],checked
+                    assert reads==["thread/turns/list"]*(3 if number>=13 else 1),reads
+                    print(f"PASS D11 installed CLI {number-1} newer turns · zero unrelated detail reads",flush=True)
 
 
                 # Native review uses a distinct verified read-only session and the supplied thread.
