@@ -26,7 +26,7 @@ Phase numbers describe engineering dependencies. Each phase needs evidence befor
 
 On 18 December 2026 the owner accepted [Linux v1.1.0](RECOVERY_GUARANTEES.md#accepted-linux-reference) at `190521e` as the reference build. Phases 2.2–2.4 are complete. The supervision branch joined `main` in `a4ce98a`. The release tag and its three artifacts remain the reference for comparisons. Rebuilding from a later checkout includes subsequent project library changes.
 
-The owner authorised Phase 3 on the separate `architecture/events` branch. Unify live delivery for Chat and Agents and make sanitised event traces replayable offline. Verify intermediate locks, authority, checkpoint eligibility and intended actions against independent expectations. Keep persistent action recovery in Phase 4. Windows remains on hold pending a separate owner decision.
+Phase 3 is in development on the separate `architecture/events` branch. The [event replay guide](EVENT_REPLAY.md) describes the workflow and limits. Unify live delivery for Chat and Agents and make sanitised event traces replayable offline. Verify intermediate locks, authority, checkpoint eligibility and intended actions against independent expectations. Keep persistent action recovery in Phase 4. Windows remains on hold pending a separate owner decision.
 
 The [findings register](FINDINGS_REGISTER.md) tracks D20 and D21 for maintenance. Use the [release criteria](RELEASE_ACCEPTANCE.md#release-decision) for subsequent candidates.
 

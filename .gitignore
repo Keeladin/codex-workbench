@@ -17,3 +17,6 @@ node_modules/
 
 # Private review evidence in the primary development checkout
 /.workbench-findings/
+
+# Local diagnostic traces
+workbench-events-*.json

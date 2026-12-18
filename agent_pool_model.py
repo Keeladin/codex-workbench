@@ -161,7 +161,7 @@ class AgentJob:
     def unresolved(self):return bool(self.data.get("pending_turns") or self.data.get("pending_overflow") or self.data.get("unbound_activity"))
 
     @property
-    def authority(self):
+    def state(self):
         d=self.data
         # Terminal commit can run while the adapter is draining its buffer.
         # The pool keeps the UI lock until the entire check has returned.
@@ -173,7 +173,11 @@ class AgentJob:
             assignment=d["assignment_turn"], disputed=bool(d.get("outcome_conflict")),
             superseded=bool(d.get("untracked_turn") or d.get("checkpoint_superseded")),
             linked_task=bool(d.get("task")),
-        ).decide(self.evidence)
+        )
+
+    @property
+    def authority(self):
+        return self.state.decide(self.evidence)
 
     @property
     def active(self):return self.authority.occupied

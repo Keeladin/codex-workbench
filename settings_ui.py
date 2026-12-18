@@ -1,12 +1,12 @@
-"""Native centralized preferences and bounded read-only diagnostics."""
+"""Native centralized preferences, local diagnostics and opt-in event tracing."""
 import os
 import platform
 import shutil
 import threading
 import time
 from pathlib import Path
-from gi.repository import Adw,Gtk,GLib
-from backend import DATA
+from gi.repository import Adw,Gtk,GLib,Pango
+import event_trace
 from terminal_panel import Vte
 from preferences_model import (defaults,THEMES,SCROLLBACK,SHORTCUTS,resolve_model,TEXT_SCALES)
 from qol_ui import accessible
@@ -246,6 +246,15 @@ class SettingsWindow(Adw.PreferencesWindow):
         recovery=self.row(connection,"Connection recovery","Normal recheck/reconnect; no active agent is restarted or resent.")
         self.recover=self.add_button(recovery,"Reconnect",self.recover_connection)
         self.refresh=self.add_button(self.row(connection,"Refresh local checks","Reads CLI and Git versions, login status and selected workspace status."),"Refresh",lambda *_:self.refresh_checks())
+        trace=self.group("diagnostics","Session trace",
+            "Chat and Agents event and decision metadata can be sensitive. Recording continues across workspaces until you choose Stop or quit. Export saves private JSON locally. Clear removes only the in-memory trace.")
+        self.trace_row=self.row(trace,"Event recording")
+        self.trace_toggle=self.add_button(self.trace_row,"Start",self.toggle_trace)
+        self.trace_export=self.add_button(self.trace_row,"Export",self.export_trace,"Save a snapshot in the Workbench data folder")
+        self.trace_clear=self.add_button(self.trace_row,"Clear",self.clear_trace,"Stop recording and clear memory. Saved files are kept.")
+        self.trace_result=Gtk.Label(selectable=True,wrap=True,wrap_mode=Pango.WrapMode.WORD_CHAR,xalign=0,visible=False)
+        trace.add(self.trace_result)
+        self.update_trace()
         workspace=self.group("diagnostics","Workspace")
         self.workspace=self.row(workspace,"Selected workspace","No workspace selected")
         self.host_access=self.row(workspace,"Host-account access","Not checked")
@@ -265,6 +274,45 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.agent_tokens=self.row(resources,"Active agent thread usage","No token report received")
         report=self.group("diagnostics","Support report","Copy a sanitized summary; no paths, branch names, accounts, message text, raw logs, environment, credentials or session IDs.")
         self.report=self.add_button(self.row(report,"Copy diagnostics"),"Copy",self.copy_report)
+
+    def update_trace(self):
+        trace=event_trace.current(self.owner)
+        recording=trace is not None and trace.recording
+        action="Stop" if recording else "Start" if trace is None else "Resume"
+        if self.trace_toggle.get_label()!=action:
+            self.trace_toggle.set_label(action)
+            accessible(self.trace_toggle,action+" event recording")
+        status="Off"
+        if trace is not None:
+            status=("Recording" if recording else "Stopped")+f" · {trace.count:,} recorded"
+            if trace.dropped:
+                status+=f" · {trace.dropped:,} dropped. Clear to start a fresh trace."
+        self.trace_row.set_subtitle(status)
+        self.trace_export.set_sensitive(trace is not None and trace.count>0)
+        self.trace_clear.set_sensitive(trace is not None)
+
+    def toggle_trace(self,*_):
+        if self.closed:return
+        trace=event_trace.current(self.owner)
+        if trace is not None and trace.recording:event_trace.stop(self.owner)
+        else:event_trace.start(self.owner)
+        self.update_trace()
+
+    def clear_trace(self,*_):
+        if self.closed:return
+        event_trace.clear(self.owner)
+        self.update_trace()
+
+    def export_trace(self,*_):
+        if self.closed:return
+        trace=event_trace.current(self.owner)
+        if trace is None or not trace.count:return
+        try:message="Saved private trace in "+str(event_trace.export(self.owner))
+        except (OSError,ValueError):message="Could not save the trace. Check the Workbench data folder and try again."
+        self.trace_result.set_text(message)
+        self.trace_result.set_visible(True)
+        if self.is_active() and hasattr(self.trace_result,"announce"):
+            self.trace_result.announce(message,Gtk.AccessibleAnnouncementPriority.LOW)
 
     def open(self,name):
         self.set_visible_page_name(name)
@@ -382,6 +430,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.sync_preferences()
         self.apply_default.set_sensitive(self.owner.ready and self.owner.workspace_selected and not self.owner.busy and bool(self.owner.models))
         if not self.page_active():return
+        self.update_trace()
         o=self.owner;context=self.context();current=self.check_context==context
         if not current and not self.checking:self.refresh_checks()
         checked=self.checks if current else {}

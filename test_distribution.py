@@ -199,6 +199,9 @@ class DistributionTests(unittest.TestCase):
         for relative in ("usr/share/applications/"+APP_ID+".desktop","usr/share/metainfo/"+APP_ID+".metainfo.xml","usr/share/icons/hicolor/scalable/apps/codex-workbench.svg","usr/share/doc/codex-workbench/LICENSE"):
             self.assertTrue((self.extracted/relative).is_file())
         self.assertEqual((self.extracted/"usr/share/doc/codex-workbench/ROADMAP.md").read_bytes(),(ROOT/"ROADMAP.md").read_bytes())
+        self.assertEqual((self.extracted/"usr/share/doc/codex-workbench/EVENT_REPLAY.md").read_bytes(),(ROOT/"EVENT_REPLAY.md").read_bytes())
+        self.assertTrue({"event_replay.py","event_trace.py","live_events.py","replay_policy.py"}<=set(builder.MODULES))
+        self.assertFalse(any(self.extracted.rglob("workbench-events-*.json")))
         self.assertFalse((self.extracted/"home").exists())
         self.assertFalse(any(p.name.startswith(".") for p in self.extracted.rglob("*")))
     def test_debian_changelog_matches_current_release(self):

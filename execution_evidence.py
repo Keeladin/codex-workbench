@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from hashlib import sha256
 import json
+import event_trace
 from rpc_protocol import valid_id
 
 TERMINAL = {"completed", "interrupted", "failed"}
@@ -258,6 +259,7 @@ class RequestLedger:
         if self.matches(ident, params):
             return False
         self._retire(params.get("threadId"), params.get("turnId"), ident)
+        event_trace.response(ident, payload)
         if payload is None:
             rpc.reject(ident)
         else:

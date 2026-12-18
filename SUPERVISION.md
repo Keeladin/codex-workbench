@@ -191,10 +191,10 @@ state, outgoing decisions and task linkage at every observation. The adapter
 fixtures use mock transports and disposable profiles. See the
 [comparison matrix](RECOVERY_GUARANTEES.md#phase-two-event-ordering).
 
-### Remaining boundaries
+## Phase 3 · Shared live delivery and replay
 
-The application still owns transport delivery, GTK scheduling and rendering.
-The adapters apply effects to the draft, agent registry, review aliases,
-worktrees and workflow store. They also retain their live event handlers
-outside launch and recovery. Existing file formats and version numbers are
-unchanged. This development branch requires independent review before merge.
+Both supervisors enter through `live_events.dispatch`. Validate the envelope, choose the owning surface, bind a request once per connection and plan its delivery before changing controls. Thread, turn, request and operation identities remain distinct. A resolution retires the decision while execution evidence still matters. An invalid item cannot become a usable preview. Draining a buffered decision preserves its original owner and skips new request admission.
+
+The adapters continue to apply effects to GTK, transport requests, drafts, worktrees and local stores. The recorder observes the same boundaries, including re-entrant callbacks. It remains optional and isolated from permission decisions. The offline verifier reuses the live routing plan, execution authority and controls with sanitised inputs. It evaluates actions without contacting the server or modifying a task.
+
+Use [event replay](EVENT_REPLAY.md) to compare every step against independent expectations. Retain the original paired suites alongside recorded tests. Phase 4 owns durable action recovery. No trace confers live authority.

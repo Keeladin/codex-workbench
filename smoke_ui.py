@@ -3448,6 +3448,43 @@ def main():
         assert "Responded" in settings.probe_result
         report=settings.report_text()
         assert str(project) not in report and "private-fixture" not in report and ("Workbench: "+w.VERSION) in report
+        # Capture through the actual notification path. Never contact the CLI or write outside the smoke profile.
+        import event_trace,json
+        assert win.preferences_store.path.parent==root and win.thread_id
+        traces=root/"traces"
+        baseline=len(rpc.calls),len(rpc.responses),w.PREFERENCES_STATE.read_bytes()
+        assert event_trace.current(win) is None and settings.trace_toggle.get_label()=="Start"
+        assert not settings.trace_export.get_sensitive() and not settings.trace_clear.get_sensitive()
+        settings.trace_toggle.emit("clicked")
+        trace=event_trace.current(win)
+        assert trace.recording and settings.trace_toggle.get_label()=="Stop" and not settings.trace_export.get_sensitive()
+        notification("thread/status/changed",{"status":{"type":"idle"}})
+        settings.update_live()
+        assert trace.count==1 and settings.trace_export.get_sensitive() and "1 recorded" in settings.trace_row.get_subtitle()
+        settings.trace_toggle.emit("clicked")
+        notification("thread/status/changed",{"status":{"type":"idle"}})
+        assert not trace.recording and trace.count==1 and not traces.exists()
+        traces.touch(exist_ok=False)
+        settings.trace_export.emit("clicked")
+        assert "Could not save" in settings.trace_result.get_text() and trace.count==1
+        traces.unlink()
+        settings.trace_export.emit("clicked")
+        saved,=traces.glob("*.json")
+        assert saved.stat().st_mode & 0o777==0o600 and str(saved) in settings.trace_result.get_text()
+        content=saved.read_text()
+        assert len(json.loads(content)["frames"])==1 and win.thread_id not in content and str(project) not in content
+        assert str(saved) not in settings.report_text()
+        settings.trace_toggle.emit("clicked")
+        assert event_trace.current(win).recording and event_trace.current(win).count==1
+        from unittest import mock
+        with mock.patch.object(event_trace,"MAX_FRAMES",1):
+            notification("thread/status/changed",{"status":{"type":"idle"}})
+        settings.update_live()
+        assert "1 dropped" in settings.trace_row.get_subtitle() and trace.count==1
+        settings.trace_clear.emit("clicked")
+        assert event_trace.current(win) is None and not settings.trace_export.get_sensitive()
+        assert saved.read_text()==content and (len(rpc.calls),len(rpc.responses),w.PREFERENCES_STATE.read_bytes())==baseline
+        print("PASS opt-in event recording, Stop, private export failure and retry, resume and memory-only Clear",flush=True)
         # Closing invalidates diagnostic callbacks and leaves the parent's conversation intact.
         settings.close_window();settings.destroy()
         assert win.settings_window is None and not settings.timer
@@ -3455,6 +3492,7 @@ def main():
         print("PASS native Settings controls, draft-safe model defaults, theme, scrollback, shortcuts, read-only checks and sanitized support report",flush=True)
         win.quit_client();win.destroy()
         restored=w.Workbench(app)
+        assert event_trace.current(restored) is None
         assert restored.preferences["theme"]=="light" and restored.preferences["auto_connect"] is False
         assert restored.preferences["effort_id"]=="high" and restored.terminal_panel.term.get_scrollback_lines()==10000
         assert restored.preferences["text_scale"]==130 and restored.preferences["terminal_scale"]==150 and restored.preferences["strong_focus"]

@@ -141,3 +141,11 @@ The isolated dpkg test may be BLOCKED in a restricted sandbox that disallows fil
 The automated suite does not replace manual acceptance: finish active turns, close the existing application, upgrade from the verified package, launch through the desktop entry, confirm account and workspace selection, and exercise normal operation before distribution. Keep manual results distinct from automated results.
 
 Windows development stays separate from Linux maintenance until the Linux reference behavior is accepted. On Windows, run equivalent native packaging, filesystem and process integration tests; Linux passing results do not qualify the Windows build.
+
+## Phase 3 event replay
+
+- Keep the Linux v1.1.0 reference immutable. Compare by commit and artifact digest even if builds share a version string.
+- Run `/usr/bin/python3 -B -m unittest test_live_events test_event_trace test_replay_policy`. Compare the exact intermediate controls and actions with independent expectations on both surfaces. Check the original unmodified benchmark separately with recording off and on.
+- Exercise opt-in, pause, clear, export failure, retry and private permissions on a disposable native desktop profile. Confirm support reports and packages exclude trace data.
+- Verify that replay rejects dropped, malformed and oversized inputs, mismatched targets, duplicate replies and stale permissions. Require offline replay with no GTK, RPC, account or task-store dependencies.
+- Use the [event replay guide](EVENT_REPLAY.md) for reproduction. Report exploratory comparisons separately. Preserve the owner decision for any merge or release.

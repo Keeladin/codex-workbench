@@ -37,7 +37,9 @@ import time
 import uuid
 from backend import DATA, CLI_PREFIX, locate_codex, run, Rpc
 from rpc_protocol import ProtocolError,HistoryOverflow
-from execution_evidence import valid_live_item,Admission,InterruptResult,RequestLedger,ResolvedRequests,validated_page,unresolved_events,complete_activity
+import live_events
+import event_trace
+from execution_evidence import InterruptResult,RequestLedger,ResolvedRequests,validated_page,unresolved_events,complete_activity
 from private_state import read_json, write_json, private_directory
 from session_controller import (SessionController, DraftStore, PendingRequest, is_reference_slash_command,
                                 archived_resume_error, writer_resume_error, TERMINAL)
@@ -48,9 +50,8 @@ from integrations_ui import IntegrationsPanel
 from workflow_ui import WorkflowPanel
 from agent_pool_ui import AgentPool
 from supervision import Controls, missing_review
-from execution_flow import (ExecutionFlow, Phase, Launch, INTEGRATIONS, event_turn, validated_ack, once,
-                            REVIEW_EVENTS, observe_review_event)
-from reconciliation import inspect_turn_history, execution_identity
+from execution_flow import (ExecutionFlow, Phase, Launch, INTEGRATIONS, event_turn, validated_ack, once)
+from reconciliation import inspect_turn_history
 from workflow_model import report_text
 from integrations_model import INTEGRATION_METHODS,MAX_SELECTED_SKILLS
 from agent_activity import TurnActivity
@@ -1310,6 +1311,7 @@ class Workbench(Adw.ApplicationWindow):
             self.approval_rows.append(entry)
         if show and count:self.open_requests()
 
+    @event_trace.observe("decision")
     def decide_approval(self,request_id,decision,reviewed_token=None):
         record=self.approvals.get(request_id)
         if not record or decision not in ("accept","decline","cancel"):return
@@ -1370,6 +1372,7 @@ class Workbench(Adw.ApplicationWindow):
         if record:
             record["card"].erase();self.question_rows.remove(record["card"])
 
+    @event_trace.observe("answer")
     def answer_questions(self,ident,values,skip=False):
         if not self.can_answer_questions(ident):return
         record=self.questions[ident]
@@ -1457,10 +1460,10 @@ class Workbench(Adw.ApplicationWindow):
         """A failed resume or history RPC cannot undo a server decision."""
         ident=params.get("requestId")
         record=self.approvals.get(ident) or self.questions.get(ident)
-        if record and record["threadId"]==params.get("threadId") and not params.get("turnId"):
-            params={**params,"turnId":record["turnId"]}
-        self.resolved_requests.remember(params)
-        if not record or not self.resolved_requests.matches(ident,record):return
+        matched=live_events.resolve_decision(self.resolved_requests,params,
+                                             record["threadId"] if record else None,
+                                             record["turnId"] if record else None)
+        if not record or not matched:return
         if self.approvals.pop(ident,None) is not None:
             self.file_previews.retire(record["params"],self.approvals.values())
         self.remove_questions(ident)
@@ -2203,6 +2206,7 @@ class Workbench(Adw.ApplicationWindow):
         if archived:self.set_status("Archived conversation · use Drafts to restore and open, or copy a retained draft." if key in self.unsent_draft_keys() else "Conversation archived · restore it under Archived sessions.")
         self.update_controls()
 
+    @event_trace.observe("timeout")
     def request_timeout(self,ident,generation):
         if generation!=self.transport_generation:return False
         record=self.pending.pop(ident,None)
@@ -2220,6 +2224,7 @@ class Workbench(Adw.ApplicationWindow):
             self.request_failed(record,"App-server is disconnected.","delivery")
             return None
         try:
+            event_trace.outgoing(self,None,method,params)
             ident=self.rpc.request(method,params)
             self.pending[ident]=record
             record.timeout=GLib.timeout_add_seconds(90 if method in ("thread/start","thread/resume","turn/start","review/start") else 45,
@@ -2281,6 +2286,7 @@ class Workbench(Adw.ApplicationWindow):
         if self.thread_id:self.recover_session()
         self.update_controls();self.refresh_models();self.refresh_sessions();self.scan_reference()
 
+    @event_trace.observe("disconnect")
     def disconnected(self,generation=None):
         if self.closing or (generation is not None and generation!=self.transport_generation):return False
         self.transport_generation+=1
@@ -2335,6 +2341,7 @@ class Workbench(Adw.ApplicationWindow):
         elif self.auth_state=="authenticated":self.connect_codex()
         else:self.check_cli(connect_after=True)
 
+    @event_trace.observe("recheck")
     def recover_session(self):
         if not self.ready or not self.thread_id or self.session.operation or self.session.replacement_required:return
         self.open_thread(self.thread_id,recover=True)
@@ -2927,6 +2934,7 @@ class Workbench(Adw.ApplicationWindow):
         def send():
             if self.project!=workspace or not self.thread_id or self.prompt_text()!=raw or self.attachments!=attachments or self.selected_skills!=skills:return
             self.prepare_agent_submission(display,raw,submit)
+        @event_trace.track_action(self,None,"launch")
         def submit():
             if self.project!=workspace or not self.thread_id or self.prompt_text()!=raw or self.attachments!=attachments or self.selected_skills!=skills:return
             try:inputs=build_input(text,attachments,self.integrations.validated_skills(skills))
@@ -2986,6 +2994,7 @@ class Workbench(Adw.ApplicationWindow):
         if self.prompt_text()==raw:self.prompt.get_buffer().set_text("")
         self.update_controls()
 
+    @event_trace.observe("steer")
     def steer_prompt(self):
         if not self.can_steer():return
         raw=self.prompt_text();attachments=self.attachments;skills=self.selected_skills
@@ -3083,7 +3092,7 @@ class Workbench(Adw.ApplicationWindow):
     def drain_launch_events(self,ident):
         flow=self.session.flow
         for effect in flow.drain(self.resolved_requests,turn=ident,verified=bool(ident)):
-            if effect.request:self.handle_server_request(effect.event)
+            if effect.request:live_events.replay_decision(self,effect.event)
             else:self.handle_message(effect.event,replayed=True)
 
     def turn_started(self,turn,*,acknowledged=False):
@@ -3111,6 +3120,7 @@ class Workbench(Adw.ApplicationWindow):
             self.hold_foreground();return
         self.update_controls()
 
+    @event_trace.observe("stop")
     def stop_turn(self,*_):
         if not self.controls().can_stop:return
         session=self.session
@@ -3198,70 +3208,37 @@ class Workbench(Adw.ApplicationWindow):
         self.set_status("Conflicting request ID · approval withheld")
 
     def handle_message(self,m,*,replayed=False):
-        # There is one app-server connection. Bind a request before either
-        # supervisor can queue, deduplicate, display, or defer it.
-        if not replayed and "id" in m and "method" in m:
-            admission=self.resolved_requests.admit(m["id"],m["method"],m.get("params") or {})
-            if admission is Admission.REPEATED:return False
-            if admission is Admission.CONFLICT:
-                self.withdraw_disputed_request(m["id"])
-            # Even an unanswerable request may be evidence of a new turn.
-            # Keep normal execution tracking while the ledger vetoes replies.
-        if hasattr(self,"agents") and self.agents.message(m):return False
-        p=m.get("params") or {}
-        flow=self.session.flow
-        deferred=(self.session.operation in ("resume","reconcile") and flow is not None
-                  and flow.phase is Phase.RESUME and flow.matches(p.get("threadId"),self.transport_generation))
-        # Discard conflicting payloads before launch/resume buffering, rendering,
-        # or mutation of activity and approval caches. Invalidate existing cards.
-        if not valid_live_item(m.get("method"),p):
-            if deferred or (self.thread_id and p.get("threadId")==self.thread_id and
-                            (p.get("turnId")==self.turn_id or self.session.awaiting_launch)):
-                previews=flow.previews if deferred else self.file_previews
-                for disputed in previews.invalidate(p):
-                    self.refresh_item_reviews(disputed)
-                model=self.agent_activity
-                if model and model.context[1]==p.get("threadId") and model.turn_id==p.get("turnId"):
-                    model.checkpoint_details_pending=True
-            return False
-        if m.get("method")=="serverRequest/resolved":
-            # Resolve before either buffer. Leave any queued request as
-            # execution evidence, but never present or answer it again.
-            if p.get("threadId") and (deferred or p["threadId"]==self.thread_id):
-                self.resolve_server_request(p)
-            return False
-        if p.get("threadId") and p.get("threadId")!=self.thread_id and (
-                p.get("turnId") or m.get("method") in ("turn/started","turn/completed") or
-                (m.get("method")=="thread/status/changed" and (p.get("status") or {}).get("type")=="active")):
-            for key in tuple(self.drafts.recovery):
-                if key[1]==p["threadId"]:self.drafts.remember_recovery(key,None)
-        request="id" in m and "method" in m
-        if request and self.known_request(m["id"],p):return False
-        method=m.get("method")
-        if (not deferred and self.session.awaiting_launch and self.pending_submission and flow
-                and flow.phase is Phase.LAUNCH and flow.matches(p.get("threadId"),self.transport_generation)):
-            observed=event_turn(m)
-            if observed and observed not in self.session.finished:
-                if request or method in ("turn/started","turn/completed"):self.session.active_hint=True
-                flow.collect(m)
-                return False
-            if method=="thread/status/changed":
-                flow.collect(m)
-                if (p.get("status") or {}).get("type")=="active":
-                    self.session.active_hint=True
-                    self.session.observe_activity()
-                return False
-        # A failed history lookup must never roll back a revision. Process
-        # updates before buffering and do not replay them over verified history.
-        if not replayed and method in REVIEW_EVENTS:
-            touched=(flow.observe_resume(m) if deferred else
-                     observe_review_event(self.file_previews,m,self.thread_id,self.turn_id,
-                                          checking=not self.session.execution.can_interact))
-            for key in touched:self.refresh_item_reviews(key)
+        live_events.dispatch(self,m,replayed=replayed)
+        return False
+
+    def apply_chat_reply(self,m):
+        record=self.pending.pop(m["id"],None)
+        if not record:return
+        if record.timeout:GLib.source_remove(record.timeout)
+        if record.method=="thread/items/list" and isinstance(m.get("error"),HistoryOverflow):
+            if record.on_error:record.on_error("oversized")
+        elif "error" in m:
+            self.request_failed(record,(m["error"] or {}).get("message","Unknown error"),"rpc")
+        else:
+            try:record.callback(m.get("result",{}))
+            except Exception as e:self.request_failed(record,str(e),"response")
+
+    def discard_draft_recovery(self,thread):
+        for key in tuple(self.drafts.recovery):
+            if key[1]==thread:self.drafts.remember_recovery(key,None)
+
+    def observe_chat_delivery(self,event,action):
+        m,p,method,request=event.message,event.params,event.method,event.request
+        if action is live_events.Action.LAUNCH:
+            if request or method in ("turn/started","turn/completed") or event.active_notice:
+                self.session.active_hint=True
+            if event.active_notice:self.session.observe_activity()
+            return True
+        deferred=action is live_events.Action.RESUME
         # Inspect identity before dispatch, including a question or approval
         # which precedes both the turn/start notice and the runtime edge.
         if self.thread_id and p.get("threadId")==self.thread_id and (request or deferred):
-            observed=execution_identity(m)
+            observed=event.identity
             if observed:
                 observed=self.workflow.canonical_review_turn(observed)
                 if observed not in self.session.finished:self.session.observe_activity()
@@ -3271,7 +3248,7 @@ class Workbench(Adw.ApplicationWindow):
                 elif self.session.observe_identity(observed,request=request):
                     self.hold_foreground()
             elif deferred and method=="thread/status/changed" and (self.turn_id or self.session.unbound_activity):
-                self.session.observe_runtime((p.get("status") or {}).get("type"))
+                self.session.observe_runtime(event.runtime)
                 if self.session.unbound_activity:self.hold_foreground()
         if deferred:
             if self.session.target==self.thread_id and method in ("turn/started","turn/completed"):
@@ -3279,46 +3256,32 @@ class Workbench(Adw.ApplicationWindow):
                 if old.get("id") in self.session.finished and (method=="turn/started" or
                         self.session.terminal_outcomes[old["id"]]==old.get("status")):
                     return False
-            # MCP startup uses a string status. Only a thread lifecycle
-            # notification carries runtime status or proves active work.
-            active_notice=method=="thread/status/changed" and (p.get("status") or {}).get("type")=="active"
-            if self.session.target==self.thread_id and (p.get("turnId") or method in ("turn/started","turn/completed") or active_notice):
+            if self.session.target==self.thread_id and event.activity:
                 self.session.observe_activity()
             if method=="turn/completed":
                 turn=p.get("turn") or {}
-                ident,status=turn.get("id"),turn.get("status")
+                ident,status=event.completed,turn.get("status")
                 if isinstance(ident,str) and ident and status in TERMINAL:
                     if self.session.target==self.thread_id:
                         ident=self.workflow.canonical_review_turn(ident)
                         self.session.retain_terminal(ident,status)
                         if self.session.unbound_activity:self.hold_foreground()
                     self.workflow.retain_outcome(self.session.target,ident,status)
-            flow.collect(m)
-            return False
-        if request:
+        return True
+
+    def apply_chat_event(self,event):
+        m,p,method=event.message,event.params,event.method
+        if event.request:
             try:self.handle_server_request(m)
             except Exception:
                 self.log("Server request handling failed. No approval was granted.")
                 self.set_status("Server request failed · see Activity")
             return False
-        if "id" in m:
-            record=self.pending.pop(m["id"],None)
-            if not record:return False
-            if record.timeout:GLib.source_remove(record.timeout)
-            if record.method=="thread/items/list" and isinstance(m.get("error"),HistoryOverflow):
-                if record.on_error:record.on_error("oversized")
-            elif "error" in m:
-                self.request_failed(record,(m["error"] or {}).get("message","Unknown error"),"rpc")
-            else:
-                try:record.callback(m.get("result",{}))
-                except Exception as e:self.request_failed(record,str(e),"response")
-            return False
-        method=m.get("method","")
         if method in INTEGRATIONS:
             self.integrations.event(method,p);return False
         if p.get("threadId") and p["threadId"]!=self.thread_id:return False
         if self.session.phase=="archived" and p.get("threadId")==self.thread_id and self.thread_id:
-            if (method.startswith(("turn/","item/")) or (method=="thread/status/changed" and (p.get("status") or {}).get("type")=="active")):
+            if (method.startswith(("turn/","item/")) or event.active_notice):
                 self.session.observe_activity()
             return False
         if method.startswith(("item/","turn/","thread/")) and (not self.thread_id or p.get("threadId")!=self.thread_id):return False
@@ -3367,8 +3330,7 @@ class Workbench(Adw.ApplicationWindow):
         if method=="turn/started":
             if p.get("threadId")==self.thread_id and self.thread_id:self.turn_started(p.get("turn",{}))
         elif method=="thread/status/changed":
-            status=p.get("status") or {}
-            if isinstance(status,dict):self.session.observe_runtime(status.get("type"))
+            self.session.observe_runtime(event.runtime)
             if self.session.unbound_activity:self.hold_foreground()
             elif self.session.active_hint and self.session.phase=="starting":
                 self.set_status("Thread active · waiting for confirmed turn identity")

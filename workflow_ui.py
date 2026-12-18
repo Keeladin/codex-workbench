@@ -1,5 +1,6 @@
 """Compact local task, native review and checkpoint controls for the inspector."""
 import copy
+import event_trace
 import threading
 from pathlib import Path
 
@@ -559,6 +560,7 @@ class WorkflowPanel(Gtk.Box):
             else:self.message("Could not save checkpoint status · recheck before closing.")
             return
         self.capture.pop(key,None)
+        event_trace.checkpoint(self.owner.thread_id,ident)
         entry=checkpoint(task,self.store.workspace,self.owner.thread_id,ident,turn["status"],model)
         def change(board):
             added=add_checkpoint(board,entry)

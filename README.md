@@ -1,4 +1,6 @@
-# Codex Workbench 1.1.0
+# Codex Workbench · Phase 3 development
+
+The official Linux reference is **v1.1.0** at `190521e`. This development branch keeps that version string for comparison. Use the reviewed release artifacts for installation.
 
 A native Ubuntu desktop client using Python 3, GTK4, Libadwaita, VTE and Codex app-server.
 
@@ -98,6 +100,8 @@ The integrated terminal uses GTK4 VTE (`gir1.2-vte-3.91` and `libvte-2.91-gtk4-0
 - CLI install via npm is explicitly user-initiated. System prerequisites are not installed by the app.
 
 ## Project library
+
+[Supervision event replay](EVENT_REPLAY.md) covers opt-in recording, private export, offline verification and independent expectations for Chat and Agents.
 
 The [accepted Linux reference](RECOVERY_GUARANTEES.md#accepted-linux-reference) identifies the pinned v1.1.0 build, package hashes and outstanding maintenance work. The [official roadmap](ROADMAP.md) sets the phase sequence, acceptance evidence and limits on agent authority.
 
