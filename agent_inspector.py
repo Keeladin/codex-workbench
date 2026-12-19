@@ -182,7 +182,7 @@ class AgentInspector(Gtk.Box):
         self.expand_patch=action("view-fullscreen-symbolic","Open selected patch in a larger viewer",lambda *_:expanded_preview(self.owner,"Agent-reported patch",self.patch_text,True))
         controls.append(self.copy_patch);controls.append(self.expand_patch);changes.append(controls)
         self.patch_provenance=label("",dim=True,wrap=True);changes.append(self.patch_provenance)
-        self.diff_view=text_view();changes.append(scrolled(self.diff_view))
+        self.diff_view=text_view();diff_sc=scrolled(self.diff_view);diff_sc.add_css_class("wb-mono-frame");changes.append(diff_sc)
         self.stack.add_titled(changes,"changes","Changes")
         self.stack.set_visible_child_name("timeline")
         self.stack.connect("notify::visible-child-name",lambda *_:self.render(force=True))

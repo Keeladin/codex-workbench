@@ -44,8 +44,8 @@ class ConversationFind(Gtk.Box):
         self.owner=owner;self.buffer=owner.buffer;self.view=owner.transcript
         self.pending=0;self.ranges=[];self.index=-1;self.truncated=False;self.query=""
         self.last_focus=None;self.anchor=None;self.closed=False
-        self.all_tag=self.buffer.create_tag("find_match",background="#ffe286",foreground="#1b1b1b")
-        self.current_tag=self.buffer.create_tag("find_current",background="#175bb6",foreground="#ffffff")
+        self.all_tag=self.buffer.create_tag("find_match",background="#5e4621",foreground="#ffe9be")
+        self.current_tag=self.buffer.create_tag("find_current",background="#e99b55",foreground="#18130d")
         self.entry=Gtk.SearchEntry(placeholder_text="Find in loaded conversation",hexpand=True)
         accessible(self.entry,"Find in loaded conversation","Enter advances; Shift+Enter goes back. Escape closes search.")
         self.entry.connect("search-changed",self.query_changed);self.entry.connect("stop-search",lambda *_:self.hide_find())
@@ -138,6 +138,7 @@ def filtered_actions(entries,query):
 class ActionPalette(Gtk.Window):
     def __init__(self,owner):
         super().__init__(title="Quick actions",transient_for=owner,modal=True,default_width=560,default_height=440)
+        self.add_css_class("wb-palette-window")
         self.owner=owner;self.rows=[];self.closed=False
         root=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8,margin_top=14,margin_bottom=14,margin_start=14,margin_end=14)
         self.set_child(root)

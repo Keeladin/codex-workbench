@@ -34,23 +34,33 @@ def scrolled(widget,expand=True,horizontal=Gtk.PolicyType.AUTOMATIC):
 
 def text_view():
     v=Gtk.TextView(editable=False,cursor_visible=False,monospace=True,wrap_mode=Gtk.WrapMode.NONE)
-    v.set_top_margin(8);v.set_bottom_margin(8);v.set_left_margin(8);v.set_right_margin(8)
+    v.add_css_class("wb-mono-view")
+    v.set_top_margin(8);v.set_bottom_margin(8);v.set_left_margin(10);v.set_right_margin(10)
     return v
 
 def clear_list(widget):
     while (child:=widget.get_first_child()):widget.remove(child)
 
 def refresh_diff_palette(buf,create=False):
+    from ui_theme import palette as theme_palette
     dark=Adw.StyleManager.get_default().get_dark()
-    for name,night,day in (("added","#70dca3","#17663d"),("deleted","#ff8e9b","#ad2134"),("hunk","#91bafa","#215bb2")):
-        tag=buf.get_tag_table().lookup(name)
-        if tag:tag.set_property("foreground",night if dark else day)
-        elif create:buf.create_tag(name,foreground=night if dark else day,**({"weight":600} if name=="hunk" else {}))
+    p=theme_palette(dark)
+    styles=(
+        ("added",{"foreground":p["ok"],"paragraph_background":p["diff_add_bg"]}),
+        ("deleted",{"foreground":p["err"],"paragraph_background":p["diff_del_bg"]}),
+        ("hunk",{"foreground":p["info"],"paragraph_background":p["diff_hunk_bg"],"weight":600}),
+        ("header",{"foreground":p["fg2"],"paragraph_background":p["diff_head_bg"],"weight":700}),
+    )
+    tt=buf.get_tag_table()
+    for name,props in styles:
+        tag=tt.lookup(name)
+        if tag:
+            for k,v in props.items():tag.set_property(k,v)
+        elif create:buf.create_tag(name,**props)
 
 def apply_diff(view,text):
     buf=view.get_buffer()
     refresh_diff_palette(buf,True)
-    if not buf.get_tag_table().lookup("header"):buf.create_tag("header",weight=700)
     buf.set_text("")
     for line in text.splitlines(keepends=True):
         tag="header" if line.startswith(("diff --git ","index ","--- ","+++ ","rename ","new file ","deleted file ")) else "hunk" if line.startswith("@@") else "added" if line.startswith("+") else "deleted" if line.startswith("-") else None
@@ -68,7 +78,9 @@ def expanded_preview(parent,title,content,is_diff=False):
     heading=label(title);heading.set_hexpand(True);heading.set_ellipsize(3);bar.append(heading)
     bar.append(action("edit-copy-symbolic","Copy preview",lambda *_:win.get_clipboard().set(content)))
     for setter in (bar.set_margin_top,bar.set_margin_start,bar.set_margin_end):setter(10)
-    wrap.append(bar);wrap.append(scrolled(view));win.set_child(wrap);win.present()
+    sc=scrolled(view);sc.add_css_class("wb-mono-frame")
+    for setter in (sc.set_margin_bottom,sc.set_margin_start,sc.set_margin_end):setter(10)
+    wrap.append(bar);wrap.append(sc);win.set_child(wrap);win.present()
 
 class FileNode(GObject.Object):
     def __init__(self,path,kind,name=None):
@@ -106,7 +118,7 @@ class FileExplorer(Gtk.Box):
         self.expand=action("view-fullscreen-symbolic","Open larger read-only preview",self.open_preview)
         preview_bar.append(self.copy_path);preview_bar.append(self.expand)
         lower.append(preview_bar)
-        self.view=text_view();lower.append(scrolled(self.view))
+        self.view=text_view();pv_scroll=scrolled(self.view);pv_scroll.add_css_class("wb-mono-frame");lower.append(pv_scroll)
         panes.set_end_child(lower)
         self.copy_path.set_sensitive(False);self.expand.set_sensitive(False)
         self.selection=None;self.tree=None
@@ -275,7 +287,7 @@ class GitInspector(Gtk.Box):
         self.copy=action("edit-copy-symbolic","Copy diff",lambda *_:self.owner.get_clipboard().set(self.preview))
         controls.append(self.copy);controls.append(self.expand);bottom.append(controls)
         self.file_label=label("Select a changed file",True);self.file_label.set_ellipsize(3)
-        bottom.append(self.file_label);self.view=text_view();bottom.append(scrolled(self.view))
+        bottom.append(self.file_label);self.view=text_view();git_sc=scrolled(self.view);git_sc.add_css_class("wb-mono-frame");bottom.append(git_sc)
         panes.set_end_child(bottom)
         self.expand.set_sensitive(False);self.copy.set_sensitive(False);self.mode.set_sensitive(False)
         self.update_actions()

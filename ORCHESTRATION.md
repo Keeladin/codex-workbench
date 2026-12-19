@@ -125,6 +125,10 @@ Apply these rules to workers, reviewers and the Director. Maintain one durable b
 4. On context exhaustion, hand over verified results, failed approaches, remaining checks and budget to a replacement. Preserve the original objective and history. Pause dependent work when its evidence is missing or disputed.
 5. On repeated failure without progress or exhaustion of a hard limit, stop scheduling affected work. Preserve partial artifacts, show the failed criterion, evidence, attempts and remaining options. Escalate only the decision that requires owner authority. No recursive retry resets the budget.
 
+## Phase 5.1 acceptance
+
+The owner accepted `8e0f4fd` on 19 December 2026. Independent review closed D45, D46 and D47 with no new findings or recorded blockers. All 25 assignments completed once under changing capacity and restart. The review passed 485 offline tests, 61 focused checks and 60 additional independent challenges per format. Transport and spending were simulated.
+
 ## Phase 5 workflow
 
 The owner can delegate a predefined workflow before autonomous planning is available. Queue more assignments than there are execution slots. Dispatch eligible tasks by dependencies, priority, capacity and isolated worktree. Route structured results directly between teams through the API.
