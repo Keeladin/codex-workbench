@@ -44,6 +44,9 @@ This is the original intake for each issue. Use `list` for the current dispositi
 | D42 | Phase 4.3 | Identifiers | Derived IDs could exceed the supported length | Low · exploratory |
 | D43 | Phase 4.3 | Usage | Desktop prompts lacked an explicit charge | High · hold |
 | D44 | Phase 4.3 | Worktree notifications | Unrelated changes in a later batch withheld valid launches | Medium · hold |
+| D45 | Phase 5.1 | Deadline | Final live checks could overrun the deadline before send | High · hold |
+| D46 | Phase 5.1 | Usage | Reduced ceiling withheld free work after earlier spending | Medium · hold |
+| D47 | Phase 5.1 | Task identity | Two initial assignments could share a task ID | Medium · exploratory |
 
 Independent review of `b15effa` closed D32–D34. Keep the [peer worktree and status comparisons](RECOVERY_GUARANTEES.md#phase-42-peer-worktrees-and-retired-decisions) separate from those original cases.
 
@@ -148,3 +151,7 @@ Use lower-case states. Either role may append a `note` without changing the stat
 ```
 
 The check lists open items. Exit 1 means an unresolved Critical or High finding or a failed mandatory acceptance case. Exit 2 means unavailable or invalid evidence. Exit 0 means no recorded blockers. The full release checklist and owner approval still apply. Carry sanitised conclusions, permanent cases and rule changes into the versioned [defect register](RECOVERY_GUARANTEES.md#defect-register) during development.
+
+## Phase 5.2 corrective checks
+
+D48 and D49 cover verified predecessors across resource amendments and readable inputs before tester admission. See [the continuation protocol](INTERNAL_API.md#continuing-a-verified-workflow-after-a-limit-amendment). Repeat the original amendment, pause, missing-object and size-boundary controls on all three formats. Confirm receipt identity, actual launches and lifetime charges. Independent verification remains pending.

@@ -263,12 +263,24 @@ class ExecutionLedger:
             raise Restricted("Incomplete authority change")
 
     def _send_gate(self, policy, action, epoch, deadline):
-        def guarded(callback, reserved):
+        def guarded(callback, reserved, *, before_send=None):
             if action.kind in ("stop", "checkpoint"):
                 return callback(reserved)
             with self._authority(policy.objective_id) as fd:
-                if os.pread(fd, 16, 0) != epoch or time.time_ns() >= deadline:
+                if os.pread(fd, 16, 0) != epoch:
                     raise Restricted("Owner authority changed before transport")
+                if before_send is not None:
+                    if time.time_ns() >= deadline:
+                        return False
+                    verdict = before_send(reserved)
+                    if verdict is not True:
+                        return verdict
+                    # The UI checks and Git monitor can outlast the original
+                    # reservation. False here proves transport was never called.
+                    if time.time_ns() >= deadline:
+                        return False
+                elif time.time_ns() >= deadline:
+                    raise Restricted("Objective expired before transport")
                 return callback(reserved)
         return guarded
 

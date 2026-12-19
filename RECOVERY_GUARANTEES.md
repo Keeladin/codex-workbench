@@ -68,6 +68,9 @@ The first observed version is evidence of a failure by that version. A regressio
 | D42 | Identifiers | Derived IDs could exceed the supported length | Exercise both sides of each prefix limit. |
 | D43 | Usage | Desktop prompts lacked an explicit charge | Compare metered, free, omitted and exhausted costs after reopening. |
 | D44 | Concurrent worktrees | A second unrelated event blocked a valid launch. | Classify all batches. Preserve vetoes for target changes, overflow and lost watches. |
+| D45 | Scheduled dispatch | Checks crossed the owner deadline before transport. | Cross expiry on the last live and refreshed Git checks. Require no send. |
+| D46 | Incremental costs | A lower ceiling excluded zero-cost work. | Preserve historical spending and compare both callers with direct admission. |
+| D47 | Schedule identity | Duplicate task IDs made assignment ownership ambiguous. | Reject duplicate task IDs before saving a queue. Preserve distinct tasks sharing a thread. |
 
 ## Supervision branch
 
@@ -235,6 +238,10 @@ Counts overlap. Retain the independent expectations and prior passing effects. S
 D20 stays with the packaging maintainer for the next documentation pass. Use the source archive for missing references. D21 stays with the Linux desktop maintainer for the next maintenance build. One optional self-test crashed during GTK icon lookup. Ten repeats and five normal starts passed. The cause is unknown. Retest ordinary startup and the mandatory GTK suite if it recurs. Escalate a failure in normal use or a required check.
 
 ## Verification matrix
+
+### Phase 5.1 scheduled assignments
+
+Review of `9f43fce` identified two required corrections and one exploratory defect. Run `test_assignment_queue` on Git, rebuilt source and Debian modules. Compare the reservation history with actual transport calls after expiry, including the second callback following Git refresh. Compare paid and free work under limits above, equal to and below historical charges. Confirm task uniqueness on submission and reload. Keep the 25-assignment workload, crash, contention and monitor controls.
 
 ### Phase 4.3 corrective checks
 
@@ -506,3 +513,7 @@ The original D32–D34 comparison passed independent review on `b15effa`. That r
 Test all three build formats. The [desktop launch tests](test_orchestration_agents.py) hold session creation and prompt launch at preflight and at the final UI callback. Repeat with a deeper prefix, simultaneous changes and a target commit at the extra callback. [Monitor tests](test_agents_worktrees.py) cover a peer update during Git validation, a new loose target ref at the same commit and a transient lock. The [API tests](test_orchestration_api.py) check the single reservation, the refresh limit, loss of monitoring and ambiguous transport.
 
 D36 affected the summary of a retired reply. The detailed history kept the original facts. The [ledger tests](test_ledger_idle.py) compare both callers before and after reopening. An old decision must retain its own last event after a fresh refusal. The underlying state remains `superseded` in all three retirement cases. Keep independent closure in the private register.
+
+## Phase 5.2 handover continuity
+
+After limit-only amendments the owner may retain verified predecessors by identity. A new schedule authorises only remaining work. Recovery reconstructs the original evidence and checks every candidate blob before tester admission. Exercise both caller directions and missing-object restoration with test_verified_workflow. See [continuation](INTERNAL_API.md#continuing-a-verified-workflow-after-a-limit-amendment).
