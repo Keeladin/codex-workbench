@@ -13,6 +13,9 @@
   <launchable type="desktop-id">za.co.jacomvp.CodexWorkbench.desktop</launchable>
   <url type="homepage">https://github.com/Keeladin/codex-workbench</url>
   <releases>
+    <release version="1.3.0" date="2026-12-19" type="stable">
+      <description><p>Resize the workspace and session lists, navigate the redesigned inspector and use verified handovers through the internal scheduling API.</p></description>
+    </release>
     <release version="1.2.0" date="2026-12-19" type="stable">
       <description><p>Chat and Agents share a persistent execution ledger. Replay recorded supervision events offline and preserve execution limits across restarts.</p></description>
     </release>

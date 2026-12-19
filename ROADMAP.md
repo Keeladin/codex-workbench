@@ -43,7 +43,9 @@ On 19 December 2026 the owner authorised Phase 5. Start from the accepted Linux 
 
 On 19 December 2026 the owner accepted **Phase 5.1** at `8e0f4fda452de236aaa782df6fc78194566bd2c5` and authorised **Phase 5.2** on `architecture/workflows`. The [scheduler acceptance record](ORCHESTRATION.md#phase-51-acceptance) covers independent verification. Demonstrate automatic implementation-to-test handover across restart before advancing to review automation.
 
-On 19 December 2026 the owner accepted **Phase 5.2** at `0ba58e7a3938f3b97c0a43c3d91f123f286e6646`. See the [workflow acceptance record](ORCHESTRATION.md#phase-52-acceptance). Address D50 Stop latency before automated correction routing. Phase 5.3, UI integration into main and distribution remain separate decisions.
+On 19 December 2026 the owner accepted **Phase 5.2** at `0ba58e7a3938f3b97c0a43c3d91f123f286e6646`. See the [workflow acceptance record](ORCHESTRATION.md#phase-52-acceptance). Address D50 Stop latency before automated correction routing. Phase 5.3 and distribution remain separate decisions.
+
+On 19 December 2026 the owner authorised local integration of the accepted workflow code and the Antigravity UI with the adjustable drawer at `d76ecdd`. Linux 1.3.0 is prepared for independent review. Linux 1.2.0 remains the accepted distribution reference until owner acceptance.
 
 ## Phase 5 engineering checkpoints
 

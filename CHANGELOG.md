@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0 — 2026-12-19
+
+- Resize Workspaces and Sessions independently of drawer width and retain the split on restart.
+- Navigate eight inspector sections from a vertical rail. The new graphite and amber interface includes light and dark palettes for conversations, diffs and the terminal.
+- Schedule work through the internal API with dependency, priority, deadline and budget checks.
+- Deliver verified Git snapshots to testing workers and preserve completed work across compatible limit amendments. Check input readability before reserving a tester.
+- Known limitation D50: checking many distinct blobs can delay Stop on the shared orchestration worker.
+
 ## 1.2.0 — 2026-12-19
 
 - Record supervision events on request and replay them offline to check decisions in Chat and Agents.

@@ -1,6 +1,8 @@
-# Codex Workbench · Phase 5.1 development
+# Codex Workbench · Linux 1.3.0
 
-This build integrates [event replay](EVENT_REPLAY.md) and the [accepted Phase 4 architecture](ORCHESTRATION.md#phase-43-acceptance). Chat and Agents share persistent execution records. Planned assignments and cycle controls are available through the internal API. The [assignment queue](INTERNAL_API.md#phase-51-assignment-queue) is available to trusted adapters. This branch retains the 1.2.0 version for engineering comparisons. Use the published v1.2.0 artifacts for installation.
+Drag the divider between Workspaces and Sessions to change their heights. Workbench remembers the split. The redesigned inspector uses a vertical icon rail, with pending requests highlighted. Settings offers light, dark and system themes.
+
+Trusted adapters can use the [persistent scheduler](INTERNAL_API.md#phase-51-assignment-queue) and [verified workflows](INTERNAL_API.md#phase-52-verified-workflow) to pass scoped implementation results to testing workers across restarts. The desktop does not automatically commission reviews or spend provider credits on startup.
 
 A native Ubuntu desktop client using Python 3, GTK4, Libadwaita, VTE and Codex app-server.
 
