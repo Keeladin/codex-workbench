@@ -1,6 +1,6 @@
 # Supervision event replay
 
-Configurable agent capacity · Linux reference v1.1.0 at `190521e`
+Configurable agent capacity · Linux reference v1.2.0 at `fbbf399`
 
 Use a short trace to answer a specific question. For example, did a delayed completion release the workspace, which execution could Stop target, and did a stale approval button cause a reply?
 

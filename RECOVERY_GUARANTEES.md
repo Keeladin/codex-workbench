@@ -203,7 +203,18 @@ The reviewer verified and closed D18 and D19 on `59f7e65`. All three suites abov
 
 ## Accepted Linux reference
 
-On 18 December 2026 the owner accepted [v1.1.0](https://github.com/Keeladin/codex-workbench/releases/tag/v1.1.0) for Ubuntu 26.04.1 LTS, GNOME Wayland and Codex CLI 0.178.0. Pin `190521efee898fe52fdac39049687a6f4ab19eff` for all reference comparisons. The merge into main preserves the roadmap, which changes the packaging inputs. Use the tagged archive for reproducible rebuilds.
+On 19 December 2026 the owner accepted Linux v1.2.0 at `fbbf399297c8d1d84b509d79559a8e077b7e71de` on Ubuntu 26.04.1 LTS with GNOME Wayland and Codex CLI 0.178.0. Pin this exact revision for rebuilds. Later documentation changes affect package hashes.
+
+Independent review passed 67 of 68 checks. The upgrade from v1.1.0 matched all 74 package files and passed dependency checks. The owner confirmed ordinary GNOME launch, dock and application icons, account access, workspaces, saved conversations and normal Chat and Agent operation. This completed installation lifecycle check 67 and brought the total to 68 of 68. No blockers were recorded. D20 and D21 remain deferred.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `codex-workbench_1.2.0_all.deb` | `fe2b9830803230bf97478264ba88b39a3a609b7694d37fec8f8aa467e32aaad2` |
+| `codex-workbench-1.2.0.tar.gz` | `a0a6ccf09a2c7972d3955b357af0adc88390ca61825efc219571f70fe296d73b` |
+
+### Previous Linux reference · v1.1.0
+
+On 18 December 2026 the owner accepted [v1.1.0](https://github.com/Keeladin/codex-workbench/releases/tag/v1.1.0) for Ubuntu 26.04.1 LTS, GNOME Wayland and Codex CLI 0.178.0. Pin `190521efee898fe52fdac39049687a6f4ab19eff` for v1.1.0 comparisons. The merge into main preserves the roadmap, which changes the packaging inputs. Use the tagged archive for reproducible rebuilds.
 
 | Acceptance evidence | Verified result |
 | --- | --- |

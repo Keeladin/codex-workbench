@@ -1,6 +1,6 @@
 # Phase 4.1 · Objective contracts and execution records
 
-The owner accepted [Phase 4.3](ORCHESTRATION.md#phase-43-acceptance) at `97bbea7` following Phase 3 at `e9816ae`. Linux v1.1.0 remains the release reference. The owner accepted the Phase 4.1 ledger at `1e32bc0`. [Phase 4.2](INTERNAL_API.md) connects both desktop callers through an asynchronous worker. The interface remains local to the application. See the [project library](ORCHESTRATION.md) for the acceptance record and contract template.
+The owner accepted [Phase 4.3](ORCHESTRATION.md#phase-43-acceptance) at `97bbea7` following Phase 3 at `e9816ae`. Linux v1.2.0 is the release reference. The owner accepted the Phase 4.1 ledger at `1e32bc0`. [Phase 4.2](INTERNAL_API.md) connects both desktop callers through an asynchronous worker. The interface remains local to the application. See the [project library](ORCHESTRATION.md) for the acceptance record and contract template.
 
 ## Trust boundary
 

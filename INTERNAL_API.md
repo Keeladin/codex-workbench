@@ -1,6 +1,6 @@
 # Phase 4.2 · Internal Orchestration API
 
-The owner accepted the [Phase 4.1 ledger](EXECUTION_LEDGER.md) at `1e32bc0` and the [Phase 4.2 API](ORCHESTRATION.md#phase-42-acceptance) at `9e36174`. Linux v1.1.0 remains the distribution reference.
+The owner accepted the [Phase 4.1 ledger](EXECUTION_LEDGER.md) at `1e32bc0` and the [Phase 4.2 API](ORCHESTRATION.md#phase-42-acceptance) at `9e36174`. Linux v1.2.0 is the distribution reference.
 
 ## Calling version 1
 
