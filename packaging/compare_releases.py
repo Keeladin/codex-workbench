@@ -322,7 +322,9 @@ def chronology(retry):
     view = Gtk.TextView()
     window = Mock(transcript=view, buffer=view.get_buffer(), history=HistoryPager(),
                   history_items={}, history_boundary=None, stream_segments={})
-    window.buffer.create_tag("speaker")
+    window.provider_id = "codex"
+    for tag in ("speaker", "speaker_user", "speaker_agent", "msg_user_body", "msg_divider"):
+        window.buffer.create_tag(tag)
     window.draft_key.return_value = context
     window.following_transcript.return_value = True
     for name in ("render_history", "prepare_history", "insert_message", "replace_history_item"):

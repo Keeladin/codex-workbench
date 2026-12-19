@@ -68,11 +68,13 @@ from preferences_model import PreferencesStore, defaults as preference_defaults,
 from qol_ui import accessible, name_controls, icon_button, ConversationFind, ActionPalette
 from settings_ui import SettingsWindow, shortcut_label
 from diagnostics_model import token_usage
+from ui_theme import build_css, provider_meta, palette as theme_palette, DEFAULT_PROVIDER
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, verified_resume_policy, FilePreviews)
 
-DEFAULT_SIDE_WIDTHS = {"workspaces":300,"inspector":400}
-MIN_SIDE_WIDTHS = {"workspaces":245,"inspector":300}
+DEFAULT_WORKSPACE_HEIGHT = 264
+DEFAULT_SIDE_WIDTHS = {"workspaces":276,"inspector":420}
+MIN_SIDE_WIDTHS = {"workspaces":232,"inspector":340}
 MAX_SIDE_WIDTHS = {"workspaces":720,"inspector":850}
 MIN_CHAT_WIDTH = 360
 DEFAULT_TERMINAL_HEIGHT = 225
@@ -86,45 +88,17 @@ PREFERENCES_STATE = DATA / "preferences.json"
 WORKFLOW_STATE = DATA / "workflow"
 AGENT_STATE = DATA / "agents"
 DOCS = "https://learn.chatgpt.com/docs/developer-commands?surface=cli"
-CSS = b"""
-window { background: @window_bg_color; }
-.sidebar { background: @sidebar_bg_color; }
-.inspector { background: @sidebar_bg_color; }
-.inspector-tabs > button { min-width: 0; padding: 6px 5px; }
-.agent-pool-tools > button { min-width: 0; padding: 4px; }
-.github-auth { min-height: 0; padding: 3px 5px; font-size: 11px; }
-.github-auth-ok { color: @success_color; }
-.github-auth-warning { color: @warning_color; }
-.section-label { font-weight: 700; font-size: 11px; letter-spacing: 1px; opacity: .72; }
-.heading { font-size: 19px; font-weight: 650; }
-.statusbar { padding: 6px 12px; background: @headerbar_bg_color; }
-.composer { padding: 12px; border-radius: 12px; background: @card_bg_color; }
-.message-composer { padding: 8px; border-radius: 14px; background: @card_bg_color; border: 1px solid alpha(@window_fg_color, 0.12); }
-textview.prompt-input, textview.prompt-input text { background-color: transparent; }
-.composer-toolbar { margin-top: 2px; }
-.attachment-chip { background: alpha(@window_fg_color, 0.07); border-radius: 8px; padding: 2px 5px; }
-.attachment-chip button { min-width: 0; min-height: 0; padding: 3px; }
-.composer-toolbar .permission-write { color: @warning_color; font-weight: 600; }
-.turn-settings { padding: 14px; }
-
-.command { font-family: monospace; font-size: 12px; font-weight: 600; }
-.transcript { padding: 12px; }
-.terminal-drawer { background: @sidebar_bg_color; padding: 4px 10px 6px; }
-.terminal-grip { min-height: 10px; border-radius: 4px; }
-.terminal-grip:hover, .terminal-grip:focus-visible { background: alpha(@window_fg_color, 0.09); }
-.terminal-grip-bar { background: alpha(@window_fg_color, 0.35); border-radius: 2px; }
-.side-grip { min-width: 9px; border-radius: 4px; }
-.side-grip:hover, .side-grip:focus-visible { background: alpha(@window_fg_color, 0.10); }
-.side-grip-bar { background: alpha(@window_fg_color, 0.26); border-radius: 2px; }
-.session-tools button { min-width: 0; padding: 4px; }
-.brand { color: @accent_color; font-weight: 700; }
-.agent-subtabs > button { padding: 4px 8px; min-width: 0; }
-.agent-ok { color: @success_color; }
-.agent-error { color: @error_color; }
-.agent-warning { color: @warning_color; }
-.agent-running { color: @accent_color; }
-.agent-muted { opacity: .65; }
-"""
+INSPECTOR_SECTIONS = (
+    ("files",        "FILES",        "folder-symbolic",             "Workspace files"),
+    ("git",          "GIT",          "document-edit-symbolic",      "Git changes & history"),
+    ("activity",     "ACTIVITY",     "view-list-symbolic",          "Turn activity, plan & patches"),
+    ("approvals",    "REQUESTS",     "security-high-symbolic",      "Approvals & questions"),
+    ("agents",       "AGENTS",       "system-users-symbolic",       "Parallel agents"),
+    ("workflow",     "WORKFLOW",     "view-list-bullet-symbolic",   "Tasks, reviews & handovers"),
+    ("integrations", "INTEGRATIONS", "application-x-addon-symbolic","MCP servers & skills"),
+    ("reference",    "REFERENCE",    "help-browser-symbolic",       "CLI command reference"),
+)
+CSS = build_css(True)
 def label(text="", css=None, wrap=False):
     w = Gtk.Label(label=text, xalign=0)
     w.set_wrap(wrap)
@@ -171,6 +145,9 @@ class Workbench(Adw.ApplicationWindow):
         except Exception:
             self.preferences=preference_defaults()
             self.preferences_error="Preferences could not be read. Existing file preserved; restore defaults explicitly."
+        self.provider_id=DEFAULT_PROVIDER
+        self.theme_provider=None
+        self.rail_buttons={}
         self.settings_window=None;self.last_transport_health=None;self.foreground_usage=None
         self.palette=None;self.a11y_css=None;self.motion_override=False;self.a11y_signature=None
         self.apply_theme()
@@ -311,29 +288,64 @@ class Workbench(Adw.ApplicationWindow):
         if hasattr(self,"workflow"):self.workflow.context_changed()
 
     def build(self):
+        prov = provider_meta(self.provider_id)
         root = box(spacing=0)
         self.set_content(root)
         self.side_widths=dict(DEFAULT_SIDE_WIDTHS);self.side_effective=dict(DEFAULT_SIDE_WIDTHS)
         self.side_grips={};self.side_drag_origin=None
+
+        # ── Minimal Instrument Header Bar ──────────────────────────────────
         head = Adw.HeaderBar()
-        title = Adw.WindowTitle(title="Codex Workbench", subtitle="Local engineering workspace · "+VERSION)
-        head.set_title_widget(title)
+        head.add_css_class("workbench-header")
+        head.set_show_title(False)
         self.left_toggle=Gtk.ToggleButton(icon_name="sidebar-show-symbolic")
         self.left_toggle.set_tooltip_text("Toggle workspace drawer (Ctrl+B)")
         head.pack_start(self.left_toggle)
-        head.pack_start(button("Getting Started", self.open_wizard, "Choose workspace, install, sign in and connect"))
+
+        brand_row=box(Gtk.Orientation.HORIZONTAL,spacing=6)
+        brand_row.set_margin_start(4)
+        brand_icon=Gtk.Image.new_from_icon_name(ICON_NAME)
+        brand_icon.set_pixel_size(22)
+        brand_row.append(brand_icon)
+        self.header_workspace=label("Select workspace","wb-brand-name")
+        self.header_workspace.set_ellipsize(3)
+        brand_row.append(self.header_workspace)
+        self.header_sep=label("/","wb-breadcrumb-sep")
+        self.header_sep.set_visible(False)
+        brand_row.append(self.header_sep)
+        self.header_provider=label(f"{prov.short} · {prov.id}","wb-conn-pill")
+        self.header_provider.set_tooltip_text("Active agent provider")
+        brand_row.append(self.header_provider)
+        head.pack_start(brand_row)
+
+        self.setup_btn=button("Setup", self.open_wizard, "Choose workspace, install, sign in and connect")
+        self.setup_btn.add_css_class("flat")
+        head.pack_start(self.setup_btn)
+
+        self.right_toggle=Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic")
+        self.right_toggle.set_tooltip_text("Toggle inspector drawer (Ctrl+Shift+B)")
+        head.pack_end(self.right_toggle)
+        self.preferences_btn=button("",lambda *_:self.open_preferences(),"Open Settings (Ctrl+,)","preferences-system-symbolic")
+        self.preferences_btn.add_css_class("flat");head.pack_end(self.preferences_btn)
         self.notifications_btn=Gtk.ToggleButton(icon_name="preferences-system-notifications-symbolic",active=True)
         self.notifications_btn.add_css_class("flat")
         self.notifications_btn.set_tooltip_text("Desktop notifications enabled")
         head.pack_end(self.notifications_btn)
-        self.preferences_btn=button("",lambda *_:self.open_preferences(),"Open Settings (Ctrl+,)","preferences-system-symbolic")
-        self.preferences_btn.add_css_class("flat");head.pack_end(self.preferences_btn)
-        self.palette_btn=icon_button("system-search-symbolic","Quick actions (Ctrl+Shift+P)",lambda *_:self.open_palette());head.pack_end(self.palette_btn)
-        head.pack_end(button("", self.open_docs, "Official Codex commands", "help-browser-symbolic"))
-        self.right_toggle=Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic")
-        self.right_toggle.set_tooltip_text("Toggle inspector drawer (Ctrl+Shift+B)")
-        head.pack_end(self.right_toggle)
+        head.pack_end(button("", self.open_docs, prov.help_tooltip, "help-browser-symbolic"))
+        self.palette_btn=Gtk.Button()
+        self.palette_btn.add_css_class("wb-kbd-btn")
+        self.palette_btn.set_tooltip_text("Quick actions (Ctrl+Shift+P)")
+        pal_row=box(Gtk.Orientation.HORIZONTAL,spacing=6)
+        pal_row.append(Gtk.Image.new_from_icon_name("system-search-symbolic"))
+        pal_row.append(label("Actions"))
+        pal_row.append(label("Ctrl+Shift+P","wb-kbd-hint"))
+        self.palette_btn.set_child(pal_row)
+        self.palette_btn.connect("clicked",lambda *_:self.open_palette())
+        accessible(self.palette_btn,"Quick actions (Ctrl+Shift+P)")
+        head.pack_end(self.palette_btn)
         root.append(head)
+
+        # ── Left Drawer: Workspaces + Sessions ─────────────────────────────
         self.left_drawer=Adw.OverlaySplitView()
         self.left_drawer.set_vexpand(True)
         self.left_drawer.set_sidebar_width_unit(Adw.LengthUnit.PX)
@@ -342,38 +354,63 @@ class Workbench(Adw.ApplicationWindow):
         self.left_drawer.set_sidebar_width_fraction(1.0)
         self.left_drawer.set_collapsed(False)
         root.append(self.left_drawer)
-        side=box(margin=10);side.add_css_class("sidebar");side.set_hexpand(True)
-        left_shell=box(Gtk.Orientation.HORIZONTAL,spacing=0);left_shell.add_css_class("sidebar")
+
+        side=box(spacing=0);side.add_css_class("sidebar");side.set_hexpand(True)
+        left_shell=box(Gtk.Orientation.HORIZONTAL,spacing=0);left_shell.add_css_class("sidebar");left_shell.add_css_class("wb-pane-left")
         left_shell.append(side);left_shell.append(self.make_side_grip("workspaces"))
         self.left_drawer.set_sidebar(left_shell)
-        row = box(Gtk.Orientation.HORIZONTAL)
-        heading=label("WORKSPACES","section-label"); heading.set_hexpand(True); row.append(heading)
-        row.append(button("",self.add_project,"Open an additional project","folder-open-symbolic"))
-        side.append(row)
+
+        ws_section=box(spacing=5);ws_section.add_css_class("wb-side-section")
+        row = box(Gtk.Orientation.HORIZONTAL,spacing=4)
+        heading=label("WORKSPACES","section-label"); heading.set_hexpand(True); heading.set_margin_start(4); row.append(heading)
+        open_ws=button("",self.add_project,"Open an additional project","folder-open-symbolic")
+        open_ws.add_css_class("flat"); row.append(open_ws)
+        ws_section.append(row)
         self.project_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self.project_list.add_css_class("navigation-sidebar")
         self.project_list.connect("row-selected",self.select_project)
-        side.append(scroll(self.project_list))
-        row = box(Gtk.Orientation.HORIZONTAL,spacing=3)
+        ws_scroll=scroll(self.project_list)
+        ws_scroll.set_min_content_height(88)
+        ws_section.append(ws_scroll)
+        split=self.workspace_split=Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        split.add_css_class("wb-workspace-split")
+        split.set_wide_handle(True)
+        split.set_vexpand(True)
+        split.set_start_child(ws_section)
+        split.set_resize_start_child(False)
+        split.set_shrink_start_child(False)
+        accessible(split,"Workspaces and Sessions divider","Drag up or down to resize both lists")
+        side.append(split)
+
+        sess_section=box(spacing=5,margin=8)
+        sess_section.set_vexpand(True)
+        row = box(Gtk.Orientation.HORIZONTAL,spacing=2)
         row.add_css_class("session-tools")
-        h=label("SESSIONS","section-label");h.set_hexpand(True);row.append(h)
+        h=label("SESSIONS","section-label");h.set_hexpand(True);h.set_margin_start(4);row.append(h)
         self.new_btn=button("",self.new_session,"New session","list-add-symbolic")
         self.new_btn.add_css_class("flat");row.append(self.new_btn)
         refresh=button("",self.refresh_sessions,"Refresh sessions","view-refresh-symbolic")
         refresh.add_css_class("flat");row.append(refresh)
         self.archived_toggle=Gtk.ToggleButton(label="Archived",tooltip_text="Switch between active and archived sessions")
         self.archived_toggle.add_css_class("flat");self.archived_toggle.connect("toggled",lambda *_:self.refresh_sessions());row.append(self.archived_toggle)
-        side.append(row)
-        self.session_search=Gtk.SearchEntry(placeholder_text="Search sessions")
+        sess_section.append(row)
+        self.session_search=Gtk.SearchEntry(placeholder_text="Filter sessions…")
         self.session_search.connect("search-changed",lambda *_:self.refresh_sessions())
-        side.append(self.session_search)
+        sess_section.append(self.session_search)
         self.session_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self.session_list.add_css_class("navigation-sidebar")
         self.session_list.connect("row-activated", self.resume_session)
         self.session_list.connect("row-selected",lambda *_:self.update_session_actions())
-        side.append(scroll(self.session_list))
+        session_scroll=scroll(self.session_list)
+        session_scroll.set_min_content_height(72)
+        sess_section.append(session_scroll)
+        split.set_end_child(sess_section)
+        split.set_resize_end_child(True)
+        split.set_shrink_end_child(False)
+
         session_tools=box(Gtk.Orientation.HORIZONTAL,spacing=3)
         session_tools.add_css_class("session-tools")
+        session_tools.add_css_class("wb-side-footer")
         self.session_menu=Gtk.MenuButton(label="Actions",tooltip_text="Actions for the selected session")
         self.session_menu.add_css_class("flat")
         popover,self.session_menu_rename,self.session_menu_archive,self.session_menu_delete=self.make_session_menu()
@@ -385,8 +422,10 @@ class Workbench(Adw.ApplicationWindow):
         self.unsent_popover=Gtk.Popover()
         self.unsent_popover.connect("notify::visible",lambda pop,*_:self.populate_unsent_drafts() if pop.get_visible() else None)
         self.unsent_menu.set_popover(self.unsent_popover);session_tools.append(self.unsent_menu)
-        self.session_hint=label("","dim-label");self.session_hint.set_hexpand(True);self.session_hint.set_ellipsize(3)
+        self.session_hint=label("","dim-label");self.session_hint.set_hexpand(True);self.session_hint.set_halign(Gtk.Align.END);self.session_hint.set_ellipsize(3)
         session_tools.append(self.session_hint);side.append(session_tools)
+
+        # ── Right Drawer Container ─────────────────────────────────────────
         self.right_drawer=Adw.OverlaySplitView()
         self.right_drawer.set_sidebar_position(Gtk.PackType.END)
         self.right_drawer.set_sidebar_width_unit(Adw.LengthUnit.PX)
@@ -395,29 +434,51 @@ class Workbench(Adw.ApplicationWindow):
         self.right_drawer.set_sidebar_width_fraction(1.0)
         self.right_drawer.set_collapsed(False)
         self.left_drawer.set_content(self.right_drawer)
-        center=box(margin=16);center.set_hexpand(True)
+
+        # ── Center Workbench Column ────────────────────────────────────────
+        center=box(spacing=0);center.add_css_class("wb-center");center.set_hexpand(True)
         self.right_drawer.set_content(center)
-        project_header=box(Gtk.Orientation.HORIZONTAL,spacing=3)
-        self.project_title=label("Workspace","heading");self.project_title.set_hexpand(True);self.project_title.set_ellipsize(3);project_header.append(self.project_title)
+
+        project_header=box(Gtk.Orientation.HORIZONTAL,spacing=8)
+        project_header.add_css_class("wb-session-header")
+        title_stack=box(Gtk.Orientation.HORIZONTAL,spacing=8);title_stack.set_hexpand(True)
+        self.project_title=label("Workspace","heading");self.project_title.set_ellipsize(3)
+        title_stack.append(self.project_title)
+        self.session_state_pill=label("IDLE","wb-state-pill")
+        self.session_state_pill.set_valign(Gtk.Align.CENTER)
+        title_stack.append(self.session_state_pill)
+        self.project_path=label(str(HOME),"dim-label")
+        self.project_path.set_ellipsize(3)
+        self.project_path.set_hexpand(True)
+        self.project_path.set_halign(Gtk.Align.START)
+        self.project_path.set_valign(Gtk.Align.CENTER)
+        title_stack.append(self.project_path)
+        project_header.append(title_stack)
         self.find_btn=icon_button("edit-find-symbolic","Find in conversation (Ctrl+Shift+F)",lambda *_:self.find_conversation());project_header.append(self.find_btn)
         self.follow_btn=Gtk.ToggleButton(icon_name="media-playback-pause-symbolic",active=self.preferences["follow_responses"])
         self.follow_btn.add_css_class("flat");project_header.append(self.follow_btn)
         self.follow_btn.connect("toggled",self.follow_changed)
         self.latest_btn=icon_button("go-bottom-symbolic","Jump to latest message (Ctrl+Shift+J)",lambda *_:self.jump_latest());project_header.append(self.latest_btn)
         center.append(project_header)
-        self.project_path=label(str(HOME),"dim-label",True);center.append(self.project_path)
+
         self.transcript=Gtk.TextView(editable=False,cursor_visible=True,wrap_mode=Gtk.WrapMode.WORD_CHAR)
         accessible(self.transcript,"Conversation transcript","Read-only loaded messages. Use keyboard selection and copy, or find text.")
         self.transcript.add_css_class("transcript")
         find_keys=Gtk.EventControllerKey.new();find_keys.connect("key-pressed",self.find_key);self.transcript.add_controller(find_keys)
-        self.transcript.set_top_margin(10);self.transcript.set_bottom_margin(10)
-        self.transcript.set_left_margin(14);self.transcript.set_right_margin(14)
+        self.transcript.set_top_margin(14);self.transcript.set_bottom_margin(14)
+        self.transcript.set_left_margin(20);self.transcript.set_right_margin(20)
         self.buffer=self.transcript.get_buffer()
         self.transcript_end_mark=self.buffer.create_mark("workbench-end",self.buffer.get_end_iter(),False)
-        self.buffer.create_tag("speaker",weight=700)
-        self.buffer.create_tag("dim",foreground="#8b98a8")
+        self.buffer.create_tag("speaker",weight=700,pixels_above_lines=6,pixels_below_lines=2)
+        self.buffer.create_tag("speaker_user",weight=700,pixels_above_lines=10,pixels_below_lines=2,left_margin=10)
+        self.buffer.create_tag("speaker_agent",weight=700,pixels_above_lines=10,pixels_below_lines=2)
+        self.buffer.create_tag("msg_user_body",left_margin=10,right_margin=10,pixels_below_lines=2)
+        self.buffer.create_tag("dim")
+        self.buffer.create_tag("msg_divider",scale=0.65,pixels_above_lines=6,pixels_below_lines=4)
         configure_markdown(self.buffer)
+
         self.history_bar=box(Gtk.Orientation.HORIZONTAL,spacing=6)
+        self.history_bar.add_css_class("wb-history-bar")
         self.history_button=button("Load older messages",self.load_history,"Load the preceding page of saved conversation turns")
         self.history_button.add_css_class("flat")
         self.history_bar.append(self.history_button)
@@ -428,11 +489,16 @@ class Workbench(Adw.ApplicationWindow):
         self.history_hint=label("","dim-label");self.history_hint.set_hexpand(True);self.history_hint.set_ellipsize(3)
         self.history_bar.append(self.history_hint);center.append(self.history_bar)
         self.history_bar.set_visible(False)
-        self.find=ConversationFind(self);center.append(self.find)
-        self.transcript_scroll=scroll(self.transcript);center.append(self.transcript_scroll)
-        self.composer=box(margin=6,spacing=4);self.composer.add_css_class("message-composer")
+        self.find=ConversationFind(self);self.find.add_css_class("wb-find-bar");center.append(self.find)
+        self.transcript_scroll=scroll(self.transcript)
+        transcript_well=box(spacing=0);transcript_well.add_css_class("wb-transcript-well");transcript_well.set_vexpand(True)
+        transcript_well.append(self.transcript_scroll)
+        center.append(transcript_well)
+
+        # ── Docked Workbench Composer ──────────────────────────────────────
+        composer_dock=box(spacing=0);composer_dock.add_css_class("wb-composer-dock")
+        self.composer=box(spacing=4);self.composer.add_css_class("message-composer")
         composer=self.composer
-        # Compact, growing input: the message takes priority over controls.
         self.prompt=Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR,accepts_tab=False)
         accessible(self.prompt,"Message composer","Enter adds a line; Ctrl+Enter sends or steers when available. Tab moves focus out.")
         self.prompt.add_css_class("prompt-input")
@@ -440,13 +506,13 @@ class Workbench(Adw.ApplicationWindow):
         self.prompt.set_left_margin(8);self.prompt.set_right_margin(8)
         prompt_scroll=Gtk.ScrolledWindow()
         prompt_scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC)
-        prompt_scroll.set_min_content_height(60)
+        prompt_scroll.set_min_content_height(56)
         prompt_scroll.set_max_content_height(165)
         prompt_scroll.set_propagate_natural_height(True)
         prompt_scroll.set_child(self.prompt)
         prompt_overlay=Gtk.Overlay()
         prompt_overlay.set_child(prompt_scroll)
-        self.prompt_placeholder=label("Ask Codex…","dim-label")
+        self.prompt_placeholder=label(prov.placeholder,"dim-label")
         self.prompt_placeholder.set_halign(Gtk.Align.START)
         self.prompt_placeholder.set_valign(Gtk.Align.START)
         self.prompt_placeholder.set_margin_start(8)
@@ -459,23 +525,22 @@ class Workbench(Adw.ApplicationWindow):
             drop=Gtk.DropTarget.new(Gdk.FileList.__gtype__,Gdk.DragAction.COPY)
             drop.connect("drop",self.drop_attachments);composer.add_controller(drop)
 
-        # One understated button opens all four turn settings.
         ctr=box(Gtk.Orientation.HORIZONTAL,spacing=6);ctr.add_css_class("composer-toolbar")
         self.settings_btn=Gtk.MenuButton(label="Session default",has_frame=False)
         self.settings_btn.set_direction(Gtk.ArrowType.UP)
         self.settings_btn.set_always_show_arrow(True)
         self.settings_btn.set_tooltip_text("Turn settings: model, reasoning, sandbox and approvals")
-        self.settings_btn.add_css_class("flat")
+        self.settings_btn.add_css_class("wb-model-trigger")
         self.settings_popover=Gtk.Popover()
         self.settings_popover.set_position(Gtk.PositionType.TOP)
         settings=box(spacing=10);settings.add_css_class("turn-settings")
-        settings.set_size_request(290,-1)
-        settings.append(label("Turn settings","heading"))
+        settings.set_size_request(300,-1)
+        settings.append(label("TURN SETTINGS","section-label"))
         grid=Gtk.Grid(column_spacing=12,row_spacing=10)
         settings.append(grid)
         self.model_dropdown=Gtk.DropDown.new_from_strings(["Session default"])
         self.model_dropdown.set_hexpand(True)
-        self.model_dropdown.set_tooltip_text("Model used for the next turn; populated from your authenticated Codex account")
+        self.model_dropdown.set_tooltip_text("Model used for the next turn; populated from your authenticated account")
         self.effort_dropdown=Gtk.DropDown.new_from_strings(["Default"])
         self.effort_dropdown.set_hexpand(True)
         self.effort_dropdown.set_tooltip_text("Choose reasoning depth supported by the selected model")
@@ -493,20 +558,25 @@ class Workbench(Adw.ApplicationWindow):
         self.settings_popover.set_child(settings)
         self.settings_btn.set_popover(self.settings_popover)
         ctr.append(self.settings_btn)
-        # Keep the actual permission posture visible even when settings are closed.
-        self.mode=label("Read-only · Never ask","dim-label")
-        self.mode.set_hexpand(True)
+
+        # Crisp instrumented permission posture pill
+        self.mode=label("Read-only · Never ask","wb-perm-pill")
         self.mode.set_ellipsize(3)
+        self.mode.set_valign(Gtk.Align.CENTER)
         ctr.append(self.mode)
+        ctr_spacer=Gtk.Box();ctr_spacer.set_hexpand(True);ctr.append(ctr_spacer)
+
         self.attach_btn=button("",self.choose_attachments,"Attach local images or file references","mail-attachment-symbolic")
         self.attach_btn.add_css_class("flat");ctr.append(self.attach_btn)
-        self.stop_btn=button("",self.stop_turn,"Stop the current turn","media-playback-stop-symbolic")
-        self.stop_btn.add_css_class("flat");ctr.append(self.stop_btn)
-        self.send_btn=button("",self.send_prompt,"Send message (Ctrl+Enter)","go-up-symbolic")
-        self.send_btn.add_css_class("suggested-action")
-        self.send_btn.add_css_class("circular");self.steer_mode=False
+        self.stop_btn=button("Stop",self.stop_turn,"Stop the current turn")
+        self.stop_btn.add_css_class("wb-stop-btn");ctr.append(self.stop_btn)
+        self.send_btn=button("Send",self.send_prompt,"Send message (Ctrl+Enter)")
+        self.send_btn.add_css_class("wb-send-btn");self.steer_mode=False
         ctr.append(self.send_btn)
-        composer.append(ctr);center.append(composer)
+        composer.append(ctr)
+        composer_dock.append(composer)
+        center.append(composer_dock)
+
         self.model_dropdown.connect("notify::selected",self.model_changed)
         self.effort_dropdown.connect("notify::selected",self.effort_changed)
         self.sandbox_dropdown.connect("notify::selected",self.permissions_changed)
@@ -515,13 +585,19 @@ class Workbench(Adw.ApplicationWindow):
         keys=Gtk.EventControllerKey.new()
         keys.connect("key-pressed",self.prompt_key)
         self.prompt.add_controller(keys)
-        inspect=box(margin=12);inspect.add_css_class("inspector");inspect.set_hexpand(True)
-        right_shell=box(Gtk.Orientation.HORIZONTAL,spacing=0);right_shell.add_css_class("inspector")
-        right_shell.append(self.make_side_grip("inspector"));right_shell.append(inspect)
-        self.right_drawer.set_sidebar(right_shell)
-        self.tabs=Gtk.Stack();self.tabs.set_vexpand(True)
-        switch=Gtk.StackSwitcher(stack=self.tabs);switch.add_css_class("inspector-tabs");switch.set_halign(Gtk.Align.CENTER);inspect.append(switch)
+
+        # ── Right Inspector + Vertical Icon Rail ───────────────────────────
+        inspect=box(spacing=0);inspect.add_css_class("inspector");inspect.set_hexpand(True)
+        insp_head=box(Gtk.Orientation.HORIZONTAL,spacing=6);insp_head.add_css_class("wb-insp-header")
+        self.inspector_title=label("REFERENCE","wb-insp-title");self.inspector_title.set_hexpand(True);self.inspector_title.set_valign(Gtk.Align.CENTER)
+        insp_head.append(self.inspector_title)
+        self.inspector_meta=label("","wb-sb-meta");self.inspector_meta.set_valign(Gtk.Align.CENTER)
+        insp_head.append(self.inspector_meta)
+        inspect.append(insp_head)
+
+        self.tabs=Gtk.Stack();self.tabs.set_vexpand(True);self.tabs.add_css_class("wb-insp-body")
         inspect.append(self.tabs)
+
         ref=box()
         self.ref_search=Gtk.SearchEntry(placeholder_text="Search commands, flags and slash actions")
         self.ref_search.connect("search-changed",lambda *_:self.refresh_reference())
@@ -529,6 +605,7 @@ class Workbench(Adw.ApplicationWindow):
         bar=box(Gtk.Orientation.HORIZONTAL)
         self.ref_status=label("Starter reference","dim-label",True);self.ref_status.set_hexpand(True);bar.append(self.ref_status)
         self.ref_scan_btn=button("",self.scan_reference,"Discover commands from installed CLI help","view-refresh-symbolic")
+        self.ref_scan_btn.add_css_class("flat")
         bar.append(self.ref_scan_btn);ref.append(bar)
         self.ref_list=Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.ref_list.add_css_class("boxed-list")
@@ -561,7 +638,27 @@ class Workbench(Adw.ApplicationWindow):
         self.agents=AgentPool(self,AGENT_STATE)
         self.agent_page=self.tabs.add_titled(self.agents,"agents","Agents")
         self.agent_page.set_icon_name("system-users-symbolic")
+
+        # Vertical Activity Rail (replaces cramped 8-tab StackSwitcher)
+        rail=box(Gtk.Orientation.VERTICAL,spacing=2);rail.add_css_class("wb-icon-rail")
+        self.rail_buttons={}
+        self._syncing_rail=False
+        for name,heading_text,icon_name,tip in INSPECTOR_SECTIONS:
+            rb=Gtk.ToggleButton(icon_name=icon_name,tooltip_text=tip)
+            rb.add_css_class("wb-rail-btn")
+            rb.set_halign(Gtk.Align.CENTER)
+            accessible(rb,heading_text.title(),tip)
+            rb.connect("toggled",self._rail_toggled,name)
+            rail.append(rb)
+            self.rail_buttons[name]=rb
+        right_shell=box(Gtk.Orientation.HORIZONTAL,spacing=0);right_shell.add_css_class("inspector");right_shell.add_css_class("wb-pane-right")
+        right_shell.append(self.make_side_grip("inspector"));right_shell.append(inspect);right_shell.append(rail)
+        self.right_drawer.set_sidebar(right_shell)
+
         self.tabs.set_visible_child_name("reference")
+        self._sync_rail("reference")
+
+        # ── Terminal Drawer ────────────────────────────────────────────────
         self.terminal_height=DEFAULT_TERMINAL_HEIGHT;self.terminal_drag_origin=None
         self.terminal_panel=TerminalPanel(self)
         self.terminal_drawer=Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP,transition_duration=180)
@@ -569,16 +666,18 @@ class Workbench(Adw.ApplicationWindow):
         self.terminal_drawer.set_vexpand(False);self.terminal_drawer.set_visible(False)
         self.terminal_drawer.connect("notify::child-revealed",self.terminal_reveal_finished)
         root.append(self.terminal_drawer)
-        # Track drag coordinates on the stable root rather than the moving grip.
+
         drag=Gtk.GestureDrag();drag.set_button(1)
         drag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         drag.connect("drag-begin",self.drawer_drag_begin,root)
         drag.connect("drag-update",self.drawer_drag_update)
         drag.connect("drag-end",self.drawer_drag_end)
         root.add_controller(drag)
-        self.tabs.connect("notify::visible-child-name",lambda *_:(self.poll_git_once(),self.integrations.on_visible()))
+        self.tabs.connect("notify::visible-child-name",lambda *_:self._inspector_tab_changed())
         self.configure_drawers()
         self.connect("realize",self.watch_window_size)
+
+        # ── Telemetry Status Bar ───────────────────────────────────────────
         foot=box(Gtk.Orientation.HORIZONTAL,spacing=8);foot.add_css_class("statusbar")
         self.terminal_toggle=Gtk.ToggleButton(tooltip_text="Toggle terminal drawer (Ctrl+grave)")
         self.terminal_toggle.add_css_class("flat")
@@ -590,23 +689,28 @@ class Workbench(Adw.ApplicationWindow):
         self.terminal_toggle.connect("toggled",lambda b:self.set_terminal_visible(b.get_active()))
         foot.append(self.terminal_toggle)
         self.requests_btn=button("Requests",lambda *_:self.open_requests(),"Open pending questions and approvals")
-        self.requests_btn.add_css_class("flat");self.requests_btn.set_visible(False);foot.append(self.requests_btn)
+        self.requests_btn.add_css_class("flat");self.requests_btn.add_css_class("wb-sb-alert");self.requests_btn.set_visible(False);foot.append(self.requests_btn)
         self.agents_btn=button("Agents",lambda *_:self.open_agents(),"Open parallel agents and their pending requests")
-        self.agents_btn.add_css_class("flat");self.agents_btn.set_visible(False);foot.append(self.agents_btn)
+        self.agents_btn.add_css_class("flat");self.agents_btn.add_css_class("wb-sb-agents");self.agents_btn.set_visible(False);foot.append(self.agents_btn)
+        self.status_dot=label("●","wb-dot-muted")
+        foot.append(self.status_dot)
         self.status=label("Not connected");self.status.set_hexpand(True);self.status.set_ellipsize(3);foot.append(self.status)
         self.writer_retry_btn=button("Retry",self.retry_writer,"Close this conversation in the other Codex client, then retry opening it without resending a prompt")
         self.writer_retry_btn.add_css_class("flat");self.writer_retry_btn.set_visible(False);foot.append(self.writer_retry_btn)
         self.reconnect_btn=button("Reconnect",self.recover_clicked,"Reconnect and reconcile the current conversation without resending prompts")
         self.reconnect_btn.add_css_class("flat");foot.append(self.reconnect_btn)
-        foot.append(label("Codex Workbench "+VERSION,"dim-label"));root.append(foot)
+        self.footer_meta=label(f"{prov.id} · v{VERSION}","wb-sb-meta");foot.append(self.footer_meta)
+        root.append(foot)
+
         self.notifications_btn.connect("toggled",self.notifications_changed)
         self.connect("notify::is-active",self.window_activity_changed)
-        self.say("Welcome to Codex Workbench", "Choose a workspace and connect your local Codex CLI. The reference library works offline.")
+        self.say("Welcome to Codex Workbench", "Choose a workspace and connect your local CLI. The reference library works offline.")
         self.permissions_changed()
         name_controls(root)
         accessible(self.project_list,"Workspaces");accessible(self.session_list,"Sessions")
         accessible(self.terminal_toggle,"Toggle integrated terminal")
         self.update_follow_icon()
+        self.refresh_theme_colors()
         self.update_controls()
 
     def configure_drawers(self):
@@ -615,6 +719,12 @@ class Workbench(Adw.ApplicationWindow):
             state=read_json(LAYOUT_STATE,{})
         except (OSError,ValueError,RecursionError):
             self.layout_state_error=True;state={}
+        height=state.get("workspace_height")
+        self.workspace_height=height if type(height) is int and 0<height<=32768 else DEFAULT_WORKSPACE_HEIGHT
+        self.split_save_source=0
+        self.workspace_split.set_position(self.workspace_height)
+        self.workspace_split.connect("notify::position",self.workspace_split_changed)
+        self.workspace_split.connect("notify::max-position",self.workspace_split_bounds)
         self.notifications_enabled=state.get("desktop_notifications",True) is not False
         self.notifications_btn.set_active(self.notifications_enabled)
         self.update_notification_icon()
@@ -633,6 +743,27 @@ class Workbench(Adw.ApplicationWindow):
             drawer.connect("notify::show-sidebar",lambda source,_pspec,t=toggle:self.drawer_changed(source,t))
         self.apply_side_widths()
 
+    def workspace_split_bounds(self,split,*_):
+        # Restore the preferred height when a temporary window constraint clears.
+        low,high=split.props.min_position,split.props.max_position
+        if high>=low and high>0:
+            target=max(low,min(self.workspace_height,high))
+            if split.get_position()!=target:split.set_position(target)
+
+    def workspace_split_changed(self,split,*_):
+        low,high=split.props.min_position,split.props.max_position
+        height=split.get_position()
+        if self.closing or not low<=height<=high or height==max(low,min(self.workspace_height,high)):
+            return
+        self.workspace_height=height
+        if self.split_save_source:GLib.source_remove(self.split_save_source)
+        self.split_save_source=GLib.timeout_add(200,self.save_workspace_split)
+
+    def save_workspace_split(self):
+        self.split_save_source=0
+        self.save_layout()
+        return False
+
     def drawer_changed(self,drawer,toggle):
         if toggle.get_active()!=drawer.get_show_sidebar():
             toggle.set_active(drawer.get_show_sidebar())
@@ -644,7 +775,7 @@ class Workbench(Adw.ApplicationWindow):
     def save_layout(self):
         if not self.layout_state_error:
             try:
-                write_json(LAYOUT_STATE,{"workspaces":self.left_drawer.get_show_sidebar(),"inspector":self.right_drawer.get_show_sidebar(),"terminal_height":self.terminal_height,
+                write_json(LAYOUT_STATE,{"workspace_height":self.workspace_height,"workspaces":self.left_drawer.get_show_sidebar(),"inspector":self.right_drawer.get_show_sidebar(),"terminal_height":self.terminal_height,
                     "workspaces_width":self.side_widths["workspaces"],"inspector_width":self.side_widths["inspector"],"desktop_notifications":self.notifications_enabled})
             except (OSError,ValueError):self.layout_state_error=True
         if self.settings_window:self.settings_window.sync_layout()
@@ -659,17 +790,68 @@ class Workbench(Adw.ApplicationWindow):
         self.save_layout()
 
     def reset_layout(self):
+        self.workspace_height=DEFAULT_WORKSPACE_HEIGHT
+        self.workspace_split.set_position(self.workspace_height)
         self.layout_state_error=False
         self.side_widths=dict(DEFAULT_SIDE_WIDTHS)
         self.terminal_height=DEFAULT_TERMINAL_HEIGHT
         self.left_drawer.set_show_sidebar(True);self.right_drawer.set_show_sidebar(True)
         self.set_terminal_visible(False);self.apply_side_widths();self.apply_terminal_height();self.save_layout()
 
+    def _rail_toggled(self, btn, name):
+        if getattr(self, "_syncing_rail", False):
+            return
+        if btn.get_active():
+            self.tabs.set_visible_child_name(name)
+            self._sync_rail(name)
+        elif self.tabs.get_visible_child_name() == name:
+            # Clicking the already-active rail icon keeps it selected (or collapses).
+            self._sync_rail(name)
+
+    def _sync_rail(self, active_name):
+        self._syncing_rail = True
+        try:
+            for name, heading_text, _icon, _tip in INSPECTOR_SECTIONS:
+                btn = self.rail_buttons.get(name)
+                if btn is not None:
+                    btn.set_active(name == active_name)
+                if name == active_name and hasattr(self, "inspector_title"):
+                    self.inspector_title.set_text(heading_text)
+        finally:
+            self._syncing_rail = False
+
+    def _inspector_tab_changed(self):
+        name = self.tabs.get_visible_child_name()
+        if name:
+            self._sync_rail(name)
+        self.poll_git_once()
+        self.integrations.on_visible()
+
     def apply_theme(self):
         scheme={"system":Adw.ColorScheme.DEFAULT,"light":Adw.ColorScheme.FORCE_LIGHT,"dark":Adw.ColorScheme.FORCE_DARK}
         Adw.StyleManager.get_default().set_color_scheme(scheme[self.preferences["theme"]])
 
     def refresh_theme_colors(self):
+        dark=Adw.StyleManager.get_default().get_dark()
+        if self.theme_provider is not None:
+            self.theme_provider.load_from_data(build_css(dark))
+        if hasattr(self,"terminal_panel") and hasattr(self.terminal_panel,"refresh_palette"):
+            self.terminal_panel.refresh_palette(dark)
+        p=theme_palette(dark)
+        if hasattr(self,"buffer"):
+            tt=self.buffer.get_tag_table()
+            for tag_name,props in (
+                ("dim",{"foreground":p["fg3"]}),
+                ("speaker_user",{"foreground":p["accent"]}),
+                ("speaker_agent",{"foreground":p["fg"]}),
+                ("msg_user_body",{"paragraph_background":p["user_bg"]}),
+                ("msg_divider",{"foreground":p["line_rail"]}),
+                ("find_match",{"background":p["find_bg"],"foreground":p["find_fg"]}),
+                ("find_current",{"background":p["find_cur_bg"],"foreground":p["find_cur_fg"]}),
+            ):
+                tag=tt.lookup(tag_name)
+                if tag:
+                    for k,v in props.items():tag.set_property(k,v)
         def visit(widget):
             if isinstance(widget,Gtk.TextView):
                 buf=widget.get_buffer();refresh_markdown_palette(buf);refresh_diff_palette(buf)
@@ -689,7 +871,9 @@ class Workbench(Adw.ApplicationWindow):
             Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),self.a11y_css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION+1)
         scale=p["text_scale"]
         css=f"textview.transcript, textview.prompt-input {{ font-size: {scale}%; }}"
-        if p["strong_focus"]:css+=" :focus-visible { outline: 3px solid @accent_color; outline-offset: -2px; }"
+        if p["strong_focus"]:
+            acc=theme_palette(Adw.StyleManager.get_default().get_dark())["accent"]
+            css+=f" :focus-visible {{ outline: 3px solid {acc}; outline-offset: -2px; }}"
         self.a11y_css.load_from_data(css.encode())
         self.terminal_drawer.set_transition_duration(0 if p["reduce_motion"] else 180)
         settings=Gtk.Settings.get_default()
@@ -840,7 +1024,7 @@ class Workbench(Adw.ApplicationWindow):
         grip.add_css_class("side-grip");grip.set_cursor_from_name("col-resize")
         grip.set_tooltip_text("Drag to resize drawer width (Left/Right when focused)")
         grip.set_focusable(True);grip.set_vexpand(True);accessible(grip,"Resize "+key+" drawer","Use Left and Right arrow keys.")
-        mark=Gtk.Box();mark.add_css_class("side-grip-bar");mark.set_size_request(3,42)
+        mark=Gtk.Box();mark.add_css_class("side-grip-bar");mark.set_size_request(4,48)
         mark.set_halign(Gtk.Align.CENTER);mark.set_valign(Gtk.Align.CENTER);mark.set_vexpand(True)
         grip.append(mark);self.side_grips[key]=grip
         keys=Gtk.EventControllerKey.new()
@@ -1096,16 +1280,52 @@ class Workbench(Adw.ApplicationWindow):
                       and not (hasattr(self,"workflow") and self.workflow.review_running()))
         if steering!=self.steer_mode:
             self.steer_mode=steering
-            if steering:
-                self.send_btn.set_label("Steer");self.send_btn.remove_css_class("circular")
-            else:
-                self.send_btn.set_icon_name("go-up-symbolic");self.send_btn.add_css_class("circular")
+            self.send_btn.set_label("Steer" if steering else "Send")
+        prov=provider_meta(self.provider_id)
         self.send_btn.set_tooltip_text("Send guidance into the exact active turn (Ctrl+Enter)" if steering else "Send message (Ctrl+Enter)")
         accessible(self.send_btn,"Steer active turn" if steering else "Send message","Ctrl+Enter")
         has_input=has_text or bool(self.attachments) or bool(self.selected_skills)
         self.send_btn.set_sensitive(has_input and (self.can_steer() if steering else available))
         self.send_btn.set_visible(not self.busy or steering)
-        self.prompt_placeholder.set_text("Steer the running agent…" if steering else "Agents active · draft retained" if getattr(self,"agents",None) and self.agents.blocking else "Ask Codex…")
+        self.prompt_placeholder.set_text("Steer the running turn…" if steering else "Agents active · draft retained" if getattr(self,"agents",None) and self.agents.blocking else prov.placeholder)
+        if hasattr(self,"setup_btn"):
+            self.setup_btn.set_visible(not (self.workspace_selected and self.ready))
+        if hasattr(self,"header_provider"):
+            self.header_provider.remove_css_class("wb-conn-ok")
+            self.header_provider.remove_css_class("wb-conn-warn")
+            if self.ready:
+                self.header_provider.set_text(f"● {prov.short} · {prov.id}")
+                self.header_provider.add_css_class("wb-conn-ok")
+            elif self.auth_state=="checking":
+                self.header_provider.set_text(f"◌ {prov.short} · checking")
+            else:
+                self.header_provider.set_text(f"○ {prov.short} · offline")
+        if hasattr(self,"session_state_pill"):
+            pill=self.session_state_pill
+            for cls in ("wb-state-ok","wb-state-running","wb-state-warn","wb-state-err"):
+                pill.remove_css_class(cls)
+            pending_req=len(self.approvals)+len(self.questions)
+            if self.session.phase=="archived":
+                pill.set_text("ARCHIVED");pill.add_css_class("wb-state-warn")
+            elif self.session.phase=="uncertain":
+                pill.set_text("UNVERIFIED");pill.add_css_class("wb-state-err")
+            elif pending_req:
+                pill.set_text(f"REVIEW · {pending_req}");pill.add_css_class("wb-state-warn")
+            elif self.session.phase in ("starting","running","interrupting"):
+                pill.set_text("RUNNING");pill.add_css_class("wb-state-running")
+            elif self.ready and self.workspace_selected:
+                pill.set_text("READY");pill.add_css_class("wb-state-ok")
+            else:
+                pill.set_text("OFFLINE")
+        if hasattr(self,"status_dot"):
+            dot=self.status_dot
+            for cls in ("wb-dot-ok","wb-dot-warn","wb-dot-err","wb-dot-accent","wb-dot-muted"):
+                dot.remove_css_class(cls)
+            if self.session.phase=="uncertain":dot.add_css_class("wb-dot-err")
+            elif self.approvals or self.questions:dot.add_css_class("wb-dot-warn")
+            elif self.session.phase in ("starting","running","interrupting"):dot.add_css_class("wb-dot-accent")
+            elif self.ready:dot.add_css_class("wb-dot-ok")
+            else:dot.add_css_class("wb-dot-muted")
         self.attach_btn.set_sensitive(self.can_edit_attachments())
         self.attachment_bar.set_sensitive(self.can_edit_attachments())
         self.approval_rows.set_sensitive(controls.interactive and not getattr(self,"_queued_stop",None))
@@ -1259,11 +1479,9 @@ class Workbench(Adw.ApplicationWindow):
             self.mode.set_tooltip_text(descriptions[sandbox]+" "+policies[approval])
         displayed=self.active_sandbox_mode if self.session.phase in ("running","interrupting","starting") else sandbox
         if displayed!="read-only" or self.session.phase in ("uncertain","archived"):
-            self.mode.remove_css_class("dim-label")
             self.mode.add_css_class("permission-write")
         else:
             self.mode.remove_css_class("permission-write")
-            self.mode.add_css_class("dim-label")
 
     def reset_permissions(self):
         self.sandbox_dropdown.set_selected(0)
@@ -1295,22 +1513,27 @@ class Workbench(Adw.ApplicationWindow):
             entry.append(label(record["title"],"heading",True))
             entry.append(label(record["warning"],"dim-label",True))
             preview=Gtk.TextView(editable=False,cursor_visible=False,monospace=True,wrap_mode=Gtk.WrapMode.WORD_CHAR)
+            preview.add_css_class("wb-mono-view")
+            preview.set_top_margin(8);preview.set_bottom_margin(8);preview.set_left_margin(10);preview.set_right_margin(10)
             preview.get_buffer().set_text(record["preview"])
             preview_scroll=Gtk.ScrolledWindow()
+            preview_scroll.add_css_class("wb-mono-frame")
             preview_scroll.set_policy(Gtk.PolicyType.AUTOMATIC,Gtk.PolicyType.AUTOMATIC)
-            preview_scroll.set_min_content_height(160)
+            preview_scroll.set_min_content_height(150)
             preview_scroll.set_max_content_height(260)
             preview_scroll.set_propagate_natural_height(True)
             preview_scroll.set_child(preview)
             entry.append(preview_scroll)
-            actions=box(Gtk.Orientation.HORIZONTAL)
+            actions=box(Gtk.Orientation.HORIZONTAL,spacing=6)
             allow=button("Approve once",lambda _,rid=request_id,token=record["token"]:self.decide_approval(rid,"accept",token),
                          "Approve this exact request only; no persistent policy change")
+            allow.add_css_class("suggested-action")
             allow.set_sensitive(record["accept"])
             actions.append(allow)
             decline=button("Decline",lambda _,rid=request_id,token=record["token"]:self.decide_approval(rid,"decline",token),"Decline this request, continue the turn")
             actions.append(decline)
             cancel=button("Cancel turn",lambda _,rid=request_id,token=record["token"]:self.decide_approval(rid,"cancel",token),"Decline and interrupt this turn")
+            cancel.add_css_class("destructive-action")
             actions.append(cancel)
             entry.append(actions)
             self.approval_rows.append(entry)
@@ -1438,6 +1661,10 @@ class Workbench(Adw.ApplicationWindow):
         self.approval_page.set_title(f"Requests ({count})" if count else "Requests")
         if hasattr(self,"requests_btn"):
             self.requests_btn.set_visible(bool(count));self.requests_btn.set_label(f"Requests · {count}")
+        req_rail=getattr(self,"rail_buttons",{}).get("approvals")
+        if req_rail is not None:
+            if count:req_rail.add_css_class("wb-rail-alert")
+            else:req_rail.remove_css_class("wb-rail-alert")
         self.refresh_attention()
 
     def update_notification_icon(self):
@@ -1649,10 +1876,21 @@ class Workbench(Adw.ApplicationWindow):
 
     def insert_message(self,position,who,message,record=False):
         offset=position.get_offset()
-        self.buffer.insert_with_tags_by_name(position,who+"\n","speaker")
-        if who in ("Codex","You","Codex review"):
+        if offset>0:
+            self.buffer.insert_with_tags_by_name(position,"────────────────────────────────────────\n","msg_divider")
+        if who=="You":
+            self.buffer.insert_with_tags_by_name(position,"YOU\n","speaker_user")
+            body_start=position.get_offset()
             insert_markdown(self.buffer,position,message,self.transcript)
-        else:self.buffer.insert(position,message)
+            self.buffer.apply_tag_by_name("msg_user_body",self.buffer.get_iter_at_offset(body_start),position)
+        elif who in ("Codex","Codex review"):
+            prov=provider_meta(self.provider_id)
+            tag_label=f"{prov.name.upper()} REVIEW\n" if who=="Codex review" else f"{prov.name.upper()}\n"
+            self.buffer.insert_with_tags_by_name(position,tag_label,"speaker_agent")
+            insert_markdown(self.buffer,position,message,self.transcript)
+        else:
+            self.buffer.insert_with_tags_by_name(position,who+"\n","speaker")
+            self.buffer.insert(position,message)
         self.buffer.insert(position,"\n\n")
         if record:
             start=self.buffer.create_mark(None,self.buffer.get_iter_at_offset(offset),False)
@@ -1690,7 +1928,10 @@ class Workbench(Adw.ApplicationWindow):
         follow=self.following_transcript()
         if ident not in self.stream_segments:
             offset=self.buffer.get_char_count()
-            self.buffer.insert_with_tags_by_name(self.buffer.get_end_iter(),"Codex\n","speaker")
+            if offset>0:
+                self.buffer.insert_with_tags_by_name(self.buffer.get_end_iter(),"────────────────────────────────────────\n","msg_divider")
+            prov=provider_meta(self.provider_id)
+            self.buffer.insert_with_tags_by_name(self.buffer.get_end_iter(),f"{prov.name.upper()}\n","speaker_agent")
             start=self.buffer.create_mark(None,self.buffer.get_end_iter(),True)
             stop=self.buffer.create_mark(None,self.buffer.get_end_iter(),True)
             self.buffer.insert(self.buffer.get_end_iter(),"\n\n")
@@ -2165,6 +2406,9 @@ class Workbench(Adw.ApplicationWindow):
         self.clear_turn_reviews()
         self.project_title.set_text(self.project.name)
         self.project_path.set_text(str(self.project))
+        if hasattr(self,"header_workspace"):
+            self.header_workspace.set_text(self.project.name)
+            self.header_workspace.set_tooltip_text(str(self.project))
         self.reset_transcript()
         self.say("Workspace ready", "Start a new session or select a saved conversation.")
         self.file_explorer.set_root(self.project);self.terminal_panel.set_project(self.project)
@@ -2452,12 +2696,15 @@ class Workbench(Adw.ApplicationWindow):
         selected=prior.thread["id"] if prior else self.thread_id
         clear_list(self.session_list)
         chosen=None
+        prov=provider_meta(self.provider_id)
         for thread in self.session_data:
             row=Gtk.ListBoxRow();row.thread=thread
             title=thread.get("name") or thread.get("preview") or "Untitled session"
-            line=box(Gtk.Orientation.HORIZONTAL,spacing=4,margin=4)
-            t=label(title[:120],wrap=True);t.set_tooltip_text(title);t.set_hexpand(True)
-            t.set_lines(2);t.set_ellipsize(3);t.set_margin_start(4)
+            line=box(Gtk.Orientation.HORIZONTAL,spacing=5,margin=4)
+            badge=label(prov.short,"wb-provider-tag");badge.set_valign(Gtk.Align.START);badge.set_margin_top(2)
+            line.append(badge)
+            t=label(title[:120],"wb-session-row-title",True);t.set_tooltip_text(title);t.set_hexpand(True)
+            t.set_lines(2);t.set_ellipsize(3)
             line.append(t)
             menu=Gtk.MenuButton(icon_name="view-more-symbolic",tooltip_text="Session actions")
             menu.add_css_class("flat");menu.set_valign(Gtk.Align.CENTER)
@@ -3628,6 +3875,9 @@ class Workbench(Adw.ApplicationWindow):
         if not self.ready and self.auth_state!="checking":self.check_cli(connect_after=True)
 
     def quit_client(self,*_):
+        if self.split_save_source:
+            GLib.source_remove(self.split_save_source)
+            self.save_workspace_split()
         self.closing=True;self.cancel_pending();self.history.cancel();self.transport_generation+=1
         if self.orchestration is not None:self.orchestration.close()
         if self.palette:self.palette.close()
@@ -3658,9 +3908,12 @@ class Application(Adw.Application):
     def do_activate(self):
         existing=next((w for w in self.get_windows() if isinstance(w,Workbench)),None)
         if existing:existing.present();return
-        provider=Gtk.CssProvider();provider.load_from_data(CSS)
+        provider=Gtk.CssProvider();provider.load_from_data(build_css(Adw.StyleManager.get_default().get_dark()))
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),provider,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-        window=Workbench(self);window.present()
+        window=Workbench(self)
+        window.theme_provider=provider
+        window.refresh_theme_colors()
+        window.present()
         if not window.workspace_selected and not self.smoke:window.open_wizard()
         for name,show_requests in (("open-workbench",False),("show-requests",True)):
             action=Gio.SimpleAction.new(name,None)

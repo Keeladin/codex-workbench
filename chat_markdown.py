@@ -96,31 +96,45 @@ def markdown_runs(message):
 
 def configure_markdown(buffer):
     from gi.repository import Pango
-    for level,scale in enumerate((1.55,1.32,1.16,1.06,1.0,1.0),1):
-        buffer.create_tag("md_h"+str(level),weight=700,scale=scale,pixels_above_lines=8)
+    for level,scale in enumerate((1.42,1.24,1.12,1.04,1.0,1.0),1):
+        buffer.create_tag("md_h"+str(level),weight=700,scale=scale,pixels_above_lines=10,pixels_below_lines=3)
     buffer.create_tag("md_bold",weight=700)
     buffer.create_tag("md_italic",style=Pango.Style.ITALIC)
     buffer.create_tag("md_strike",strikethrough=True)
     buffer.create_tag("md_code",family="monospace",weight=600)
-    buffer.create_tag("md_block",family="monospace",left_margin=18,pixels_above_lines=2)
-    buffer.create_tag("md_code_label",family="monospace",scale=0.85,weight=700,left_margin=18)
-    buffer.create_tag("md_quote",style=Pango.Style.ITALIC,left_margin=18)
+    buffer.create_tag("md_block",family="monospace",left_margin=14,right_margin=14,pixels_above_lines=2,pixels_below_lines=2)
+    buffer.create_tag("md_code_label",family="monospace",scale=0.82,weight=700,left_margin=14,right_margin=14,pixels_above_lines=6,pixels_below_lines=2)
+    buffer.create_tag("md_quote",style=Pango.Style.ITALIC,left_margin=14)
     buffer.create_tag("md_link",underline=Pango.Underline.SINGLE)
-    buffer.create_tag("md_link_url",scale=0.88)
-    buffer.create_tag("md_rule",scale=0.85)
-    buffer.create_tag("md_table",family="monospace",scale=0.94)
+    buffer.create_tag("md_link_url",scale=0.86)
+    buffer.create_tag("md_rule",scale=0.75)
+    buffer.create_tag("md_table",family="monospace",scale=0.92)
     refresh_markdown_palette(buffer,True)
 
 def refresh_markdown_palette(buffer,create=False):
     from gi.repository import Adw
+    from ui_theme import palette as theme_palette
     dark=Adw.StyleManager.get_default().get_dark()
-    palette={"syntax_comment":("#96a1af","#626c76"),"syntax_keyword":("#c6a3ff","#7149a3"),
-             "syntax_string":("#87d99c","#196b39"),"syntax_number":("#f0be85","#995912"),
-             "syntax_function":("#8fc2ff","#235db1"),"syntax_operator":("#e0a0b9","#9a315b")}
-    for name,(night,day) in palette.items():
-        tag=buffer.get_tag_table().lookup(name)
-        if tag:tag.set_property("foreground",night if dark else day)
-        elif create:buffer.create_tag(name,foreground=night if dark else day)
+    p=theme_palette(dark)
+    tt=buffer.get_tag_table()
+    # Apply icon-matched syntax colors
+    for name,color in p["syntax"].items():
+        tag=tt.lookup(name)
+        if tag:tag.set_property("foreground",color)
+        elif create:buffer.create_tag(name,foreground=color)
+    # Apply recessed code block, inline code, quote, rule, and link styling
+    for name,props in (
+        ("md_code",{"background":p["code_inline_bg"],"foreground":p["accent_hi"] if dark else p["accent"]}),
+        ("md_block",{"paragraph_background":p["code_bg"],"foreground":p["fg"]}),
+        ("md_code_label",{"paragraph_background":p["elev"],"foreground":p["accent"]}),
+        ("md_quote",{"foreground":p["fg2"]}),
+        ("md_link",{"foreground":p["info"]}),
+        ("md_link_url",{"foreground":p["fg3"]}),
+        ("md_rule",{"foreground":p["line_strong"]}),
+    ):
+        tag=tt.lookup(name)
+        if tag:
+            for k,v in props.items():tag.set_property(k,v)
 
 def syntax_runs(text,language):
     """Use local Pygments lexers only; preserve exact displayed source."""

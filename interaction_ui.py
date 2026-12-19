@@ -44,8 +44,8 @@ class QuestionCard(Gtk.Box):
         # the original owner key for observation without retaining the job.
         self.job_id=job_id
         self.add_css_class("composer")
-        heading=label("Agent questions" if blocking else "Agent questions · nonblocking")
-        heading.add_css_class("heading");self.append(heading)
+        heading=label("AGENT QUESTIONS" if blocking else "AGENT QUESTIONS · NONBLOCKING")
+        heading.add_css_class("section-label");self.append(heading)
         for q in questions:
             if q.header:
                 h=label(q.header,dim=True,wrap=True);h.set_wrap_mode(Pango.WrapMode.WORD_CHAR);h.add_css_class("section-label");self.append(h)

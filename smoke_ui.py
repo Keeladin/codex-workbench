@@ -51,6 +51,27 @@ def main():
         print("PASS GTK resolves and decodes the Workbench icon",flush=True)
         assert not win.workspace_selected and not win.new_btn.get_sensitive()
         assert not win.terminal_drawer.get_visible()
+        errors=[]
+        probe=Gtk.CssProvider()
+        probe.connect("parsing-error",lambda provider,section,error:errors.append(str(error)))
+        for dark in (False,True):
+            probe.load_from_data(w.build_css(dark))
+            assert not errors,errors
+        print("PASS Light and dark Workbench CSS",flush=True)
+        assert len(win.rail_buttons)==8
+        for name,title,_,_ in w.INSPECTOR_SECTIONS:
+            win.rail_buttons[name].set_active(True)
+            assert win.tabs.get_visible_child_name()==name
+            assert win.inspector_title.get_text()==title
+            assert [k for k,b in win.rail_buttons.items() if b.get_active()]==[name]
+            win.rail_buttons[name].set_active(False)
+            assert win.rail_buttons[name].get_active()
+        for name,title,_,_ in reversed(w.INSPECTOR_SECTIONS):
+            win.tabs.set_visible_child_name(name)
+            assert win.inspector_title.get_text()==title
+            assert [k for k,b in win.rail_buttons.items() if b.get_active()]==[name]
+        win.tabs.set_visible_child_name("reference")
+        print("PASS All eight inspector buttons follow stack selection in both directions",flush=True)
         # Allocate the real GTK layout without mapping a window or stealing focus.
         layout=win.get_content()
         win.resize_side("workspaces",360);win.resize_side("inspector",460)
@@ -83,6 +104,24 @@ def main():
         assert win.side_widths=={"workspaces":360,"inspector":460}
         win.apply_side_widths()
         print("PASS actual allocated side drawer widths, grip handlers, collapse and responsive clamp",flush=True)
+        split=win.workspace_split
+        assert split.get_wide_handle() and split.get_position()==w.DEFAULT_WORKSPACE_HEIGHT
+        top,bottom=split.get_start_child(),split.get_end_child()
+        inset=split.get_position()-top.get_height()
+        for height in (410,175,380):
+            split.set_position(height)
+            layout.allocate(1440,900,-1,None)
+            assert abs(top.get_height()+inset-height)<3,(height,top.get_height())
+            assert bottom.get_height()>100
+        wait_for(lambda:not win.split_save_source)
+        assert w.read_json(w.LAYOUT_STATE,{})["workspace_height"]==380
+        layout.allocate(1440,490,-1,None)
+        assert split.get_position()<=split.props.max_position and bottom.get_height()>100
+        layout.allocate(1440,900,-1,None)
+        assert split.get_position()==380
+        split.set_position(w.DEFAULT_WORKSPACE_HEIGHT)
+        wait_for(lambda:not win.split_save_source)
+        print("PASS vertical workspace and session split, saved height and temporary clamp",flush=True)
         # Validate the wizard structure without stealing desktop focus.
         original_present=Adw.Window.present
         Adw.Window.present=lambda self:None
