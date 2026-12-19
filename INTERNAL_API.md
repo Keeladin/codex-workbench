@@ -134,3 +134,22 @@ This is an in-process trusted worker API. It does not launch providers on deskto
 grant new sandbox rights, execute arbitrary command strings, package results or approve a
 release. Exercise both caller directions and abrupt process exit with
 /usr/bin/python3 -B -m unittest test_verified_workflow in a disposable export.
+
+### Continuing a verified workflow after a limit amendment
+
+For D48, call define as the current owner with the successor contract and the
+full ordered steps. Keep each already verified Step verbatim, including its old
+version, and supply current initial assignments for the outstanding criteria.
+Keep output scopes, mandatory commands, dependencies and non-limit contract
+fields unchanged. Save the new key and definition for startup. Old keys have
+no launch authority. The worker resolves the original schedule and checks the
+execution, receipt chain and source commits before saving and on subsequent
+advances. Only the outstanding jobs enter the current queue. Reconcile active
+or uncertain turns separately. There is no refund or automatic reinterpretation
+of unverified results.
+
+For D49, after selecting a tester the worker reads each distinct candidate blob
+and checks its Git identity before reservation. Missing or oversized inputs fail
+the tick through the error callback. Restore a missing object and advance again.
+The 8 MiB per-blob ceiling remains. Retain objects through delivery since a later
+loss cannot retroactively refund an admitted operation.

@@ -151,3 +151,7 @@ Use lower-case states. Either role may append a `note` without changing the stat
 ```
 
 The check lists open items. Exit 1 means an unresolved Critical or High finding or a failed mandatory acceptance case. Exit 2 means unavailable or invalid evidence. Exit 0 means no recorded blockers. The full release checklist and owner approval still apply. Carry sanitised conclusions, permanent cases and rule changes into the versioned [defect register](RECOVERY_GUARANTEES.md#defect-register) during development.
+
+## Phase 5.2 corrective checks
+
+D48 and D49 cover verified predecessors across resource amendments and readable inputs before tester admission. See [the continuation protocol](INTERNAL_API.md#continuing-a-verified-workflow-after-a-limit-amendment). Repeat the original amendment, pause, missing-object and size-boundary controls on all three formats. Confirm receipt identity, actual launches and lifetime charges. Independent verification remains pending.

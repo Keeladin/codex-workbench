@@ -84,6 +84,84 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.sent[1].snapshot.read("a"), b"A")
         self.assertTrue(self.tick(self.proof(1)).complete)
 
+    def amend_case(self, producer, mode):
+        t = harness.QueueTests()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
+        deps = ((), (1,)) if producer == 0 else ((2,), ())
+        t.setup_plan(2, 2, deps, sandbox="workspace-write")
+        self.t, self.ui, self.c = t, t.ui, t.contract
+        self.sent, self.proofs = [], {}
+        tester = 1 - producer
+        jobs = list(t.jobs)
+        cost = 2 if mode == "increase" else 1
+        jobs[producer] = replace(jobs[producer], action=replace(jobs[producer].action, units=cost))
+        if mode == "lower":
+            jobs[tester] = replace(jobs[tester], action=replace(jobs[tester].action, units=0))
+        self.steps = tuple(Step(j, ("build",), ("a",)) if i == producer else Step(j, ("check",))
+                           for i, j in enumerate(jobs))
+
+        def save(steps):
+            return self.ui.call("submit", lambda db: define(db, self.c, steps, caller=self.c.owner))
+
+        self.key = save(self.steps)
+        self.assertEqual(len(self.tick().dispatched), 1)
+        result = self.tick(self.proof(0), current_capacity=lambda: 0 if mode != "increase" else 2)
+        parent, = result.verified
+        self.assertEqual(len(self.sent), 1)
+        changes = dict(increase=dict(max_units=3), lower=dict(max_units=1),
+                       deadline=dict(max_seconds=500), scope=dict(exclusions=("changed",)))
+        new = replace(self.c, version=2, **changes[mode])
+        self.assertEqual(self.ui.call("amend_objective", new, caller=new.owner), new)
+        self.ui.reopen()
+        self.assertIsInstance(self.tick(), Restricted)
+        self.c = new
+        pending = jobs[tester]
+        run = replace(pending.run, version=2, run_id="new", assignment_id="next", task_id="test")
+        job = replace(pending, run=run, action=replace(pending.action, run_id="new", action_id="test"))
+        self.steps = tuple(s if i == producer else replace(s, job=job) for i, s in enumerate(self.steps))
+        self.assertIsInstance(save(tuple(replace(s, commands=("changed",)) for s in self.steps)), Restricted)
+        self.key = save(self.steps)
+        if mode == "scope":
+            self.assertIsInstance(self.key, Restricted)
+            return
+        self.assertIsInstance(self.key, str, repr(self.key))
+        self.ui.reopen()
+        self.proofs.clear()
+        self.assertEqual(self.tick().verified, (parent,))
+        self.assertEqual(self.sent[-1].parents, (parent,))
+        self.assertEqual(self.sent[-1].snapshot.read("a"), b"A")
+        self.assertTrue(self.tick(self.proof(1)).complete)
+        self.ui.reopen()
+        self.assertTrue(self.tick().complete)
+        self.assertEqual(len(self.sent), 2)
+        usage = self.ui.call("usage", "objective")
+        self.assertEqual((usage["assignments"], usage["units"]), (2, cost + job.action.units))
+
+    def test_limit_amendments_retain_verified_producer(self):
+        for i in (0, 1):
+            for mode in ("increase", "lower", "deadline", "scope"):
+                with self.subTest(producer=i, mode=mode):
+                    self.amend_case(i, mode)
+
+    def test_missing_blob_recover_without_tester_charge(self):
+        from verified_workflow import manifest
+        self.start()
+        self.tick(self.proof(0))
+        terminal = self.proof(1)
+        self.tick(terminal, current_capacity=lambda: 0)
+        oid = manifest(self.ui.workspace, self.proofs["r1"].commit)["a"][1]
+        obj = self.t.root / ".git" / "objects" / oid[:2] / oid[2:]
+        held = obj.rename(obj.with_suffix(".held"))
+        self.assertIsInstance(self.tick(), RuntimeError)
+        self.assertEqual(len(self.sent), 2)
+        usage = self.ui.call("usage", "objective")
+        self.assertEqual((usage["assignments"], usage["units"]), (2, 2))
+        held.rename(obj)
+        self.ui.reopen()
+        self.assertEqual(len(self.tick().dispatched), 1)
+        self.assertTrue(self.tick(self.proof(2)).complete)
+
     def test_outside_scope(self):
         self.start()
         self.assertIsInstance(self.tick(self.proof(0, "wrong")), Restricted)

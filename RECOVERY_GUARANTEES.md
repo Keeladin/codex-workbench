@@ -513,3 +513,7 @@ The original D32–D34 comparison passed independent review on `b15effa`. That r
 Test all three build formats. The [desktop launch tests](test_orchestration_agents.py) hold session creation and prompt launch at preflight and at the final UI callback. Repeat with a deeper prefix, simultaneous changes and a target commit at the extra callback. [Monitor tests](test_agents_worktrees.py) cover a peer update during Git validation, a new loose target ref at the same commit and a transient lock. The [API tests](test_orchestration_api.py) check the single reservation, the refresh limit, loss of monitoring and ambiguous transport.
 
 D36 affected the summary of a retired reply. The detailed history kept the original facts. The [ledger tests](test_ledger_idle.py) compare both callers before and after reopening. An old decision must retain its own last event after a fresh refusal. The underlying state remains `superseded` in all three retirement cases. Keep independent closure in the private register.
+
+## Phase 5.2 handover continuity
+
+After limit-only amendments the owner may retain verified predecessors by identity. A new schedule authorises only remaining work. Recovery reconstructs the original evidence and checks every candidate blob before tester admission. Exercise both caller directions and missing-object restoration with test_verified_workflow. See [continuation](INTERNAL_API.md#continuing-a-verified-workflow-after-a-limit-amendment).

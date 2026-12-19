@@ -343,7 +343,7 @@ class OrchestrationAPI:
                            done=done, failed=failed)
 
     def fill_slots(self, workspace, contract, key, *, capacity, current_capacity, current,
-                   authorise, send, done, failed, _workflow=None):
+                   authorise, send, done, failed, _workflow=None, _check_input=None):
         """Run a bounded series of one-shot ticks. Never loop on a blocked queue."""
         if not callable(done) or not callable(failed):
             raise TypeError("Expected completion callbacks")
@@ -362,12 +362,13 @@ class OrchestrationAPI:
         def submit_next():
             return self.dispatch_next(workspace, contract, key, capacity=capacity,
                                       current_capacity=current_capacity, current=current,
-                                      authorise=authorise, send=send, done=advance, failed=failed, _workflow=_workflow)
+                                      authorise=authorise, send=send, done=advance, failed=failed, _workflow=_workflow,
+                                      _check_input=_check_input)
 
         return submit_next()
 
     def dispatch_next(self, workspace, contract, key, *, capacity, current_capacity, current,
-                      authorise, send, done, failed, _workflow=None):
+                      authorise, send, done, failed, _workflow=None, _check_input=None):
         """One explicit scheduling tick. Return a QueueView if nothing can start."""
         def execute(ledger):
             if not all(callable(f) for f in (current_capacity, current, authorise, send)):
@@ -383,6 +384,9 @@ class OrchestrationAPI:
                     break
                 except (ValueError, OSError, RuntimeError):
                     unavailable.add(job.run.run_id)
+
+            if _check_input is not None:
+                _check_input(job)
 
             def validate(_=None):
                 return assignment_queue.validate(contract, job)

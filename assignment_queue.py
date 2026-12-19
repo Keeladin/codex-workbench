@@ -52,6 +52,11 @@ def digest(value):
                              allow_nan=False).encode()).hexdigest()
 
 
+def decode_assignment(j):
+    return Assignment(Run(**j["run"]), Attempt(**j["attempt"]), Action(**j["action"]),
+                      Worktree(**j["tree"]), j["priority"])
+
+
 def _document(contract, plan, jobs, workflow=None):
     if (type(jobs) is not tuple or not 0 < len(jobs) <= len(contract.criteria)
             or any(type(j) is not Assignment for j in jobs)):
@@ -146,8 +151,7 @@ def view(ledger, contract, key, capacity, unavailable=(), *, workflow=None):
         body = read_json(_file(ledger, contract), None)
         if not body or type(key) is not str or digest(body) != key:
             raise Conflict("Missing or changed schedule")
-        jobs = tuple(Assignment(Run(**j["run"]), Attempt(**j["attempt"]),
-                                Action(**j["action"]), Worktree(**j["tree"]), j["priority"]) for j in body["assignments"])
+        jobs = tuple(decode_assignment(j) for j in body["assignments"])
         if digest(_document(contract, plan, jobs, workflow)) != key:
             raise Conflict("Schedule context mismatch")
         active = tuple(admission.active.values())
