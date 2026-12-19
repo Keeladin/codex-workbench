@@ -49,9 +49,19 @@ Retain the following checks for subsequent engineering reviews. Compare outgoing
 
 In the independent scheduling simulation with 500 prior actions, a whole action took about 96 ms inline. A 10 ms GLib timer showed a median longest gap of 95.6 ms inline and 10.3 ms with a worker. Repeat this comparison with both desktop callers. Report timer gaps separately from action duration and provider latency.
 
+## Phase 4.3 acceptance
+
+On 19 December 2026 the owner accepted `97bbea7c155a34fb0b79457a8f9b5d2c6122e49e` on `architecture/cycles`, completing Phase 4. Independent review verified and closed D39, D41 and D44. The register showed zero release blockers and the review identified no new findings.
+
+A second worker could recover an assignment after abrupt client termination while respecting a live client's ownership. Recovery incurred no duplicate dispatch or additional assignment charge. Renaming, replacement, delegation and restart preserved exhausted limits. Uncertain delivery prevented automatic replay. Unrelated eligible work continued while blocked work retained its evidence for escalation.
+
+Git export, rebuilt source and extracted Debian runtime each passed 44 supplied checks, 134 previous independent comparisons and 164 additional checks. The review also reported 468 offline tests, 544 fixed benchmark cases, 90 native GTK checks, 7 native orchestration checks and 43 installed CLI checks passing. Replay covered 16,260 frames with zero drops. Packages reproduced. Debian filesystem stress passed 102 of 102 synthetic trials. Results depend on workload.
+
+Desktop portal behaviour, live provider spending and autonomous Director execution remain unverified. See the [roadmap](ROADMAP.md#current-decision) for release and integration decisions.
+
 ## Phase 4.3 acceptance plan
 
-The owner authorised work on `architecture/cycles` from `9e36174`. The following are acceptance requirements. Phase 4.3 remains subject to independent verification and an owner decision.
+The following criteria governed work from the accepted Phase 4.2 baseline `9e36174`.
 
 1. Bind failed attempts and remaining limits to the same objective across renames, delegation, replacement and restart. Reject dependency cycles and a return to an ancestor for the same unresolved work.
 2. Try a failed remedy twice and then alternate remedies A → B → A. Compare the same failed criterion and evidence across agents. Test a genuinely new diagnostic or changed evidence while budget remains. Exhausting a hard limit must stop another attempt even with new evidence.

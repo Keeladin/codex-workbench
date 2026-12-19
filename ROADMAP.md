@@ -35,11 +35,15 @@ The owner sets the concurrent agent limit. Four is the compatibility default inh
 
 ## Current decision
 
+On 19 December 2026 the owner accepted **Phase 4.3 — Cycle prevention and acceptance** at `97bbea7c155a34fb0b79457a8f9b5d2c6122e49e` on `architecture/cycles`. **Phase 4 is complete.** This revision is the accepted engineering baseline. The [Phase 4.3 acceptance record](ORCHESTRATION.md#phase-43-acceptance) summarises the independent evidence and remaining limits.
+
+Linux v1.1.0 remains the distribution reference. D20 and D21 stay deferred to Linux maintenance. The proposed Linux v1.2.0 integration, installation, publication and Phase 5 await separate owner decisions. Windows remains on hold.
+
+### Phase 4.2 acceptance and original Phase 4.3 brief
+
 On 18 December 2026 the owner accepted **Phase 4.2 — Internal Orchestration API** at `9e361748d643fa668f35cde841f79061949536e2` on `architecture/orchestration`. Independent review closed D35 and D36 with zero recorded blockers. The [Phase 4.2 acceptance record](ORCHESTRATION.md#phase-42-acceptance) covers the evidence, limitations and an observation on the previous build.
 
 The owner authorised **Phase 4.3 — Cycle prevention and acceptance** on `architecture/cycles` from that exact revision. Apply the [cycle prevention rules](ORCHESTRATION.md#cycle-prevention) and [acceptance exercise](ORCHESTRATION.md#phase-43-acceptance-plan) to both desktop callers and the internal API. Renaming work, replacing an agent, delegating the same work or restarting Workbench must never restore an exhausted budget.
-
-Linux v1.1.0 remains the distribution reference. D20 and D21 stay deferred to Linux maintenance. Merge, publication, distribution and starting Phase 5 require separate owner decisions.
 
 ### Phase 4.1 acceptance and original Phase 4.2 brief
 
