@@ -109,7 +109,7 @@ The [Phase 4.1 acceptance record](ORCHESTRATION.md#phase-41-acceptance) pins the
 
 [Supervision event replay](EVENT_REPLAY.md) covers opt-in recording, private export, offline verification and independent expectations for Chat and Agents.
 
-The [accepted Linux reference](RECOVERY_GUARANTEES.md#accepted-linux-reference) identifies the pinned v1.2.0 build, package hashes and outstanding maintenance work. The [official roadmap](ROADMAP.md) sets the phase sequence, acceptance evidence and limits on agent authority.
+The [accepted Linux reference](RECOVERY_GUARANTEES.md#accepted-linux-reference) identifies the pinned v1.3.0 build, package hashes and outstanding maintenance work. The [official roadmap](ROADMAP.md) sets the phase sequence, acceptance evidence and limits on agent authority.
 
 Read the [review workflow and findings register](FINDINGS_REGISTER.md) before starting a review or choosing a fix. It links open issues to the [recovery guarantees](RECOVERY_GUARANTEES.md) and the [release criteria](RELEASE_ACCEPTANCE.md#release-decision). Reviewer evidence stays in the primary checkout's private register. The development history records sanitised conclusions and permanent tests.
 

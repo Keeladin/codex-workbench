@@ -206,6 +206,16 @@ The reviewer verified and closed D18 and D19 on `59f7e65`. All three suites abov
 
 ## Accepted Linux reference
 
+On 19 December 2026 the owner accepted [Linux v1.3.0](https://github.com/Keeladin/codex-workbench/releases/tag/v1.3.0) at `68a81ae1209d1a20be56d41cb817b7145231a137`. All 68 checks passed, including the desktop upgrade. All 77 installed files matched the package. The three published assets matched the reviewed files after download. Rebuild from the tag to preserve the packaging inputs. D51 is closed. Large input checks can delay Stop (D50). D20 and D21 remain deferred.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `SHA256SUMS` | `7706b60b53fed451a4b5199dfe80921f5e541d6fae6a7fde3fe2456aff09b5be` |
+| `codex-workbench-1.3.0.tar.gz` | `65e8c884a0f3fdad3636221b4063b71414fa1703d8a32f2a30442ebe905a770f` |
+| `codex-workbench_1.3.0_all.deb` | `22f6d978837b114cffdaa2689cc8b091fd44cf4b35ad84fc4e1cde486a93bf9f` |
+
+### Previous Linux reference · v1.2.0
+
 On 19 December 2026 the owner accepted Linux v1.2.0 at `fbbf399297c8d1d84b509d79559a8e077b7e71de` on Ubuntu 26.04.1 LTS with GNOME Wayland and Codex CLI 0.178.0. Pin this exact revision for rebuilds. Later documentation changes affect package hashes.
 
 Independent review passed 67 of 68 checks. The upgrade from v1.1.0 matched all 74 package files and passed dependency checks. The owner confirmed ordinary GNOME launch, dock and application icons, account access, workspaces, saved conversations and normal Chat and Agent operation. This completed installation lifecycle check 67 and brought the total to 68 of 68. No blockers were recorded. D20 and D21 remain deferred.

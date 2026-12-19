@@ -45,7 +45,9 @@ On 19 December 2026 the owner accepted **Phase 5.1** at `8e0f4fda452de236aaa782d
 
 On 19 December 2026 the owner accepted **Phase 5.2** at `0ba58e7a3938f3b97c0a43c3d91f123f286e6646`. See the [workflow acceptance record](ORCHESTRATION.md#phase-52-acceptance). Address D50 Stop latency before automated correction routing. Phase 5.3 and distribution remain separate decisions.
 
-On 19 December 2026 the owner authorised local integration of the accepted workflow code and the Antigravity UI with the adjustable drawer at `d76ecdd`. Linux 1.3.0 is prepared for independent review. Linux 1.2.0 remains the accepted distribution reference until owner acceptance.
+On 19 December 2026 the owner authorised local integration of the accepted workflow code and the Antigravity UI with the adjustable drawer at `d76ecdd`.
+
+On 19 December 2026 the owner accepted [Linux v1.3.0](https://github.com/Keeladin/codex-workbench/releases/tag/v1.3.0) at `68a81ae1209d1a20be56d41cb817b7145231a137`. All 68 checks passed, including the desktop upgrade. All 77 installed files matched the package. The three published assets matched the reviewed files after download. Resolve D50 before automated correction routing in Phase 5.3.
 
 ## Phase 5 engineering checkpoints
 
