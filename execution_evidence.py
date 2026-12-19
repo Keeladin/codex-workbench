@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from hashlib import sha256
 import json
+import event_trace
 from rpc_protocol import valid_id
 
 TERMINAL = {"completed", "interrupted", "failed"}
@@ -240,6 +241,7 @@ class RequestLedger:
         # to reject. Delivery may be uncertain or may re-enter the UI.
         del self._pending[ident]
         self._ambiguous.add(ident)
+        event_trace.conflict(ident)
         return Admission.CONFLICT
 
     def _retire(self, thread, turn, ident):
@@ -253,16 +255,27 @@ class RequestLedger:
         if thread and valid_id(ident):
             self._retire(thread, turn, ident)
 
-    def reply_once(self, rpc, ident, params, payload=None):
+    def reply_once(self, rpc, ident, params, payload=None, *, user=False):
         """Reserve a response before sending. A send error can mean delivery was uncertain."""
         if self.matches(ident, params):
             return False
         self._retire(params.get("threadId"), params.get("turnId"), ident)
+        event_trace.reserve(ident, payload, user=user)
+        self.dispatch_reserved(rpc, ident, payload)
+        return True
+
+    @staticmethod
+    def dispatch_reserved(rpc, ident, payload=None):
+        """One observation point for replies already reserved by admit or reply_once.
+
+        A conflict already invalidated the binding. Reserving it again would
+        suppress the only rejection. Record attempts even if delivery fails.
+        """
+        event_trace.response(ident, payload)
         if payload is None:
             rpc.reject(ident)
         else:
             rpc.respond(ident, payload)
-        return True
 
     def matches(self, ident, params):
         thread, turn = params.get("threadId"), params.get("turnId")

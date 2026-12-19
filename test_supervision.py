@@ -102,6 +102,24 @@ assert not {'gi','workbench','backend','agent_pool_ui','workflow_ui','private_st
         e.remember("a", "completed")
         self.assertEqual(plan(saved), Capture.WITHHOLD)
 
+    def test_configurable_capacity_preserves_roster_and_recovery_guards(self):
+        from supervision import agent_limit, MAX_ROSTER
+        def launch(limit, running, idle=0, uncertain=False):
+            jobs = [state().decide(ExecutionEvidence("t"))] * running
+            jobs += [state(phase="completed",live=False).decide(ExecutionEvidence("t"))] * idle
+            if uncertain:
+                jobs.append(state(phase="unverified").decide(ExecutionEvidence("t")))
+            return Workspace(False, tuple(jobs), False, False).allows_launch(
+                connected=True, capacity=agent_limit({"agent_limit": limit}),
+                roster_limit=MAX_ROSTER, error=False)
+        for limit in (1, 4, 5, 8, 100):
+            self.assertTrue(launch(limit, limit-1))
+            self.assertFalse(launch(limit, limit))
+        self.assertFalse(launch(1, 5))
+        self.assertFalse(launch(100, 4, 96))
+        self.assertTrue(launch(100, 4, 95))
+        self.assertFalse(launch(100, 4, uncertain=True))
+
     def test_parallel_worktree_capacity_and_lock_ownership(self):
         def pool(**changes):
             return Workspace(False, (state(**changes).decide(ExecutionEvidence("t")),), False, False)

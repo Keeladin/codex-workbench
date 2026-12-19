@@ -316,18 +316,22 @@ class SessionController:
         self.excluded_turns.update(identities)
         self.require_recheck()
 
-    def checkpoint(self,turn,*,assigned,activity,complete):
+    def checkpoint_state(self,turn,*,assigned,complete):
         # Live completion clears the active binding. The exact persisted
         # association, when present, is the only source of task ownership.
         ident=turn["id"]
-        terminal=ExecutionState(
+        return ExecutionState(
             thread=self.thread_id, turn=ident, phase=turn["status"], live=False,
             checking=self.operation in ("resume","reconcile"), launching=self.awaiting_launch,
             unresolved=self.state.unresolved or self.turn_id is not None,
             policy_verified=False, activity_complete=complete, assignment=ident if assigned else None,
             linked_task=bool(assigned),
-        ).decide(self.evidence)
-        return terminal.checkpoint(self.thread_id,turn,assigned,activity=activity,complete=complete)
+        )
+
+    def checkpoint(self,turn,*,assigned,activity,complete):
+        terminal=self.checkpoint_state(turn,assigned=assigned,complete=complete)
+        return terminal.decide(self.evidence).checkpoint(
+            self.thread_id,turn,assigned,activity=activity,complete=complete)
 
     def can_checkpoint(self,turn,*,assigned=False):
         """Eligibility only. Storage must also supply the actual activity binding."""

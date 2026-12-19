@@ -21,6 +21,24 @@ class PreferencesTests(unittest.TestCase):
         self.assertEqual(p["shortcuts"]["palette"],"<Control><Shift>p")
         for key,value in (("text_scale",99),("terminal_scale",True),("follow_responses","yes"),("reduce_motion",1),("strong_focus",None)):
             with self.assertRaises(ValueError):validate({**legacy,key:value})
+    def test_concurrent_agent_limit_migration_bounds_and_reload(self):
+        legacy = {"version": 1, "theme": "dark"}
+        self.assertEqual(validate(legacy)["agent_limit"], 4)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "preferences.json"
+            path.write_text(json.dumps(legacy))
+            store = PreferencesStore(path)
+            prefs = store.load()
+            for limit in (1, 5, 12, 100):
+                store.save(dict(prefs, agent_limit=limit))
+                saved = PreferencesStore(path).load()
+                self.assertEqual(saved, dict(prefs, agent_limit=limit))
+            for invalid in (True, False, 0, -1, 101, None, 4.0, "8"):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    store.save(dict(prefs, agent_limit=invalid))
+            self.assertEqual(PreferencesStore(path).load(), saved)
+            self.assertEqual(store.save(defaults())["agent_limit"], 4)
+
     def test_private_atomic_and_conflicting_writes(self):
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/"preferences.json";a=PreferencesStore(path);b=PreferencesStore(path)

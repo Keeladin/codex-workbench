@@ -94,6 +94,7 @@ Use the primary checkout for the findings check. Run build and application check
 | Buffered requests | Resume with B running and A interrupted. Buffer stale A, valid B and already resolved requests. Verify no premature controls, Stop targets B, only B's pending request appears once and B's completion releases the workspace. Repeat with a delayed start for A. |
 | Out-of-order events | Test both foreground and background execution. Old completion after a newer turn starts; old completion after an idle-to-active status but before the new ID; events during reconciliation; bounded conflict retries; no unrelated workspace unlock or checkpoint. |
 | Long history | Confirm old pending identity at the 11/12/13 newer-turn boundary; follow opaque cursors; validate head again after scanning; reject repeated cursor, duplicate IDs, conflicting responses, cap exhaustion and incomplete evidence without unlocking. |
+| Configurable concurrency | Check legacy profiles default to four, failed saves retain the previous value and a raised limit permits a fifth slot. Lower the limit below active usage. Stop and Recheck remain available under their existing rules. Recheck capacity at dispatch and replay against the recorded value. Keep the roster, worktree and uncertainty checks independent. |
 | Concurrent agents | Distinct worktrees, exact interruption, lock retained across restarts, no steering/approval/questions for unidentified or untracked assignments, normal acknowledged assignment still works. |
 | Task ownership | Rejected launch rollback, verified replacement transfers linked task, exact original delegated turn generates one checkpoint; subsequent or ambiguous work generates none automatically. |
 | Archived drafts | Confirm/cancel restore; external archive during disconnection; copy text, attachments and skills without moving original or automatically sending; preserve another new-session draft; previously active/uncertain source remains locked until reconciled. |
@@ -141,3 +142,41 @@ The isolated dpkg test may be BLOCKED in a restricted sandbox that disallows fil
 The automated suite does not replace manual acceptance: finish active turns, close the existing application, upgrade from the verified package, launch through the desktop entry, confirm account and workspace selection, and exercise normal operation before distribution. Keep manual results distinct from automated results.
 
 Windows development stays separate from Linux maintenance until the Linux reference behavior is accepted. On Windows, run equivalent native packaging, filesystem and process integration tests; Linux passing results do not qualify the Windows build.
+
+## Phase 3 event replay
+
+- Keep the Linux v1.1.0 reference immutable. Compare by commit and artifact digest even if builds share a version string.
+- Run `/usr/bin/python3 -B -m unittest test_live_events test_event_trace test_replay_policy test_response_trace test_checkpoint_trace test_question_trace test_decision_trace`. Compare the exact intermediate controls and actions with independent expectations on both surfaces. Check the original unmodified benchmark separately with recording off and on.
+- Exercise opt-in, pause, clear, export failure, retry and private permissions on a disposable native desktop profile. Confirm support reports and packages exclude trace data.
+- Verify that replay rejects dropped, malformed and oversized inputs, mismatched targets, duplicate replies and stale permissions. Require offline replay with no GTK, RPC, account or task-store dependencies.
+- Compare all 120 recorded replies against the transport, including the 96 conflicts. Check uncertain delivery separately. Match checkpoint attempts to the disposable task store before saving. Reject the ten altered copies, a duplicated matching proof and a checkpoint copied into an unlinked completion.
+- Test direct completion and both Stop orders on linked and unlinked assignments. Move the write and proof together, change the entry association and try a premature write. Check legitimate terminal launch replies, recovery and final Git refreshes.
+- Require all 96 recovered completion cases in both supervisors. Vary the reviewer, task link, activity read, final item availability and Stop order. Compare actual writes with attempts. Recheck the original v3 recordings offline and confirm exact Stop remains available without granting interaction to restricted sessions. Reject all 102 single-fact changes and missing delegated assignments.
+- Verify the explicit selection, current permissions and one-shot reservation against the actual RPC attempt. Exercise both supervisors with two eligible requests, all buttons, stale cards, automatic refusals and uncertain transport. Reject contradictions with and without independent expectations. Earlier development formats must fail closed.
+- Run the four explicit-null CLI checks and the 16 controls. Exercise both question buttons, resolution, late callbacks and reused IDs on both surfaces. Confirm answers never enter a trace.
+- Use the [event replay guide](EVENT_REPLAY.md) for reproduction. Report exploratory comparisons separately. Preserve the owner decision for any merge or release.
+
+## Phase 4.1 objective and execution records
+
+- Run the [ledger tests](EXECUTION_LEDGER.md#verification) on a disposable profile and pin the exact candidate. Check the external send count and persisted workflow entries, including crashes on both sides of the write. Verify that reopening alone causes zero sends.
+- Compete for one action and for the last project slot from separate processes. Check usage before and after a timeout, a rejected dispatch, a changed objective version and a restart. Verify original ownership and exact Stop targets independently of interactive access.
+- Change caller, input revision, worktree, connection, request type and decision. Verify conflicts produce no extra effect. Check missing, corrupted, foreign and insecure storage without destroying the original evidence.
+- Keep the 544-case comparison and Phase 3 replay checks unchanged. Verify that private database files, journal files and raw evidence stay out of both packages. Track UI integration and scheduling checks separately.
+- Run the [D29–D31 comparison](RECOVERY_GUARANTEES.md#phase-41-action-lifetime-and-record-consistency) on disposable Git exports, source archives and extracted Debian modules. Preserve the original receipt when authorising another Stop. Prove only one reply can reach transport. Recheck both new and already open handles after injected damage, including legacy profiles. The first successful migration must preserve all receipts.
+- Run the [historical admission comparison](RECOVERY_GUARANTEES.md#phase-41-historical-admission) on the same three formats. Confirm that worktree reuse, contract amendments and protective Stop remain valid while contradictory histories prevent dispatch. Repeat the one-bit check after a successful read.
+- Measure repeated reads on unchanged ledgers at 0, 100 and 500 completed actions. Report the sample count and medians separately from correctness. Measure writer cost and UI responsiveness before routing desktop work through the ledger.
+
+## Phase 4.2 internal API
+
+- Follow the [API exercises](INTERNAL_API.md#engineering-checks) in a disposable profile. Require both desktop callers to preserve the assignment, policy, decision revision and exact Stop target across the worker boundary. Compare ledger observations against transport calls and stored checkpoint IDs.
+- Race two workers for the last slot. Lower capacity while a launch is pending. Interrupt session creation and launch separately. Verify a stale callback or idle observation cannot acquire or release newer work.
+- Keep the Phase 3 and 4.1 comparisons. Run native GTK with orchestration enabled and an instrumented transport. Measure UI timer gaps during slow ledger work. Check installed CLI integration independently.
+- Repeat the [77-case D32–D34 comparison](RECOVERY_GUARANTEES.md#phase-42-dispatch-and-ownership) on all three build formats. Inspect transport calls after worktree changes, verify producer identity after idle recovery and restart, and confirm that edited or refused decisions send exactly once after explicit reselection. Retain the worktree, competing reservation and hashing race controls separately.
+- Run the [68 peer worktree, effect and status cases](RECOVERY_GUARANTEES.md#phase-42-peer-worktrees-and-retired-decisions) on the Git export, source archive and Debian runtime. Keep the original 24 worktree controls. Require one initial launch for an unchanged target, zero attempts after a real target change and no second reservation during refresh. Verify reported retirement causes against the exact action in the ledger.
+
+## Phase 4.3 cycle prevention
+
+- Run `/usr/bin/python3 -B -m unittest -q test_cycle_*.py` on a disposable export and source rebuild. Load the same tests against the extracted runtime. Check the [owner exercise](ORCHESTRATION.md#phase-43-acceptance-plan) on both surfaces.
+- Compare exact transport attempts, assessment history and remaining allowances across Chat, Agents and the API. Require a matching attempt for both Agent starts. Retain the original manual controls, live authority checks and fixed benchmark.
+- Race for the last correction and restart on both sides of commit. An uncertain send permits no automatic retry. An unresolved dispute blocks dependent work. Check usable evidence, partial artifact references and the required owner decision after exhaustion.
+- Damage one record in a disposable plan and test an open and reopened handle. Require zero policy callbacks and sends. Recheck the ordered policy even if the row checksum is recomputed. Preserve earlier profiles until a plan is explicitly defined.

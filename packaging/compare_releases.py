@@ -58,7 +58,7 @@ def recovery(root, total):
                  status="unverified", pending_turns=["T"])
     job = AgentJob(entry)
     limits = session_history.HistoryLimits() if hasattr(session_history, "HistoryLimits") else None
-    owner = Mock(ready=True, workspace_selected=True, pending_steer=None, transport_generation=1,
+    owner = Mock(orchestration=None, preferences={}, ready=True, workspace_selected=True, pending_steer=None, transport_generation=1,
                  history_limits=limits, resolved_requests=ResolvedRequests())
     owner.session.busy = owner.git_inspector.operation = False
     owner.integrations.blocking = owner.workflow.blocking = False
@@ -170,11 +170,12 @@ def foreground_stop(root, total, linked, acknowledged, activity=None):
     if not session.acknowledge_submission(generation, turn) or not session.observe_started(turn):
         raise ValueError("Could not establish the foreground fixture")
     limits = session_history.HistoryLimits() if hasattr(session_history, "HistoryLimits") else None
-    win = Mock(session=session, thread_id="thread", turn_id="T", project=str(project),
+    win = Mock(orchestration=None, _queued_stop=None, session=session, thread_id="thread", turn_id="T", project=str(project),
                transport_generation=1, deferred_events=[], approvals={}, file_previews=FilePreviews(), server_models={},
                models=[], ready=True, pending_submission=None, history_limits=limits)
     win.unresolved_requests.return_value = []
     win.draft_key.return_value = (str(project), "thread")
+    win.controls = MethodType(Workbench.controls, win)
     win.complete_turn = MethodType(Workbench.complete_turn, win)
     panel = win.workflow = Panel()
     panel.owner = win

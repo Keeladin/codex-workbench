@@ -9,14 +9,12 @@ from reconciliation import (new_runtime_activity, RECHECK_PAGE_SIZE, RECHECK_MAX
 from session_history import inspect_execution_history
 from agent_activity import TurnActivity
 from permission_policy import FilePreviews
-from supervision import ExecutionState
+from supervision import ExecutionState, MAX_ROSTER
 from execution_evidence import ExecutionEvidence, TERMINAL
 from execution_flow import Phase
 
 ROLES=("Planner","Implementer","Reviewer","Tester","Custom")
 ACTIVE={"creating","starting","running","interrupting","unverified"}
-MAX_AGENTS=4
-MAX_ROSTER=100
 RUNTIME_STATES={"unknown","active","idle","systemError"}
 
 
@@ -161,7 +159,7 @@ class AgentJob:
     def unresolved(self):return bool(self.data.get("pending_turns") or self.data.get("pending_overflow") or self.data.get("unbound_activity"))
 
     @property
-    def authority(self):
+    def state(self):
         d=self.data
         # Terminal commit can run while the adapter is draining its buffer.
         # The pool keeps the UI lock until the entire check has returned.
@@ -173,7 +171,11 @@ class AgentJob:
             assignment=d["assignment_turn"], disputed=bool(d.get("outcome_conflict")),
             superseded=bool(d.get("untracked_turn") or d.get("checkpoint_superseded")),
             linked_task=bool(d.get("task")),
-        ).decide(self.evidence)
+        )
+
+    @property
+    def authority(self):
+        return self.state.decide(self.evidence)
 
     @property
     def active(self):return self.authority.occupied

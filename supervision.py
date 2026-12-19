@@ -10,6 +10,19 @@ from enum import Enum, auto
 from execution_evidence import ExecutionEvidence, ExecutionRecord, TERMINAL
 from permission_policy import FILE_APPROVAL, REVIEWABLE
 
+# The registry includes past jobs. Only occupied jobs use concurrency slots.
+DEFAULT_AGENT_LIMIT = 4
+MAX_ROSTER = 100
+
+
+def agent_limit(preferences):
+    """Read the owner setting, including profiles saved before it existed."""
+    value = preferences.get("agent_limit", DEFAULT_AGENT_LIMIT)
+    if type(value) is not int or not 1 <= value <= MAX_ROSTER:
+        raise ValueError("Invalid concurrent agent limit")
+    return value
+
+
 # Both adapters use the same phases. Only quiescent states release occupancy.
 QUIESCENT = TERMINAL | {"idle", "not-started", "idle-unconfirmed"}
 

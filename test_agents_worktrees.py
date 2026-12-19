@@ -5,7 +5,7 @@ import subprocess
 import unittest
 from agent_pool_model import AgentStore,AgentJob,new_agent,verify_thread
 from worktree_model import (Worktree,parse_worktrees,inventory,create_plan,create,remove,
-                            compare,merge,validate_target)
+                            compare,merge,validate_target,watch_target)
 from workflow_model import record
 
 
@@ -21,6 +21,50 @@ class WorktreeTests(unittest.TestCase):
         self.dest=self.root.parent/"worker tree"
     def git(self,cwd,*args):
         return subprocess.check_output(["git","-C",str(cwd),*args],stderr=subprocess.DEVNULL,text=True).strip()
+
+    def packed_tree(self):
+        tree = create(self.root, create_plan(self.root, self.dest, "codex/review"))
+        self.peer = self.root.parent / "peer"
+        self.git(self.root, "worktree", "add", "-b", "codex/peer", str(self.peer))
+        self.git(self.root, "pack-refs", "--all", "--prune")
+        directory = self.root / ".git" / "refs" / "heads" / "codex"
+        self.assertFalse(directory.exists())
+        return tree, directory
+
+    def test_peer_commit_during_worker_validation_extends_watch(self):
+        tree, directory = self.packed_tree()
+        checks = []
+
+        def validate():
+            checks.append(validate_target(self.root, tree.path, tree, True))
+            if len(checks) == 1:
+                self.git(self.peer, "commit", "--allow-empty", "-m", "Advance peer")
+            return True
+
+        with watch_target(self.root, tree) as watch:
+            self.assertTrue(watch.recheck(validate))
+            self.assertEqual(checks, [tree, tree])
+            self.assertTrue((directory / "peer").is_file())
+            (directory / "review").write_text(tree.head + "\n")
+            self.assertFalse(watch.unchanged())
+            self.assertFalse(watch.needs_refresh)
+
+    def test_new_target_ref_even_at_same_commit_is_not_peer_evidence(self):
+        tree, directory = self.packed_tree()
+        with watch_target(self.root, tree) as watch:
+            directory.mkdir()
+            (directory / "review").write_text(tree.head + "\n")
+            self.assertEqual(validate_target(self.root, tree.path, tree, True), tree)
+            self.assertFalse(watch.recheck(lambda: True))
+
+    def test_peer_creation_does_not_mask_a_transient_lock(self):
+        tree, directory = self.packed_tree()
+        with watch_target(self.root, tree) as watch:
+            directory.mkdir()
+            self.git(self.root, "worktree", "lock", tree.path)
+            self.git(self.root, "worktree", "unlock", tree.path)
+            self.assertFalse(watch.unchanged())
+            self.assertFalse(watch.needs_refresh)
 
     def test_create_isolate_compare_merge_remove_retains_branch(self):
         item=create(self.root,create_plan(self.root,self.dest,"agent-one"))

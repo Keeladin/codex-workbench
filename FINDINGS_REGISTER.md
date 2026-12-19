@@ -21,6 +21,39 @@ This is the original intake for each issue. Use `list` for the current dispositi
 | D19 | Phase 2.3 | G02 | A command approval button stayed enabled after the operation evidence limit made the command unverifiable | Low · backlog |
 | D20 | 1.1.0 | Packaging | Installed documentation refers to files only present in the source archive | Low · documentation pass |
 | D21 | 1.1.0 | GTK startup | The optional GUI diagnostic crashed once during icon lookup | Medium · next Linux maintenance build |
+| D22 | Phase 3 | G02 | A disputed RPC was rejected without recording the attempt | Medium · failed acceptance |
+| D23 | Phase 3 | G02, G03 | Replay allowed a checkpoint aimed at unrelated work or lacking a task binding | Medium · failed acceptance |
+| D24 | Phase 3 | Replay inputs | An explicit null expectations file claimed an independent match | Medium · failed acceptance |
+| D25 | Phase 3 | G02 | Submit and Skip appeared identical in recordings | Low · exploratory |
+| D26 | Phase 3 | G02 | A late question callback invalidated an Agents trace | Medium · exploratory |
+| D27 | Phase 3.1 | G02 | Replay accepted a response inconsistent with the selected action, permission or request | Medium · failed acceptance |
+| D28 | Phase 3.2 | G02, G03 | Replay rejected valid Chat checkpoints after interaction was restricted during recovery | Medium · failed acceptance |
+| D29 | Phase 4.1 | G01 | A definitive refusal prevented a fresh Stop on the same running turn | High · hold |
+| D30 | Phase 4.1 | G02 | A queued approval prevented a replacement refusal before dispatch | Medium · exploratory |
+| D31 | Phase 4.1 | Ledger integrity | Contradictory rows permitted duplicate steering, excess reservations or impossible assignment histories | High · failed acceptance |
+| D32 | Phase 4.2 | Artifact ownership | A completed assignment could register a later worker's output after idle recovery | High · failed acceptance |
+| D33 | Phase 4.2 | Decision lifetime | A reply vetoed before reservation could block an explicit correction or refusal | Medium · failed acceptance |
+| D34 | Phase 4.2 | Worktree eligibility | A queued writable launch could reach transport after the worktree became locked or detached | High · failed acceptance |
+| D35 | Phase 4.2 | Worktree eligibility | A peer commit recreated a shared branch directory and cancelled another valid launch | Medium · failed acceptance |
+| D36 | Phase 4.2 | Decision diagnostics | Status hid the difference between a withheld, withdrawn and superseded reply | Low · maintenance |
+| D37 | Phase 4.3 | Owner authority | Pending callbacks could send after withdrawal | Critical · hold |
+| D38 | Phase 4.3 | Amendment | Unsent work blocked a successor | High · hold |
+| D39 | Phase 4.3 | Client lease | Queued session conflicted after reconnect | High · hold |
+| D40 | Phase 4.3 | Action identity | Collisions consumed a correction | Medium · hold |
+| D41 | Phase 4.3 | Baseline | Chat withheld an exact Git pin | Medium · hold |
+| D42 | Phase 4.3 | Identifiers | Derived IDs could exceed the supported length | Low · exploratory |
+| D43 | Phase 4.3 | Usage | Desktop prompts lacked an explicit charge | High · hold |
+| D44 | Phase 4.3 | Worktree notifications | Unrelated changes in a later batch withheld valid launches | Medium · hold |
+
+Independent review of `b15effa` closed D32–D34. Keep the [peer worktree and status comparisons](RECOVERY_GUARANTEES.md#phase-42-peer-worktrees-and-retired-decisions) separate from those original cases.
+
+The [Phase 4.2 comparison](RECOVERY_GUARANTEES.md#phase-42-dispatch-and-ownership) covers the three findings on the same engineering builds. Keep independent verification separate from developer retesting.
+
+The [Phase 4.1 correction matrix](RECOVERY_GUARANTEES.md#phase-41-action-lifetime-and-record-consistency) distinguishes the new ledger cases from established desktop behaviour. Independent review of `2cd1756` closed D29 and D30 and reopened D31. The [historical admission checks](RECOVERY_GUARANTEES.md#phase-41-historical-admission) cover the remaining failures. Independent review of `1e32bc0` closed D31. The owner accepted [Phase 4.1](ORCHESTRATION.md#phase-41-acceptance). Preserve D29–D31 during [desktop integration](INTERNAL_API.md).
+
+The [Phase 3.1 developer comparison](RECOVERY_GUARANTEES.md#phase-31-decision-evidence) records the matched tests for D22–D26. Independent review of `0aa55fb` closed D22, D24, D25 and D26. It reopened D23 for completion before a Stop reply and added D27. See the [Phase 3.2 comparison](RECOVERY_GUARANTEES.md#phase-32-decision-verification) for paired controls. Independent review of `cdfae94` closed D27 and confirmed the D23 corrections. The developer has recorded the formal D23 investigation and fix on the original commits for reviewer verification.
+
+D28 appeared between `0aa55fb` and `cdfae94`. The [Phase 3.3 comparison](RECOVERY_GUARANTEES.md#phase-33-recovered-task-ownership) preserves the failing and passing cases. Independent review closed D23 and D28 on the accepted Phase 3 baseline at `e9816ae`. Check the saved task before repeating any work solely because a replay failed.
 
 The independent review of `f9efc63` found the same failures on `29d05c4`. Their introduction is unknown. The original 48 comparisons all passed on the candidate. Another 21 of 38 exploratory cases passed. Keep these groups separate and preserve the original fixtures for the next correction.
 

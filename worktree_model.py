@@ -1,8 +1,10 @@
 """Bounded, explicit Git worktree operations. Never force-remove or delete branches."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import stat
 
 from git_actions import checked, redact_git_text
 from git_repository import repo_root, local_branch, branch_tip, current_tip, require_clean, merge_branch
@@ -73,6 +75,157 @@ def validate_target(anchor, path, expected=None, writable=False):
     if writable and (item.main or target==root or item.detached or item.locked or not item.branch):
         raise ValueError("Workspace-write agents require a separate, unlocked, branch-based linked worktree.")
     return item
+
+
+# Linux inotify changes are visible to a nonblocking read even when GTK has
+# not yet processed a single event. A GLib file-monitor callback could itself
+# be queued behind the send it is meant to prevent.
+class _TargetWatch:
+    def __init__(self):
+        import ctypes
+        from threading import Lock
+        self._lock = Lock()
+        self._entries = {}
+        self._missing = None
+        self.needs_refresh = False
+        libc = ctypes.CDLL(None, use_errno=True)
+        self._add = libc.inotify_add_watch
+        self._add.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
+        self._fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if self._fd < 0:
+            raise OSError(ctypes.get_errno(), "Cannot monitor Git worktree")
+
+    def close(self):
+        with self._lock:
+            os.close(self._fd)
+            self._fd = -1
+
+    def watch(self, directory, *names):
+        import ctypes
+        # Modify, attrib, move from/to, create, delete, delete self, move self.
+        mask = 0x002 | 0x004 | 0x040 | 0x080 | 0x100 | 0x200 | 0x400 | 0x800
+        wd = self._add(self._fd, os.fsencode(directory), mask)
+        if wd < 0:
+            raise OSError(ctypes.get_errno(), "Cannot watch worktree metadata")
+        self._entries.setdefault(wd, set()).update(map(os.fsencode, names))
+        return wd
+
+    def watch_branch(self, parent, parts):
+        """Follow the loose ref path up to the first missing directory."""
+        self._missing = None
+        for i, name in enumerate(parts[:-1]):
+            wd = self.watch(parent, name)
+            parent = parent / name
+            try:
+                mode = parent.lstat().st_mode
+            except FileNotFoundError:
+                self._missing = (wd, os.fsencode(name))
+                self._suffix = (parent, parts[i + 1:])
+                return
+            if not stat.S_ISDIR(mode):
+                raise ValueError("Invalid Git branch directory")
+        self.watch(parent, parts[-1])
+
+    def recheck(self, validate):
+        """Run on the worker, including if a peer committed during validation."""
+        for _ in range(2):
+            if self.needs_refresh and not self._extend():
+                return False
+            if validate() is not True:
+                return False
+            if self.unchanged():
+                return True
+            if not self.needs_refresh:
+                return False
+        return False
+
+    def _extend(self):
+        """Retain all earlier watches while extending a packed ref path."""
+        self.needs_refresh = False
+        parent, parts = self._suffix
+        if not stat.S_ISDIR(parent.lstat().st_mode):
+            return False
+        self.watch_branch(parent, parts)
+        # A peer may have created the shared directory. The selected loose
+        # ref must still be absent, even if it would point at the same SHA.
+        try:
+            parent.joinpath(*parts).lstat()
+        except FileNotFoundError:
+            return True
+        return False
+
+    def watch_path(self, directory, *names):
+        # Renaming a parent leaves a watch on the leaf inode intact. Monitor
+        # the path bindings too, ignoring changes to sibling paths.
+        for part in reversed(directory.parents):
+            self.watch(part, directory.relative_to(part).parts[0])
+        self.watch(directory, *names)
+
+    def unchanged(self):
+        """Final GTK check. No Git calls, path access or blocking reads."""
+        import struct
+        if self.needs_refresh:
+            return False
+        extend = False
+        with self._lock:
+            if self._fd < 0:
+                return False
+            # Linux returns whole records. Leave room for a 16-byte header
+            # and NAME_MAX + NUL before treating a short batch as drained.
+            # Bound the work on GTK even when the queue stays saturated.
+            for index, limit in enumerate((65536, 4096, 65536, 65536)):
+                try:
+                    events = os.read(self._fd, limit)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    return False
+                if not events:
+                    return False
+                offset = 0
+                while offset < len(events):
+                    if len(events) - offset < 16:
+                        return False
+                    wd, mask, _, size = struct.unpack_from("iIII", events, offset)
+                    offset += 16
+                    if (not size or size > 256 or size % 16 or offset + size > len(events)
+                            or wd not in self._entries or mask & (0x4000 | 0x8000)):
+                        return False
+                    name, nul, _ = events[offset:offset + size].partition(b"\0")
+                    offset += size
+                    if not name or not nul:
+                        return False
+                    if name in self._entries[wd]:
+                        if (wd, name) != self._missing or mask != (0x100 | 0x40000000):
+                            return False
+                        extend = True
+                if index and limit - len(events) >= 272:
+                    break
+            else:
+                return False
+        self.needs_refresh = extend
+        return not extend
+
+
+@contextmanager
+def watch_target(anchor, expected):
+    """Arm before preflight. Check after Git validation and again before send."""
+    watch = _TargetWatch()
+    try:
+        for root in {Path(anchor), Path(expected.path)}:
+            watch.watch_path(root, ".git")
+            admin = checked(root, ["rev-parse", "--absolute-git-dir"], limit=8192)
+            directory = Path(os.fsdecode(admin.rstrip(b"\n")))
+            watch.watch_path(directory, "HEAD", "locked", "commondir", "gitdir", "config.worktree")
+        common = Path(common_dir(anchor))
+        watch.watch_path(common, "config", "packed-refs", "refs", "reftable", "worktrees")
+        if (common / "reftable").is_dir():
+            watch.watch(common / "reftable", "tables.list")
+        if expected.branch:
+            watch.watch_branch(common, ("refs", "heads", *expected.branch.split("/")))
+        yield watch
+    finally:
+        watch.close()
 
 
 def destination(trees, path):

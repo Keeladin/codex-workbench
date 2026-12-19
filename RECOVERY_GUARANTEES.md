@@ -2,6 +2,10 @@
 
 Use this register before changing execution supervision, saved history, approvals or agent activity. Each row identifies a failure that has a permanent test. For a new defect, first reproduce it on the reported build with a control case. Record the first failing version only when an earlier version passed the same test. Keep the original fixture when adding neighbouring cases.
 
+## Phase 4.3 planned attempts
+
+The owner defines prerequisites once. After a failed build, changing the assignee, alternating earlier remedies or restarting cannot authorise an extra attempt. A missing or disputed result pauses dependent criteria. A confirmed result and the remaining allowances survive a handover. Check the [shared rules](cycle_policy.py) against the [policy tests](test_cycle_policy.py), [process and storage tests](test_cycle_integrity.py), [worker races](test_cycle_api.py) and [desktop comparison](test_cycle_desktop.py). Preserve the existing launch benchmark unchanged.
+
 ## Architectural guarantees
 
 Each independent review starts with this table. Each row describes an observable result, shared code that enforces it and the point at which the operator can act. Keep the IDs stable across releases.
@@ -41,6 +45,29 @@ The first observed version is evidence of a failure by that version. A regressio
 | D17 | G02 | An in-flight read could overwrite live patch B with stale A. The operation check compared the file type after replacing the revision. | Phase 2.3 compares exact immutable revisions before replacement, keeps conflicts across reads and applies resume notices once in order. |
 | D18 | G02 | Completed file operations exhausted 512 preview slots. A separate path ignored a fresh completion for a pinned patch after a failed read. | Phase 2.3 frees payloads. Phase 2.4 retires the exact completed revision even if it never became actionable. Test late active replay and a racing older completion separately. |
 | D19 | G02 | When retention filled, the click guard rejected a command that still looked actionable. | Refresh requests without item evidence at the transition. Show why acceptance is unavailable, preserve decline and keep observed commands usable. |
+| D22 | G02 | Conflict retirement skipped the trace hook on the direct rejection path. | Record both transport paths after reservation. Match each conflict to its one rejection even when dispatch fails. |
+| D23 | G02, G03 | General execution capability at frame boundaries did not describe the exact write. | Match task, activity, thread, turn and outcome to authorisation at capture and to the assignment before dispatch or at launch. Apply the same check to a delayed Stop reply. Match a refresh to its original saved record. |
+| D24 | Replay | A null document was treated as omission of the expectations argument. | Use an explicit sentinel for absence and require a complete array for a supplied oracle. |
+| D25 | G02 | Two valid question actions were represented by the same class. | Distinguish answer and skip while omitting all answer content. |
+| D26 | G02 | A queued callback lost its originating job after request retirement. | Use the original question card and job. Never apply a stale callback to a replacement. |
+| D27 | G02 | A response could agree with an available action while contradicting the actual click. | Check every user choice against the selected request, permission, ledger reservation and matching attempt. Check automatic refusals separately. |
+| D28 | G02, G03 | The entry check conflated interactive assignment with ownership of a recovered result. | Require exact persisted task, thread and turn evidence for a resumed Chat turn without a live assignment. Verify terminal eligibility separately. Never grant interaction from task ownership. |
+| D29 | G01 | A Stop attempt occupied the run's only slot after a definitive refusal. | Retain the refused receipt. Require a new attempt and fresh supervision of the exact running turn, including after revocation. |
+| D30 | G02 | The queued intention and the irreversible reply reservation shared a lifetime. | Atomically supersede only the scoped unsent decision with a refusal. Preserve the original ID and one-shot dispatch. |
+| D31 | Ledger integrity | Storage checks accepted inconsistent dispatch states or understated reservations. | Replay each assignment and reservation against the rules in force at that point. Check scope, identity, lifetime, capacity, worktree and conversation ownership, releases, units and receipts before acting. |
+| D32 | Artifact ownership | Recovery released a later worker's slot and erased the practical effect of its worktree use. | Consult launch reservations before and after hashing. An idle observation without a verified outcome cannot return authorship to a previous worker. |
+| D33 | Decision lifetime | A queued, obsolete reply blocked the next explicit selection. | Retire the exact unreserved intent atomically. Preserve request ownership, reservations, uncertain sends and concurrent winners. |
+| D34 | Worktree eligibility | The approved Git identity could change between worker validation and transport. | Repeat Git validation on the worker and check for intervening changes at the final UI send for session creation and launch. |
+| D35 | Concurrent worktrees | A peer agent on a packed branch recreated a shared directory and blocked a valid launch. | Extend the watch and verify the approved branch on the worker. Check UI authority again under the original reservation before any send. |
+| D36 | Decision diagnostics | The status summary lost the cause of a reply's retirement. | Match the last event for the exact action in the ordered ledger before and after reopening. Keep the retired state. |
+| D37 | Owner authority | Pending callbacks could send after withdrawal | Hold both UI hops and change authority. Compare Stop and unchanged controls. |
+| D38 | Amendment | Unsent work blocked a successor | Reopen after amendment. Replace only unreserved attempts without refunds. |
+| D39 | Client lease | Queued session conflicted after reconnect | Fence the old client and retry explicitly. Require one session. |
+| D40 | Action identity | Collisions consumed a correction | Race identical and distinct IDs. Count sends and debits. |
+| D41 | Baseline | Chat withheld an exact Git pin | Compare exact, incorrect and changed heads across callers. |
+| D42 | Identifiers | Derived IDs could exceed the supported length | Exercise both sides of each prefix limit. |
+| D43 | Usage | Desktop prompts lacked an explicit charge | Compare metered, free, omitted and exhausted costs after reopening. |
+| D44 | Concurrent worktrees | A second unrelated event blocked a valid launch. | Classify all batches. Preserve vetoes for target changes, overflow and lost watches. |
 
 ## Supervision branch
 
@@ -198,6 +225,92 @@ D20 stays with the packaging maintainer for the next documentation pass. Use the
 
 ## Verification matrix
 
+### Phase 4.3 corrective checks
+
+Review of `3dc6df2` placed six acceptance issues on hold. D42 is exploratory. Keep independent closure separate from developer checks.
+
+| Tests | Required evidence |
+| --- | --- |
+| test_cycle_desktop | D39 live peer cannot displace a queued client, D41 exact writable Chat pin, D44 target versus unrelated changes in later batches |
+| test_cycle_desktop | D37 no send after revocation, D39 one creation, D41 exact pin, D42 controlled rejection, D43 durable prompt units |
+| test_cycle_policy | D38 amended history without refunds, D40 conflicting ID without a second assignment |
+| Independent comparison | Repeat the original review across Git, rebuilt source and Debian payload. Pass explicit prompt costs for the metered comparison and retain omitted-cost controls. |
+
+### Phase 4.1 historical admission
+
+Independent review of `2cd1756` closed D29 and D30. D31 remained open when individually plausible records described an impossible sequence. Run the same checks against both schemas, both callers and both existing and reopened stores. Compare each Git export, packaged source and extracted Debian runtime separately.
+
+| Developer comparison | `2cd1756` | Shared admission |
+| --- | --- | --- |
+| Rejected impossible histories across four injected faults | 0/32 | 32/32 |
+| Matched controls | 44/44 | 44/44 |
+| Legitimate reuse, tighter contracts and protective Stop | 4/4 | 4/4 |
+| Concurrent decisions per build format | 14/14 | 14/14 |
+
+Keep `test_ledger_admission.py` and `test_ledger_integrity.py` in the permanent suite. Test overlapping worktrees and conversations even after the first holder finishes. Compare the registration timestamp with the original start. Check the effective capacity when each launch was reserved and the delegation depth under the contract that authorised it. Reject a reservation that crosses expiry. Confirm a warm read still detects a one-bit change. Require zero new sends, zero policy callbacks and unchanged database bytes on a contradiction. Retain the previous comparison below. Independent retesting decides closure.
+
+### Phase 4.1 action lifetime and record consistency
+
+The original ledger was isolated from the working desktop. The independent fixtures failed on `8d58486` while the corresponding desktop controls passed. These are foundation defects. The storage cases inject damage into a disposable profile. Ordinary process interruption passed.
+
+| Matched check | Original developer reproduction | Required result |
+| --- | ---: | ---: |
+| D29 fresh Stop, definitive rejection and uncertain delivery | 32/48 | 48/48 |
+| D30 new refusal, queued or vetoed approval, possible delivery | 32/64 | 64/64 |
+| D31 accounting, state rollback, single-bit changes and controls | 4/10 | 10/10 |
+| Process interruption across the six action families | 47/47 | 47/47 |
+
+Keep both callers and linkage modes. Race two fresh Stops after rejection, and race the original approval against its replacement. Assert the actual transport count and retained outcomes after reopening. Verify that a late receipt cannot change the winning action. For a contradictory store, require zero additional sends, no change to the original bytes and no permission callback. Repeat the previous schema cases with and without damage. Use `test_ledger_lifetime.py` and `test_ledger_integrity.py` alongside the original crash and storage controls. Independent review determines closure.
+
+
+### Phase 3.3 recovered task ownership
+
+The independent reviewer reproduced a regression in `cdfae94`. On a limited Chat resume, a matching checkpoint reached the task store, but offline replay rejected the unedited trace. The same fixtures passed on `0aa55fb`. The original v3 recordings from the 96 developer control runs also replay successfully with the corrected verifier. No recapture or permission change is required.
+
+| Developer comparison | `0aa55fb` | `cdfae94` | Phase 3.3 |
+| --- | ---: | ---: | ---: |
+| Original reviewer setting | 48/48 | 45/48 | 48/48 |
+| Reviewer changed during resume | 48/48 | 39/48 | 48/48 |
+| Chat | 48/48 | 36/48 | 48/48 |
+| Agents | 48/48 | 48/48 | 48/48 |
+
+The rows group the same 96 cases in two ways. Cross both surfaces with linked and unlinked work, successful and failed activity reads, full and metadata-only completions, direct completion and both Stop orders. Each of the three builds recorded the same 30 task writes. All 96 allowed exact Stop after recovery, 72 withheld interaction and none sent an approval or rejection. Compare the individual records as well as the totals.
+
+Keep `RecoveredCheckpointTrace` in `test_checkpoint_trace.py` as a required test. For each restriction and each completion order, change one of 17 facts in an otherwise valid Chat recording. All 102 copies must fail. Keep the original D23 and D27 cases, independent expectations and the fixed benchmark separate. Require independent confirmation on the exact candidate.
+
+### Phase 3.2 decision verification
+
+Independent review of `0aa55fb` confirmed the original 158 cases and found two further offline verification failures. Both live adapters issued the expected replies and task writes in the same fixtures. Developer retest used the unchanged private drivers with the same disposable stores and mock transports. Each altered copy must fail without an external expectations file.
+
+| Required observation | `0aa55fb` | Phase 3.2 |
+| --- | ---: | ---: |
+| D23 reject altered checkpoints at direct completion | 8/8 | 8/8 |
+| D23 reject altered checkpoints at a delayed Stop reply | 4/8 | 8/8 |
+| D27 reject a stale reply, unknown target or changed action | 4/18 | 18/18 |
+| D27 reject held or retired permissions | 4/12 | 12/12 |
+| D27 reject redirection to another eligible request | 0/6 | 6/6 |
+| D27 reject duplicate responses | 6/6 | 6/6 |
+| Original Phase 3 comparison | 158/158 | 158/158 |
+| Native question reuse controls | 16/16 | 16/16 |
+
+Keep the launch benchmark separate. `test_checkpoint_trace.py` also moves a write and proof to each earlier Stop boundary. All eight premature writes must fail. A terminal launch can bind and finish within one reply. Recovered assignments and exact stored refreshes must still work. `test_decision_trace.py` includes detached buttons, automatic refusals and failed delivery. Independent retesting on the exact candidate is required.
+
+### Phase 3.1 decision evidence
+
+The independent review used `f026e57` as its candidate. Developer reproduction and retest used that commit as the control. Each entry below counts a passing observation on the same private driver. The rows total 158 checks. The ten modified checkpoint copies are assertions within the four checkpoint cases. The native question rows include both D25 and D26.
+
+| Check | Original | Corrected | Permanent coverage |
+| --- | ---: | ---: | --- |
+| Response attempts and transport calls | 24/120 | 120/120 | `test_response_trace.py` |
+| Direct decline, conflict and uncertain delivery | 2/6 | 6/6 | `test_response_trace.py` |
+| Checkpoint scope and task binding | 0/4 | 4/4 | `test_checkpoint_trace.py` |
+| Independent oracle handling | 16/20 | 20/20 | `test_event_trace.py` |
+| Native question controls and retired callbacks | 3/8 | 8/8 | `test_question_trace.py` plus native review |
+
+Compare store attempts before persistence. Recovery may save a previously verified turn after the live binding is cleared. A final Git refresh updates only an existing checkpoint. Include refused writes, duplicate evidence, mismatched targets, unlinked and superseded work, request-ID reuse and recorder failure. Keep this group separate from the 544-case benchmark. Independent review confirmed all 158 original cases on the Phase 3.1 commit.
+
+### Earlier desktop comparison
+
 The desktop comparison below uses the 1.0.16 runner on both releases. Counts are passing cases out of the cases in that group. These fixtures exercise selected boundaries. Continue running the other checks below and the full [release checklist](RELEASE_ACCEPTANCE.md).
 
 | ID | Required cases | 1.0.15 | 1.0.16 | Scope |
@@ -332,3 +445,53 @@ The text report groups results by rule. The optional `--json` report includes th
 | Conflicting evidence, missing ownership and later independent work cannot generate handovers after restart. | [Workflow](test_workflow.py) checks `test_disputed_capture_stays_retired_in_fresh_process` and `test_newer_work_during_shutdown_retires_only_pending_checkpoint`. |
 | Follow cursors to pending turns. Reject repeated cursors, conflicting pages and expired checks. Preserve the transport and memory limits. | [Offline](test_agents_worktrees.py) checks `test_paginated_recheck_boundary_and_bounded_history`. [CLI](test_app_server_lifecycle.py) checks `adaptive CLI history` over 2,288 messages and 27 MB. [GTK](smoke_ui.py) checks `isolated lifecycle deadline`. |
 | Restore archived agents only after explicit confirmation of the same record. Keep drafts and task links scoped to their workspace. | [GTK](smoke_ui.py) checks `archived agent exact restore` and `draft menu`. |
+
+### Phase 4.2 desktop recovery
+
+Independent review closed D31 at `1e32bc0`. All 32 inconsistent histories were rejected without an authorisation callback, transport attempt or database change. The owner accepted this Phase 4.1 baseline. Keep the earlier negative cases and matched controls on all three distribution formats.
+
+| Boundary | Required guarantee |
+| --- | --- |
+| Session creation and lost launch | Keep live client ownership, fence a replaced transport and never automatically repeat a prompt. |
+| Uncertain or conflicting evidence | Check the exact pre-probe claim before releasing capacity. Unattributed idle produces no completion or task receipt. |
+| Reused turn ID | Withhold ownership until the durable receipt and current execution agree. |
+| Decision changed while waiting | Revalidate at the final send. A proven unsent decision can yield to refusal. Uncertain delivery remains reserved. |
+| Saved handover | Verify the original task, workspace and stored entry before recording a receipt. |
+
+Run the [internal API checks](INTERNAL_API.md#engineering-checks) alongside the fixed comparisons. Inspect intermediate controls and effects on both desktop surfaces.
+
+Two developer controls protect the desktop integration. First, reopen without loading the older turn page, inject an already used turn ID as a launch reply and compare it with a fresh ID. A premature callback used to expose success before the ledger rejected the duplicate. Both supervisors now wait for the durable receipt (`test_orchestration_receipts.py`). Second, close between queueing Stop and reserving transport. A fresh click used to collide with the queued intent. Preserve that identical unsent intent across restart, require another explicit click and leave an already reserved Stop alone (`test_orchestration_recovery.py`). These checks extend the D29 safeguards.
+
+### Phase 4.2 dispatch and ownership
+
+The first confirmed failing build is `b1df1c1`. The original 77 independent cases form a separate comparison from the 544 launch cases. Repeat them against each Git export, unpacked source and Debian runtime. Compare the effects for each named case. The corrective column records the developer retest. Closure requires independent verification.
+
+| Case | b1df1c1 | Corrective build |
+| --- | ---: | ---: |
+| D34 · worktree changes and controls | 4/8 | 8/8 |
+| D32 · producer identity and reuse | 28/36 | 36/36 |
+| D33 · edited answers | 10/12 | 12/12 |
+| D33 · changed evidence and refusals | 14/18 | 18/18 |
+| Exact Stop and capacity controls | 3/3 | 3/3 |
+| Total | 59/77 | 77/77 |
+
+- [Worktree dispatch](test_orchestration_agents.py) covers both UI waits and both Git launch steps. Include temporary locks, replaced parents and packed branches. Unchanged worktrees and unrelated branch updates must remain usable.
+- [Artifact tests](test_orchestration_artifacts.py) include reuse during hashing and an earlier immutable receipt. Check confirmed launches and lost acknowledgements across restart. Contrast them with a queued or definitively rejected launch.
+- [Worker tests](test_orchestration_api.py) and [ledger tests](test_ledger_idle.py) check the new selection, competing claims and replay. Require zero sends for an obsolete reply, one for a valid fresh choice and no release after uncertain delivery.
+
+### Phase 4.2 peer worktrees and retired decisions
+
+The original D32–D34 comparison passed independent review on `b15effa`. That revision introduced D35. After packing and pruning the refs for `codex/review` and `codex/peer`, the peer's first commit creates a shared directory. It previously caused the reviewed launch to stop even though Git still reported an eligible worktree. Before monitoring, those four valid launches passed on `b1df1c1`, but eight actual target changes escaped detection. Require both outcomes to be correct together.
+
+| Independent driver group | b15effa | Developer correction |
+| --- | ---: | ---: |
+| Packed peer updates | 0/4 | 4/4 |
+| Other valid worktree controls | 12/12 | 12/12 |
+| Changed target or missing monitor | 12/12 | 12/12 |
+| Artifact ownership and reply controls | 32/32 | 32/32 |
+| Status and reconciliation | 4/8 | 8/8 |
+| Total | 60/68 | 68/68 |
+
+Test all three build formats. The [desktop launch tests](test_orchestration_agents.py) hold session creation and prompt launch at preflight and at the final UI callback. Repeat with a deeper prefix, simultaneous changes and a target commit at the extra callback. [Monitor tests](test_agents_worktrees.py) cover a peer update during Git validation, a new loose target ref at the same commit and a transient lock. The [API tests](test_orchestration_api.py) check the single reservation, the refresh limit, loss of monitoring and ambiguous transport.
+
+D36 affected the summary of a retired reply. The detailed history kept the original facts. The [ledger tests](test_ledger_idle.py) compare both callers before and after reopening. An old decision must retain its own last event after a fresh refusal. The underlying state remains `superseded` in all three retirement cases. Keep independent closure in the private register.

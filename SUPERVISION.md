@@ -106,6 +106,13 @@ An occupied worktree prevents switching the shared workspace. An independent
 verified agent can run concurrently within capacity. Unresolved supervision
 blocks another launch. The worktree adapter still checks path isolation.
 
+The saved concurrency limit applies when admitting a new job, including after
+an asynchronous worktree check. A creating job already occupies its slot.
+Lowering the limit leaves all admitted jobs and their exact controls intact.
+The roster also counts inactive records. A full roster blocks new launches
+even when execution slots remain. Both Chat and Agents record the current
+limit in each workspace snapshot for offline replay.
+
 ## Transitions with safety implications
 
 1. **Request admission** happens before routing or buffering. Preserve a
@@ -191,10 +198,34 @@ state, outgoing decisions and task linkage at every observation. The adapter
 fixtures use mock transports and disposable profiles. See the
 [comparison matrix](RECOVERY_GUARANTEES.md#phase-two-event-ordering).
 
-### Remaining boundaries
+## Phase 3 · Shared live delivery and replay
 
-The application still owns transport delivery, GTK scheduling and rendering.
-The adapters apply effects to the draft, agent registry, review aliases,
-worktrees and workflow store. They also retain their live event handlers
-outside launch and recovery. Existing file formats and version numbers are
-unchanged. This development branch requires independent review before merge.
+Both supervisors enter through `live_events.dispatch`. Validate the envelope, choose the owning surface, bind a request once per connection and plan its delivery before changing controls. Thread, turn, request and operation identities remain distinct. A resolution retires the decision while execution evidence still matters. An invalid item cannot become a usable preview. Draining a buffered decision preserves its original owner and skips new request admission.
+
+The adapters continue to apply effects to GTK, transport requests, drafts, worktrees and local stores. The recorder observes the same boundaries, including re-entrant callbacks. It remains optional and isolated from permission decisions. The offline verifier reuses the live routing plan, execution authority and controls with sanitised inputs. It evaluates actions without contacting the server or modifying a task.
+
+Use [event replay](EVENT_REPLAY.md) to compare every step against independent expectations. Retain the original paired suites alongside recorded tests. Phase 4 owns durable action recovery. No trace confers live authority.
+
+### Phase 3.1 decision evidence
+
+The request ledger reserves each response before the shared dispatch hook records the attempt. An ID conflict is already reserved when adjudicated. A second reservation would suppress the rejection. The verifier independently checks that a conflict produced one refusal. A stale question card is bound to its original owner and cannot submit after replacement.
+
+For checkpoints, retain the authorising state and task binding at the instant the adapter schedules a write. An observer records the actual candidate entry separately. Recompute permission with the same execution policy offline and compare the two. Bare capability at event entry or exit cannot substitute for this decision. A refresh uses the original stored association, even when the operator has moved to a different conversation.
+
+A supplied expectations array is mandatory for the independent comparison verdict. The [developer matrix](RECOVERY_GUARANTEES.md#phase-31-decision-evidence) and original benchmark remain separate gates.
+
+### Phase 3.2 decision verification
+
+Both adapters report the selected request at callback entry. The shared ledger records whether a response is reserved on behalf of a user or by automatic policy. The transport hook observes the actual attempt. Offline verification requires that all three agree, including permission to decline or cancel. A detached callback can remain inert. A conflict has its own reservation and must produce one rejection.
+
+Freeze task associations before dispatch. A terminal launch reply may create a new association during the same callback, so record it immediately after the supervisor accepts the launch. Verify an attempted checkpoint against its capture policy and the independent assignment on every event path. A pending Stop or a still-running execution cannot establish completion. A recovered assignment may outlive the foreground turn. Only a previously stored entry can authorise a Git refresh.
+
+The [paired checks](RECOVERY_GUARANTEES.md#phase-32-decision-verification) compare both surfaces. Keep independent expectations and store or transport observations separate from self-consistency checks.
+
+### Phase 3.3 recovered task ownership
+
+A resumed turn can have two different answers to these questions. May the operator steer or approve work? Which task owns the finished result?
+
+`owns_checkpoint` checks the association frozen at entry or established by a verified launch. An existing live assignment must match the turn. A Chat turn adopted on resume can lack that assignment. In that case the task board must identify the exact conversation and turn. A transient capture alone cannot supply this link. Agents still require their delegated assignment.
+
+`checkpoint_intent` independently verifies terminal status, activity and eligibility at the time of the attempted write. Both checks must pass for a new checkpoint, whichever callback carries it. Neither check grants live authority. The [recovery matrix](RECOVERY_GUARANTEES.md#phase-33-recovered-task-ownership) compares the replayed attempts against the store.

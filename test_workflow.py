@@ -69,10 +69,11 @@ def replay_interrupts(directory, *, reopen, newer=0, delivery="duplicate"):
         for acknowledged in (False,True):
             thread=f"fixture-{conflict}-{acknowledged}"
             session=SessionController();session.select(thread)
-            owner=Mock(session=session,thread_id=thread,turn_id="same-id",transport_generation=1,
+            owner=Mock(orchestration=None,_queued_stop=None,session=session,thread_id=thread,turn_id="same-id",transport_generation=1,
                        file_previews=FilePreviews())
             owner.ensure_agent_turn.return_value=None
             owner.draft_key.return_value=(directory,thread)
+            owner.controls=MethodType(Workbench.controls,owner)
             owner.complete_turn=MethodType(Workbench.complete_turn,owner)
             panel=Panel();panel.owner=owner;owner.workflow=panel
             panel.store=WorkflowStore(Path(directory)/"state",directory)
