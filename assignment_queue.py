@@ -9,7 +9,7 @@ import time
 from cycle_policy import Attempt
 from execution_ledger import Action, Run, _execution, _status
 from worktree_model import Worktree, validate_target
-from ledger_admission import Conflict, Restricted
+from ledger_admission import Conflict, Restricted, affordable
 from objective_contract import ObjectiveContract
 from private_state import read_json, write_json
 
@@ -57,7 +57,7 @@ def _document(contract, plan, jobs):
             or any(type(j) is not Assignment for j in jobs)):
         raise ValueError("Expected a bounded assignment tuple")
     for keys in ([j.run.run_id for j in jobs], [j.run.assignment_id for j in jobs],
-                 [j.action.action_id for j in jobs], [j.attempt.criterion for j in jobs]):
+                 [j.run.task_id for j in jobs], [j.action.action_id for j in jobs], [j.attempt.criterion for j in jobs]):
         if len(set(keys)) != len(keys):
             raise Conflict("Duplicate scheduled identity or criterion")
     for j in jobs:
@@ -153,7 +153,7 @@ def view(ledger, contract, key, capacity, unavailable=()):
         trees = {tree for _, tree, _ in active}
         threads = {thread for _, _, thread in active}
         remaining = contract.max_assignments - admission.assignments[oid]
-        units = contract.max_units - admission.spent[oid]
+        projected_spending = admission.spent[oid]
         ready, waiting = [], []
         try:
             admission.require_current(contract, time.time_ns())
@@ -181,7 +181,8 @@ def view(ledger, contract, key, capacity, unavailable=()):
                 reason = stage
             elif not current:
                 reason = "inactive"
-            elif (not queued and remaining <= 0) or a.units > units:
+            elif (not queued and remaining <= 0) or not affordable(
+                    contract.max_units, projected_spending, a.units):
                 reason = "budget"
             elif len(ready) >= slots:
                 reason = "capacity"
@@ -192,7 +193,7 @@ def view(ledger, contract, key, capacity, unavailable=()):
                 trees.add(r.worktree)
                 threads.add(a.thread)
                 remaining -= int(not queued)
-                units -= a.units
+                projected_spending += a.units
                 continue
             waiting.append((r.run_id, reason))
         return QueueView(tuple(ready), tuple(waiting), len(active), slots)

@@ -218,7 +218,7 @@ class OrchestrationAPI:
 
     def _dispatch_operation(self, workspace, action, *, authorise, send, capacity, contract, run,
                             preflight, validate, dispatch_guard, attempt, connection=None,
-                            replaced_session=None):
+                            replaced_session=None, before_send=None):
         def execute(ledger):
             if type(action) is not Action or not callable(send) or not callable(authorise):
                 raise ValueError("Expected an immutable action, supervisor and adapter")
@@ -282,7 +282,7 @@ class OrchestrationAPI:
 
             def transport(reserved, gate):
                 def guarded(item):
-                    return gate(send, item)
+                    return gate(send, item, before_send=before_send)
 
                 nonlocal withdrawn
                 try:
@@ -397,16 +397,17 @@ class OrchestrationAPI:
                 with worktree_model.watch_target(workspace, job.tree) as watch:
                     yield lambda: watch.recheck(validate)
 
-            def transmit(action):
+            def before_send(action):
                 if not live(action):
                     return False
                 if not watch.unchanged():
                     return RECHECK_SCOPE if watch.needs_refresh else False
-                return send(job)
+                return True
 
             watch = None
             operation = self._dispatch_operation(
-                workspace, job.action, authorise=authorise, send=transmit, capacity=capacity,
+                workspace, job.action, authorise=authorise, send=lambda _: send(job),
+                before_send=before_send, capacity=capacity,
                 contract=contract, run=job.run, preflight=live, validate=validate,
                 dispatch_guard=guard, attempt=job.attempt)
             return operation(ledger)

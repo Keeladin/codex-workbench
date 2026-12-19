@@ -228,3 +228,83 @@ class QueueTests(unittest.TestCase):
         self.assertIsInstance(self.tick(current_capacity=lambda: next(limits)), Restricted)
         self.assertEqual(self.sent, [])
         self.assertEqual(self.ui.call("usage", "objective")["units"], 1)
+
+    def test_deadline_after_last_live_check(self):
+        from unittest.mock import patch
+        self.setup_plan(1)
+        self.save()
+        start = self.ui.call("usage", "objective")["created"]
+        deadline = start + self.contract.max_seconds * 10**9
+        checks = []
+        with patch("execution_ledger.time.time_ns", return_value=deadline - 1) as clock:
+            def current(job):
+                checks.append(job)
+                if len(checks) == 2:
+                    clock.return_value = deadline
+                return True
+            self.assertIsInstance(self.tick(current=current), Restricted)
+        self.assertEqual(len(checks), 2)
+        self.ui.reopen()
+        self.assertEqual(self.ui.call("status", "a0").last_event, "rejected")
+        self.assertEqual(self.ui.call("usage", "objective")["units"], 1)
+        self.assertEqual(self.view().occupied, 0)
+        self.assertFalse(self.sent)
+
+    def test_expiry_in_monitor_after_refresh(self):
+        from unittest.mock import patch
+        from worktree_model import _TargetWatch
+        self.git("branch", "-m", "team/selected")
+        self.git("pack-refs", "--all", "--prune")
+        self.trees[0] = validate_target(self.ui.workspace, self.ui.workspace)
+        self.setup_plan(1)
+        self.save()
+        deadline = self.ui.call("usage", "objective")["created"] + self.contract.max_seconds * 10**9
+        checks = []
+        original = _TargetWatch.unchanged
+        def current(job):
+            checks.append(job)
+            if len(checks) == 2:
+                self.git("branch", "team/peer")
+            return True
+        with patch("execution_ledger.time.time_ns", return_value=deadline - 1) as clock:
+            def monitor(watch):
+                ok = original(watch)
+                if len(checks) == 3 and ok:
+                    clock.return_value = deadline
+                return ok
+            with patch.object(_TargetWatch, "unchanged", monitor):
+                self.assertIsInstance(self.tick(current=current), Restricted)
+        self.assertEqual(len(checks), 3)
+        self.assertEqual(self.ui.call("status", "a0").last_event, "rejected")
+        self.assertFalse(self.sent)
+
+    def test_free_work_after_allowance_reduced_below_spending(self):
+        self.setup_plan(3, 2)
+        first, paid, free = self.jobs
+        first = replace(first, action=replace(first.action, units=2))
+        self.jobs = (first,)
+        self.save()
+        self.assertEqual(self.tick().action, first.action)
+        self.complete(first)
+        self.contract = replace(self.contract, version=2, max_units=1)
+        self.assertEqual(self.ui.call("amend_objective", self.contract,
+                                      caller=self.contract.owner), self.contract)
+        self.jobs = (replace(paid, run=replace(paid.run, version=2), priority=100),
+                     replace(free, run=replace(free.run, version=2), action=replace(free.action, units=0)))
+        self.save()
+        self.ui.reopen()
+        self.assertEqual(dict(self.view().waiting)["r1"], "budget")
+        self.assertEqual(self.tick().action, self.jobs[1].action)
+        self.assertEqual(self.sent, [first, self.jobs[1]])
+        self.assertEqual(self.ui.call("usage", "objective")["units"], 2)
+
+    def test_duplicate_task_rejected_before_persistence(self):
+        self.setup_plan(2, 2)
+        a, b = self.jobs
+        duplicate = replace(b, run=replace(b.run, task_id=a.run.task_id))
+        self.assertIsInstance(self.ui.call("schedule", self.contract, (a, duplicate),
+                                          caller=self.contract.owner), Conflict)
+        self.assertFalse(list(self.ui.directory.rglob("queue-*.json")))
+        self.assertEqual(self.ui.call("usage", "objective")["assignments"], 0)
+        self.save()
+        self.assertEqual(self.view().ready, self.jobs)

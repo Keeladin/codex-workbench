@@ -44,6 +44,9 @@ This is the original intake for each issue. Use `list` for the current dispositi
 | D42 | Phase 4.3 | Identifiers | Derived IDs could exceed the supported length | Low · exploratory |
 | D43 | Phase 4.3 | Usage | Desktop prompts lacked an explicit charge | High · hold |
 | D44 | Phase 4.3 | Worktree notifications | Unrelated changes in a later batch withheld valid launches | Medium · hold |
+| D45 | Phase 5.1 | Deadline | Final live checks could overrun the deadline before send | High · hold |
+| D46 | Phase 5.1 | Usage | Reduced ceiling withheld free work after earlier spending | Medium · hold |
+| D47 | Phase 5.1 | Task identity | Two initial assignments could share a task ID | Medium · exploratory |
 
 Independent review of `b15effa` closed D32–D34. Keep the [peer worktree and status comparisons](RECOVERY_GUARANTEES.md#phase-42-peer-worktrees-and-retired-decisions) separate from those original cases.
 

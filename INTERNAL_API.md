@@ -92,3 +92,11 @@ This is an opt-in worker interface for predefined launches on existing verified 
 5. On restart reload the trusted digest and inspect the ledger. Only an explicit tick may retry an identical queued intent without a reservation. Unknown delivery requires reconciliation. A reduced ceiling leaves running work intact. A changed Git target is skipped for the tick. A live veto stops the fill. Re-evaluate after a relevant change. Escalate stale work through the owner instead of resetting its budget.
 
 Run `/usr/bin/python3 -B -m unittest -q test_assignment_queue` in a disposable export. The 25-assignment exercise uses four real Git worktrees, simulated sends, explicit receipts, assessments and worker restarts. Workflow triggers, automated review routing, corrections and artifact delivery remain later Phase 5 checks.
+
+### Scheduled launch boundaries
+
+Each schedule requires distinct task, assignment, run, criterion and action identities. Two tasks may use the same thread sequentially. Older schedules with duplicate task IDs fail validation. Preserve the original ledger and use an owner-approved successor contract for replacement work.
+
+The scheduler and ledger apply the same incremental charge check. Free work adds no cost, even when a revised ceiling falls below prior spending. Positive charges must fit within the remaining allowance. Earlier debits remain recorded.
+
+The scheduled launch checks the original absolute deadline under the owner lock after the live capacity, eligibility and Git checks, including a refreshed callback. Expiry before calling transport produces a known rejection. The reservation remains charged and the slot is released. An exception after entering transport still requires reconciliation.

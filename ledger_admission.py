@@ -26,6 +26,11 @@ def identifier(value):
     return value
 
 
+def affordable(limit, spent, charge):
+    """An amendment can reduce the ceiling without invalidating free work."""
+    return charge == 0 or spent + charge <= limit
+
+
 def require_target(action, phase, thread, turn, task):
     if action.kind == "create_session":
         valid = phase == "created"
@@ -99,7 +104,7 @@ class Admission:
     def reserve(self, contract, action, worktree, observed, *, project_limit=None):
         self.check_action(contract, action, observed)
         oid = contract.objective_id
-        if action.units and self.spent[oid] + action.units > contract.max_units:
+        if not affordable(contract.max_units, self.spent[oid], action.units):
             raise Restricted("Insufficient objective usage budget")
         effective = None
         if action.kind in STARTS:
