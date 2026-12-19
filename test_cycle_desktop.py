@@ -345,3 +345,64 @@ class PlannedDesktopTests(unittest.TestCase):
         self.wait = original
         self.assertEqual(peer.usage("goal")["mode"], "revoked")
         self.assertEqual(self.sent, [])
+
+    def test_live_session_cannot_be_displaced_by_api(self):
+        from execution_ledger import ExecutionLedger, Restricted
+        self.worktree()
+        self.project()
+        self.prepare("agents", "one")
+        checks = iter([True, False])
+        self.assertFalse(self.desktop(True, current=lambda: next(checks)))
+        db = ExecutionLedger(self.profile, self.workspace)
+        peer = DesktopOrchestration(self.profile, Queue().put, lambda _: None)
+        self.addCleanup(peer.api.close, wait=True)
+        self.addCleanup(peer.close)
+        peer.connection(1)
+        peer._lease.hold()
+        old = db.status("create_session-one")
+        replacement = replace(old.action, action_id="peer", input_ref=peer._lease.key)
+        before = db.changes_since()
+        with self.assertRaises(Restricted):
+            db.admit_action(self.start.run, self.start.attempt, replacement, old.action)
+        self.assertEqual(db.changes_since(), before)
+        self.assertTrue(self.desktop(True))
+        self.assertEqual(db.status(old.action.action_id).state, "confirmed")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_writable_chat_requires_unchanged_pinned_project(self):
+        self.worktree()
+        self.project(register=False)
+        policy = ("workspace-write", "on-request")
+        self.contract = replace(self.contract, baseline=self.tree.head, sandbox=policy[0])
+        self.call("register_objective", self.contract, caller="local-owner")
+        self.call("define_plan", "goal", 1, ((),), caller="local-owner")
+        self.prepare("chat", "one")
+        self.owner.active_sandbox_mode = policy[0]
+        self.params.update(turn_permissions(*policy, self.workspace))
+        results = []
+        def request(method, params, done, failed):
+            self.sent.append(method)
+            done(dict(threadId=self.thread, turn=dict(id=self.turn, status="inProgress", items=[])))
+        rpc(self.owner, None, "turn/start", self.params, results.append, results.append,
+            request=request, current=lambda: True, planned=self.start,
+            policy=policy, task=self.start.run.task_id)
+        self.assertIsInstance(self.wait(results), dict)
+        self.assertEqual(self.sent, ["turn/start"])
+
+    def test_second_notification_batch_checks_all_names(self):
+        import struct
+        from unittest.mock import patch
+        from worktree_model import _TargetWatch
+        def event(name):
+            return struct.pack("iIII16s", 1, 2, 0, 16, name)
+        watch = _TargetWatch()
+        self.addCleanup(watch.close)
+        watch._entries[1] = {b"HEAD"}
+        other = event(b"peer")
+        target = event(b"HEAD")
+        for rest, expected in (([other], True), ([other + target], False),
+                               ([other * 128, target], False),
+                               ([other * 128, other], True),
+                               ([struct.pack("iIII", -1, 0x4000, 0, 0)], False)):
+            with self.subTest(expected=expected), patch("os.read", side_effect=[other] + rest):
+                self.assertEqual(watch.unchanged(), expected)

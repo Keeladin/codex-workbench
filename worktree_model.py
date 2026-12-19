@@ -166,46 +166,45 @@ class _TargetWatch:
         import struct
         if self.needs_refresh:
             return False
-        with self._lock:
-            if self._fd < 0:
-                return False
-            try:
-                events = os.read(self._fd, 65536)
-            except BlockingIOError:
-                return True
-            except OSError:
-                return False
-        if not events or len(events) == 65536:
-            return False
-        offset = 0
         extend = False
-        while offset < len(events):
-            wd, mask, _, size = struct.unpack_from("iIII", events, offset)
-            offset += 16
-            # No name means a watch was lost, its directory changed, or the
-            # queue overflowed. Unrelated files and peer branches are harmless.
-            name = events[offset:offset + size].partition(b"\0")[0]
-            if not name or wd not in self._entries:
-                return False
-            if name in self._entries[wd]:
-                # Only IN_CREATE | IN_ISDIR for a previously absent parent
-                # is ambiguous. Continue scanning so a veto always wins.
-                if (wd, name) != self._missing or mask != (0x100 | 0x40000000):
-                    return False
-                extend = True
-            offset += size
-        # A short read can still leave a larger event in the queue.
         with self._lock:
             if self._fd < 0:
                 return False
-            try:
-                os.read(self._fd, 4096)
-            except BlockingIOError:
-                self.needs_refresh = extend
-                return not extend
-            except OSError:
-                pass
-            return False
+            # Linux returns whole records. Leave room for a 16-byte header
+            # and NAME_MAX + NUL before treating a short batch as drained.
+            # Bound the work on GTK even when the queue stays saturated.
+            for index, limit in enumerate((65536, 4096, 65536, 65536)):
+                try:
+                    events = os.read(self._fd, limit)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    return False
+                if not events:
+                    return False
+                offset = 0
+                while offset < len(events):
+                    if len(events) - offset < 16:
+                        return False
+                    wd, mask, _, size = struct.unpack_from("iIII", events, offset)
+                    offset += 16
+                    if (not size or size > 256 or size % 16 or offset + size > len(events)
+                            or wd not in self._entries or mask & (0x4000 | 0x8000)):
+                        return False
+                    name, nul, _ = events[offset:offset + size].partition(b"\0")
+                    offset += size
+                    if not name or not nul:
+                        return False
+                    if name in self._entries[wd]:
+                        if (wd, name) != self._missing or mask != (0x100 | 0x40000000):
+                            return False
+                        extend = True
+                if index and limit - len(events) >= 272:
+                    break
+            else:
+                return False
+        self.needs_refresh = extend
+        return not extend
 
 
 @contextmanager

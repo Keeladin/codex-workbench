@@ -11,14 +11,13 @@ from dataclasses import dataclass, replace
 import fcntl
 import os
 import re
-import stat
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
 from cycle_policy import Attempt
 from execution_flow import validated_ack
-from execution_ledger import Action, Run, Restricted
+from execution_ledger import Action, Run, Restricted, session_lease_live
 from ledger_admission import FINAL, STARTS
 from objective_contract import ObjectiveContract
 from orchestration_api import OrchestrationAPI, DeliveryUncertain, NotSent, RECHECK_SCOPE
@@ -173,23 +172,7 @@ class _CreationLease:
     def fenced(self, key):
         if not re.fullmatch(r"desktop-[0-9a-f]{32}", key) or key == self.key:
             return False
-        path = self.root / key
-        try:
-            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            return True
-        try:
-            info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_nlink != 1 or info.st_size or info.st_mode & 0o077):
-                return False
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            path.unlink(missing_ok=True)
-            return True
-        except BlockingIOError:
-            return False
-        finally:
-            os.close(fd)
+        return not session_lease_live(self.root, key)
 
 
 def _lost_creations(db, lease):
@@ -351,7 +334,8 @@ def rpc(owner, job, method, params, done, failed, *, request, current, policy, t
         if job is not None and kind in STARTS and policy[0] == "workspace-write" and tree is None:
             return False
         if tree is not None:
-            worktree_model.validate_target(scope.workspace, scope.worktree, tree, policy[0] == "workspace-write")
+            worktree_model.validate_target(scope.workspace, scope.worktree, tree,
+                                           job is not None and policy[0] == "workspace-write")
         return Path(scope.worktree).is_dir() if kind in STARTS else True
 
     def unavailable(error):

@@ -67,6 +67,7 @@ The first observed version is evidence of a failure by that version. A regressio
 | D41 | Baseline | Chat withheld an exact Git pin | Compare exact, incorrect and changed heads across callers. |
 | D42 | Identifiers | Derived IDs could exceed the supported length | Exercise both sides of each prefix limit. |
 | D43 | Usage | Desktop prompts lacked an explicit charge | Compare metered, free, omitted and exhausted costs after reopening. |
+| D44 | Concurrent worktrees | A second unrelated event blocked a valid launch. | Classify all batches. Preserve vetoes for target changes, overflow and lost watches. |
 
 ## Supervision branch
 
@@ -230,6 +231,7 @@ Review of `3dc6df2` placed six acceptance issues on hold. D42 is exploratory. Ke
 
 | Tests | Required evidence |
 | --- | --- |
+| test_cycle_desktop | D39 live peer cannot displace a queued client, D41 exact writable Chat pin, D44 target versus unrelated changes in later batches |
 | test_cycle_desktop | D37 no send after revocation, D39 one creation, D41 exact pin, D42 controlled rejection, D43 durable prompt units |
 | test_cycle_policy | D38 amended history without refunds, D40 conflicting ID without a second assignment |
 | Independent comparison | Repeat the original review across Git, rebuilt source and Debian payload. Pass explicit prompt costs for the metered comparison and retain omitted-cost controls. |

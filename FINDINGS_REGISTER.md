@@ -43,6 +43,7 @@ This is the original intake for each issue. Use `list` for the current dispositi
 | D41 | Phase 4.3 | Baseline | Chat withheld an exact Git pin | Medium · hold |
 | D42 | Phase 4.3 | Identifiers | Derived IDs could exceed the supported length | Low · exploratory |
 | D43 | Phase 4.3 | Usage | Desktop prompts lacked an explicit charge | High · hold |
+| D44 | Phase 4.3 | Worktree notifications | Unrelated changes in a later batch withheld valid launches | Medium · hold |
 
 Independent review of `b15effa` closed D32–D34. Keep the [peer worktree and status comparisons](RECOVERY_GUARANTEES.md#phase-42-peer-worktrees-and-retired-decisions) separate from those original cases.
 

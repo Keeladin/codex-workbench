@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import stat
+import re
 from pathlib import Path
 import time
 import uuid
@@ -29,6 +30,29 @@ from workflow_model import WorkflowStore
 # A timeout, an exception or a normal transport return is not such a proof.
 WITHDRAW_REPLY = object()
 _ADMITTED = object()
+
+
+def session_lease_live(root, key):
+    """Check the kernel lock for an immutable, single-use desktop lease."""
+    if not re.fullmatch(r"desktop-[0-9a-f]{32}", key):
+        raise Restricted("Unknown session lease")
+    path = root / key
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_size or info.st_mode & 0o077):
+            raise Restricted("Unsafe session lease")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+    finally:
+        os.close(fd)
 
 
 def _path(value):
@@ -512,8 +536,13 @@ class ExecutionLedger:
             if (action.kind == "stop" and previous.state == "rejected"
                     and previous.action.input_ref != action.input_ref):
                 continue
-            if action.kind == "create_session" and previous.action != replaced_session:
-                raise Conflict("Session lease changed")
+            if action.kind == "create_session":
+                if previous.action != replaced_session or previous.state != "queued":
+                    raise Conflict("Session lease changed")
+                root = self._store.path.parent.parent
+                if (session_lease_live(root, previous.action.input_ref)
+                        or not session_lease_live(root, action.input_ref)):
+                    raise Restricted("Expected a retired client and a live successor")
             if previous.state != "queued" or not can_supersede(previous.action, action):
                 raise Conflict("Effect already bound to another action")
             db.execute("UPDATE actions SET state='superseded' WHERE id=?", (row["id"],))
