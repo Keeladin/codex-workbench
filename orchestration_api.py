@@ -343,7 +343,7 @@ class OrchestrationAPI:
                            done=done, failed=failed)
 
     def fill_slots(self, workspace, contract, key, *, capacity, current_capacity, current,
-                   authorise, send, done, failed):
+                   authorise, send, done, failed, _workflow=None):
         """Run a bounded series of one-shot ticks. Never loop on a blocked queue."""
         if not callable(done) or not callable(failed):
             raise TypeError("Expected completion callbacks")
@@ -362,19 +362,19 @@ class OrchestrationAPI:
         def submit_next():
             return self.dispatch_next(workspace, contract, key, capacity=capacity,
                                       current_capacity=current_capacity, current=current,
-                                      authorise=authorise, send=send, done=advance, failed=failed)
+                                      authorise=authorise, send=send, done=advance, failed=failed, _workflow=_workflow)
 
         return submit_next()
 
     def dispatch_next(self, workspace, contract, key, *, capacity, current_capacity, current,
-                      authorise, send, done, failed):
+                      authorise, send, done, failed, _workflow=None):
         """One explicit scheduling tick. Return a QueueView if nothing can start."""
         def execute(ledger):
             if not all(callable(f) for f in (current_capacity, current, authorise, send)):
                 raise ValueError("Live adapter required")
             unavailable = set()
             while True:
-                snapshot = assignment_queue.view(ledger, contract, key, capacity, unavailable)
+                snapshot = assignment_queue.view(ledger, contract, key, capacity, unavailable, workflow=_workflow)
                 if not snapshot.ready:
                     return snapshot
                 job = snapshot.ready[0]

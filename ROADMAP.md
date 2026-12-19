@@ -41,6 +41,8 @@ On 19 December 2026 the owner accepted **Linux v1.2.0** at `fbbf399297c8d1d84b50
 
 On 19 December 2026 the owner authorised Phase 5. Start from the accepted Linux v1.2.0 runtime on `architecture/scheduler`. Keep the published build unchanged during development.
 
+On 19 December 2026 the owner accepted **Phase 5.1** at `8e0f4fda452de236aaa782df6fc78194566bd2c5` and authorised **Phase 5.2** on `architecture/workflows`. The [scheduler acceptance record](ORCHESTRATION.md#phase-51-acceptance) covers independent verification. Demonstrate automatic implementation-to-test handover across restart before advancing to review automation.
+
 ## Phase 5 engineering checkpoints
 
 1. **5.1 — Persistent assignment queue.** Exercise 25 assignments with four slots, changing capacity, priority, dependencies, occupied worktrees, owner withdrawal and restart. Recover from recorded execution evidence without replaying uncertain work.

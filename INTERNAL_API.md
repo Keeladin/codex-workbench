@@ -100,3 +100,37 @@ Each schedule requires distinct task, assignment, run, criterion and action iden
 The scheduler and ledger apply the same incremental charge check. Free work adds no cost, even when a revised ceiling falls below prior spending. Positive charges must fit within the remaining allowance. Earlier debits remain recorded.
 
 The scheduled launch checks the original absolute deadline under the owner lock after the live capacity, eligibility and Git checks, including a refreshed callback. Expiry before calling transport produces a known rejection. The reservation remains charged and the slot is released. An exception after entering transport still requires reconciliation.
+
+## Phase 5.2 verified workflow
+
+Use verified_workflow.define on the orchestration worker through API submit with the
+current owner, a pinned workspace-write contract and an ordered tuple of Step objects.
+Supply one initial Assignment per criterion, a distinct worktree per step and mandatory
+command names in execution order. Producers declare exact, disjoint output paths.
+Each tester depends on every producer. Keep the schedule key and same trusted definition
+for restart. The queue commits to the definition and ordinary queue ticks reject this key.
+
+Call verified_workflow.advance on adapter startup and on capacity, evidence or terminal
+events. Record the usual authenticated API receipt first. A terminal tuple supplies run,
+thread, turn and outcome. The worker reconciles completed executions before filling slots.
+The trusted collect callback returns Proof or None pending evidence. The trusted verify
+callback must check actual command logs, source, scope and evidence against the execution
+and Delivery. Never use an agent assertion as this callback. A missing or negative check
+withholds advancement. A rejected proof is not a correction or a successful assessment.
+Retain failed observations in the adapter for escalation. Recording corrections is outside
+this checkpoint. A durable receipt precedes assessment. After an interruption unassessed
+receipts require verification again. Retain Git objects and evidence for the workflow lifetime.
+
+Each producer delivers one direct child commit of the pinned baseline. The worker compares
+regular files and executable modes without checkout or merge. Symlinks, gitlinks, overlapping
+scopes and unsafe names fail closed. Git listing and individual blob reads are bounded at
+8 MiB. The tester receives a combined immutable Snapshot with sorted path, mode and blob
+entries, a SHA-256 revision and producer handovers. Use snapshot.read(path) for exact bytes
+in isolated testing. The tester worktree is the launch anchor, not the assembled input.
+A test Proof must name the combined revision and leave commit empty. Preserve command
+exit codes and evidence references. Progress.complete covers verified workflow steps only.
+
+This is an in-process trusted worker API. It does not launch providers on desktop startup,
+grant new sandbox rights, execute arbitrary command strings, package results or approve a
+release. Exercise both caller directions and abrupt process exit with
+/usr/bin/python3 -B -m unittest test_verified_workflow in a disposable export.

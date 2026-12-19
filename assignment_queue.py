@@ -52,7 +52,7 @@ def digest(value):
                              allow_nan=False).encode()).hexdigest()
 
 
-def _document(contract, plan, jobs):
+def _document(contract, plan, jobs, workflow=None):
     if (type(jobs) is not tuple or not 0 < len(jobs) <= len(contract.criteria)
             or any(type(j) is not Assignment for j in jobs)):
         raise ValueError("Expected a bounded assignment tuple")
@@ -68,8 +68,11 @@ def _document(contract, plan, jobs):
                 or (r.caller == "chat" and r.worktree != contract.workspace)
                 or (r.caller == "agents" and r.worktree == contract.workspace)):
             raise Restricted("Wrong queue scope")
-    return dict(schema=1, contract=digest(contract.to_json()), dependencies=digest(plan.dependencies),
+    body = dict(schema=1, contract=digest(contract.to_json()), dependencies=digest(plan.dependencies),
                 assignments=[asdict(j) for j in jobs])
+    if workflow is not None:
+        body["workflow"] = workflow
+    return body
 
 
 def _file(ledger, contract):
@@ -83,7 +86,7 @@ def validate(contract, job):
     return True
 
 
-def schedule(ledger, contract, jobs, caller):
+def schedule(ledger, contract, jobs, caller, *, workflow=None):
     if (type(contract) is not ObjectiveContract or type(caller) is not str
             or caller != contract.owner or ledger.contract(contract.objective_id) != contract):
         raise Restricted("Only the current owner can schedule work")
@@ -105,7 +108,7 @@ def schedule(ledger, contract, jobs, caller):
     with ledger._store.transaction() as db:
         db.admission.require_current(contract, time.time_ns())
         plan = db.admission.plans[contract.objective_id]
-        body = _document(contract, plan, jobs)
+        body = _document(contract, plan, jobs, workflow)
         key = digest(body)
         old = read_json(path, None)
         if old is not None:
@@ -127,7 +130,7 @@ def schedule(ledger, contract, jobs, caller):
         return key
 
 
-def view(ledger, contract, key, capacity, unavailable=()):
+def view(ledger, contract, key, capacity, unavailable=(), *, workflow=None):
     if type(contract) is not ObjectiveContract:
         raise ValueError("Expected objective contract")
     if type(capacity) is not int or not 0 <= capacity <= 100:
@@ -145,7 +148,7 @@ def view(ledger, contract, key, capacity, unavailable=()):
             raise Conflict("Missing or changed schedule")
         jobs = tuple(Assignment(Run(**j["run"]), Attempt(**j["attempt"]),
                                 Action(**j["action"]), Worktree(**j["tree"]), j["priority"]) for j in body["assignments"])
-        if digest(_document(contract, plan, jobs)) != key:
+        if digest(_document(contract, plan, jobs, workflow)) != key:
             raise Conflict("Schedule context mismatch")
         active = tuple(admission.active.values())
         slots = max(0, min(capacity - len(active),
