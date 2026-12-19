@@ -104,6 +104,24 @@ def main():
         assert win.side_widths=={"workspaces":360,"inspector":460}
         win.apply_side_widths()
         print("PASS actual allocated side drawer widths, grip handlers, collapse and responsive clamp",flush=True)
+        split=win.workspace_split
+        assert split.get_wide_handle() and split.get_position()==w.DEFAULT_WORKSPACE_HEIGHT
+        top,bottom=split.get_start_child(),split.get_end_child()
+        inset=split.get_position()-top.get_height()
+        for height in (410,175,380):
+            split.set_position(height)
+            layout.allocate(1440,900,-1,None)
+            assert abs(top.get_height()+inset-height)<3,(height,top.get_height())
+            assert bottom.get_height()>100
+        wait_for(lambda:not win.split_save_source)
+        assert w.read_json(w.LAYOUT_STATE,{})["workspace_height"]==380
+        layout.allocate(1440,490,-1,None)
+        assert split.get_position()<=split.props.max_position and bottom.get_height()>100
+        layout.allocate(1440,900,-1,None)
+        assert split.get_position()==380
+        split.set_position(w.DEFAULT_WORKSPACE_HEIGHT)
+        wait_for(lambda:not win.split_save_source)
+        print("PASS vertical workspace and session split, saved height and temporary clamp",flush=True)
         # Validate the wizard structure without stealing desktop focus.
         original_present=Adw.Window.present
         Adw.Window.present=lambda self:None

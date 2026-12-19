@@ -72,6 +72,7 @@ from ui_theme import build_css, provider_meta, palette as theme_palette, DEFAULT
 from permission_policy import (SANDBOX_MODES, APPROVAL_POLICIES, REVIEWABLE,
     COMMAND_APPROVAL, FILE_APPROVAL, PERMISSION_APPROVAL, turn_permissions, verified_resume_policy, FilePreviews)
 
+DEFAULT_WORKSPACE_HEIGHT = 264
 DEFAULT_SIDE_WIDTHS = {"workspaces":276,"inspector":420}
 MIN_SIDE_WIDTHS = {"workspaces":232,"inspector":340}
 MAX_SIDE_WIDTHS = {"workspaces":720,"inspector":850}
@@ -370,11 +371,16 @@ class Workbench(Adw.ApplicationWindow):
         self.project_list.connect("row-selected",self.select_project)
         ws_scroll=scroll(self.project_list)
         ws_scroll.set_min_content_height(88)
-        ws_scroll.set_max_content_height(210)
-        ws_scroll.set_propagate_natural_height(True)
-        ws_scroll.set_vexpand(False)
         ws_section.append(ws_scroll)
-        side.append(ws_section)
+        split=self.workspace_split=Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        split.add_css_class("wb-workspace-split")
+        split.set_wide_handle(True)
+        split.set_vexpand(True)
+        split.set_start_child(ws_section)
+        split.set_resize_start_child(False)
+        split.set_shrink_start_child(False)
+        accessible(split,"Workspaces and Sessions divider","Drag up or down to resize both lists")
+        side.append(split)
 
         sess_section=box(spacing=5,margin=8)
         sess_section.set_vexpand(True)
@@ -395,8 +401,12 @@ class Workbench(Adw.ApplicationWindow):
         self.session_list.add_css_class("navigation-sidebar")
         self.session_list.connect("row-activated", self.resume_session)
         self.session_list.connect("row-selected",lambda *_:self.update_session_actions())
-        sess_section.append(scroll(self.session_list))
-        side.append(sess_section)
+        session_scroll=scroll(self.session_list)
+        session_scroll.set_min_content_height(72)
+        sess_section.append(session_scroll)
+        split.set_end_child(sess_section)
+        split.set_resize_end_child(True)
+        split.set_shrink_end_child(False)
 
         session_tools=box(Gtk.Orientation.HORIZONTAL,spacing=3)
         session_tools.add_css_class("session-tools")
@@ -709,6 +719,12 @@ class Workbench(Adw.ApplicationWindow):
             state=read_json(LAYOUT_STATE,{})
         except (OSError,ValueError,RecursionError):
             self.layout_state_error=True;state={}
+        height=state.get("workspace_height")
+        self.workspace_height=height if type(height) is int and 0<height<=32768 else DEFAULT_WORKSPACE_HEIGHT
+        self.split_save_source=0
+        self.workspace_split.set_position(self.workspace_height)
+        self.workspace_split.connect("notify::position",self.workspace_split_changed)
+        self.workspace_split.connect("notify::max-position",self.workspace_split_bounds)
         self.notifications_enabled=state.get("desktop_notifications",True) is not False
         self.notifications_btn.set_active(self.notifications_enabled)
         self.update_notification_icon()
@@ -727,6 +743,27 @@ class Workbench(Adw.ApplicationWindow):
             drawer.connect("notify::show-sidebar",lambda source,_pspec,t=toggle:self.drawer_changed(source,t))
         self.apply_side_widths()
 
+    def workspace_split_bounds(self,split,*_):
+        # Restore the preferred height when a temporary window constraint clears.
+        low,high=split.props.min_position,split.props.max_position
+        if high>=low and high>0:
+            target=max(low,min(self.workspace_height,high))
+            if split.get_position()!=target:split.set_position(target)
+
+    def workspace_split_changed(self,split,*_):
+        low,high=split.props.min_position,split.props.max_position
+        height=split.get_position()
+        if self.closing or not low<=height<=high or height==max(low,min(self.workspace_height,high)):
+            return
+        self.workspace_height=height
+        if self.split_save_source:GLib.source_remove(self.split_save_source)
+        self.split_save_source=GLib.timeout_add(200,self.save_workspace_split)
+
+    def save_workspace_split(self):
+        self.split_save_source=0
+        self.save_layout()
+        return False
+
     def drawer_changed(self,drawer,toggle):
         if toggle.get_active()!=drawer.get_show_sidebar():
             toggle.set_active(drawer.get_show_sidebar())
@@ -738,7 +775,7 @@ class Workbench(Adw.ApplicationWindow):
     def save_layout(self):
         if not self.layout_state_error:
             try:
-                write_json(LAYOUT_STATE,{"workspaces":self.left_drawer.get_show_sidebar(),"inspector":self.right_drawer.get_show_sidebar(),"terminal_height":self.terminal_height,
+                write_json(LAYOUT_STATE,{"workspace_height":self.workspace_height,"workspaces":self.left_drawer.get_show_sidebar(),"inspector":self.right_drawer.get_show_sidebar(),"terminal_height":self.terminal_height,
                     "workspaces_width":self.side_widths["workspaces"],"inspector_width":self.side_widths["inspector"],"desktop_notifications":self.notifications_enabled})
             except (OSError,ValueError):self.layout_state_error=True
         if self.settings_window:self.settings_window.sync_layout()
@@ -753,6 +790,8 @@ class Workbench(Adw.ApplicationWindow):
         self.save_layout()
 
     def reset_layout(self):
+        self.workspace_height=DEFAULT_WORKSPACE_HEIGHT
+        self.workspace_split.set_position(self.workspace_height)
         self.layout_state_error=False
         self.side_widths=dict(DEFAULT_SIDE_WIDTHS)
         self.terminal_height=DEFAULT_TERMINAL_HEIGHT
@@ -3836,6 +3875,9 @@ class Workbench(Adw.ApplicationWindow):
         if not self.ready and self.auth_state!="checking":self.check_cli(connect_after=True)
 
     def quit_client(self,*_):
+        if self.split_save_source:
+            GLib.source_remove(self.split_save_source)
+            self.save_workspace_split()
         self.closing=True;self.cancel_pending();self.history.cancel();self.transport_generation+=1
         if self.orchestration is not None:self.orchestration.close()
         if self.palette:self.palette.close()

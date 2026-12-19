@@ -1106,6 +1106,13 @@ paned > separator {{
   min-width: 2px;
   box-shadow: inset 0 1px 0 {p['spec_soft']};
 }}
+paned.wb-workspace-split > separator {{
+  min-height: 9px;
+  background-image: linear-gradient({p['spec_hi']}, {p['spec_hi']});
+  background-size: 48px 3px;
+  background-repeat: no-repeat;
+  background-position: center;
+}}
 paned > separator:hover {{
   background-color: {p['accent']};
   box-shadow: 0 0 6px {p['accent_glow']};
