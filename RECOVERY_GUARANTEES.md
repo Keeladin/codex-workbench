@@ -517,3 +517,10 @@ D36 affected the summary of a retired reply. The detailed history kept the origi
 ## Phase 5.2 handover continuity
 
 After limit-only amendments the owner may retain verified predecessors by identity. A new schedule authorises only remaining work. Recovery reconstructs the original evidence and checks every candidate blob before tester admission. Exercise both caller directions and missing-object restoration with test_verified_workflow. See [continuation](INTERNAL_API.md#continuing-a-verified-workflow-after-a-limit-amendment).
+
+## D51 — Inspector layout continuity
+
+Keep the saved 340 px width across tab changes and pending approval display.
+The original Agents width check failed on 1b92c9a after 63 passes at the default
+font. The new smoke_ui.py coverage also checks all tabs and decision bounds.
+The change requires no saved-state migration or new execution authority.

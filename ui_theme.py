@@ -864,8 +864,8 @@ textview.prompt-input, textview.prompt-input text {{
     linear-gradient(90deg, {p['chrome_top']} 0%, {p['chrome']} 48%, {p['chrome_bot']} 100%),
     {brushed};
   border-left: 1px solid {p['line']};
-  padding: 7px 4px;
-  min-width: 42px;
+  padding: 7px 3px;
+  min-width: 35px;
   box-shadow: inset 1px 0 0 {p['spec_mid']};
 }}
 .wb-rail-btn {{

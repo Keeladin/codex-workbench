@@ -155,3 +155,10 @@ The check lists open items. Exit 1 means an unresolved Critical or High finding 
 ## Phase 5.2 corrective checks
 
 D48 and D49 cover verified predecessors across resource amendments and readable inputs before tester admission. See [the continuation protocol](INTERNAL_API.md#continuing-a-verified-workflow-after-a-limit-amendment). Repeat the original amendment, pause, missing-object and size-boundary controls on all three formats. Confirm receipt identity, actual launches and lifetime charges. Independent verification remains pending.
+
+## D51 — Minimum inspector width
+
+The 1.3.0 integration at `1b92c9a` exceeded 340 px on a fresh Adwaita Sans 11
+profile. The shared stack included the hidden Workflow page plus the icon rail.
+The fix reduces unused rail space and wraps Chat and Agent decision buttons.
+Retain equal tab widths and the original GTK assertion. See the [layout checks](RELEASE_ACCEPTANCE.md#inspector-width-control).

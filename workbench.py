@@ -1524,7 +1524,7 @@ class Workbench(Adw.ApplicationWindow):
             preview_scroll.set_propagate_natural_height(True)
             preview_scroll.set_child(preview)
             entry.append(preview_scroll)
-            actions=box(Gtk.Orientation.HORIZONTAL,spacing=6)
+            actions=Adw.WrapBox(child_spacing=6,line_spacing=6)
             allow=button("Approve once",lambda _,rid=request_id,token=record["token"]:self.decide_approval(rid,"accept",token),
                          "Approve this exact request only; no persistent policy change")
             allow.add_css_class("suggested-action")

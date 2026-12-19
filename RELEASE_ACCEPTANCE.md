@@ -180,3 +180,11 @@ Windows development stays separate from Linux maintenance until the Linux refere
 - Compare exact transport attempts, assessment history and remaining allowances across Chat, Agents and the API. Require a matching attempt for both Agent starts. Retain the original manual controls, live authority checks and fixed benchmark.
 - Race for the last correction and restart on both sides of commit. An uncertain send permits no automatic retry. An unresolved dispute blocks dependent work. Check usable evidence, partial artifact references and the required owner decision after exhaustion.
 - Damage one record in a disposable plan and test an open and reopened handle. Require zero policy callbacks and sends. Recheck the ordered policy even if the row checksum is recomputed. Preserve earlier profiles until a plan is explicitly defined.
+
+## Inspector width control
+
+Repeat smoke_ui.py with the real timeout under separate Adwaita Sans 11 and
+Roboto 10 profiles on each runtime. Confirm GTK's actual font, the 340 px
+inspector setting and the original two-pixel tolerance. Check all eight tabs
+with a pending decision, keyboard resizing, close and reopen, and both palettes.
+Confirm that actions remain visible and retain their exact request bindings.

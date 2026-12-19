@@ -878,7 +878,7 @@ class AgentPool(Gtk.Box):
                 card.append(label(title,False,True));card.append(label(warning,True,True))
                 content=Gtk.TextView(editable=False,cursor_visible=False,monospace=True,wrap_mode=Gtk.WrapMode.WORD_CHAR)
                 content.get_buffer().set_text(preview);s=scrolled(content,False);s.set_min_content_height(80);s.set_max_content_height(160);card.append(s)
-                actions=row(3)
+                actions=Adw.WrapBox(child_spacing=3,line_spacing=3)
                 for name,decision in (("Approve once","accept"),("Decline","decline"),("Cancel","cancel")):
                     b=Gtk.Button(label=name)
                     b.set_sensitive(self.can_answer_questions(ident) and (decision!="accept" or allow))

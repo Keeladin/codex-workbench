@@ -122,6 +122,33 @@ def main():
         split.set_position(w.DEFAULT_WORKSPACE_HEIGHT)
         wait_for(lambda:not win.split_save_source)
         print("PASS vertical workspace and session split, saved height and temporary clamp",flush=True)
+        # D51: hidden pages and pending decisions must fit the same drawer.
+        saved=win.side_widths["inspector"]
+        win.resize_side("inspector",340)
+        win.approvals[17]=dict(token=object(),title="Local change",warning="One operation",
+                               accept=False,preview="example")
+        win.render_approvals()
+        for page,_,_,_ in w.INSPECTOR_SECTIONS:
+            win.tabs.set_visible_child_name(page)
+            layout.allocate(1440,900,-1,None)
+            shell=win.right_drawer.get_sidebar()
+            assert win.tabs.get_hhomogeneous() and abs(shell.get_width()-340)<=2,page
+            if page=="approvals":
+                actions=win.approval_rows.get_first_child().get_last_child()
+                child=actions.get_first_child()
+                labels=[]
+                while child:
+                    ok,rect=child.compute_bounds(actions)
+                    assert ok and rect.get_width()>0 and rect.get_height()>0
+                    assert rect.get_x()>=0 and rect.get_x()+rect.get_width()<=actions.get_width()+1
+                    assert rect.get_y()>=0 and rect.get_y()+rect.get_height()<=actions.get_height()+1
+                    labels.append(child.get_label())
+                    child=child.get_next_sibling()
+                assert labels==["Approve once","Decline","Cancel turn"]
+        win.approvals.clear()
+        win.render_approvals()
+        win.resize_side("inspector",saved)
+        layout.allocate(1440,900,-1,None)
         # Validate the wizard structure without stealing desktop focus.
         original_present=Adw.Window.present
         Adw.Window.present=lambda self:None
