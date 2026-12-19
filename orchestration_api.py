@@ -5,7 +5,9 @@ preflight, send, done and failed run on that thread. Other callables must be
 safe on the worker. Never submit prompts or credentials as ledger references.
 This module has no GTK, transport or trace reader dependencies.
 """
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+import assignment_queue
+import worktree_model
 from dataclasses import dataclass
 import logging
 from pathlib import Path
@@ -208,6 +210,15 @@ class OrchestrationAPI:
         can request one worker recheck with RECHECK_SCOPE. The fresh UI check
         uses the same reservation. A local attempt is never a receipt.
         """
+        operation = self._dispatch_operation(
+            workspace, action, authorise=authorise, send=send, capacity=capacity, connection=connection,
+            contract=contract, run=run, preflight=preflight, validate=validate,
+            dispatch_guard=dispatch_guard, attempt=attempt, replaced_session=replaced_session)
+        return self.submit(workspace, operation, done=done, failed=failed)
+
+    def _dispatch_operation(self, workspace, action, *, authorise, send, capacity, contract, run,
+                            preflight, validate, dispatch_guard, attempt, connection=None,
+                            replaced_session=None):
         def execute(ledger):
             if type(action) is not Action or not callable(send) or not callable(authorise):
                 raise ValueError("Expected an immutable action, supervisor and adapter")
@@ -320,6 +331,85 @@ class OrchestrationAPI:
             if withdrawn:
                 raise NotSent("The UI withdrew the reply before transport")
             return result
+
+        return execute
+
+    def schedule(self, workspace, contract, jobs, *, caller, done, failed):
+        return self.submit(workspace, lambda db: assignment_queue.schedule(db, contract, jobs, caller),
+                           done=done, failed=failed)
+
+    def queue_view(self, workspace, contract, key, *, capacity, done, failed):
+        return self.submit(workspace, lambda db: assignment_queue.view(db, contract, key, capacity),
+                           done=done, failed=failed)
+
+    def fill_slots(self, workspace, contract, key, *, capacity, current_capacity, current,
+                   authorise, send, done, failed):
+        """Run a bounded series of one-shot ticks. Never loop on a blocked queue."""
+        if not callable(done) or not callable(failed):
+            raise TypeError("Expected completion callbacks")
+        results = []
+
+        def advance(result):
+            if isinstance(result, assignment_queue.QueueView):
+                done(tuple(results))
+                return
+            results.append(result)
+            if result.last_event != "dispatched" or len(results) >= capacity:
+                done(tuple(results))
+                return
+            submit_next()
+
+        def submit_next():
+            return self.dispatch_next(workspace, contract, key, capacity=capacity,
+                                      current_capacity=current_capacity, current=current,
+                                      authorise=authorise, send=send, done=advance, failed=failed)
+
+        return submit_next()
+
+    def dispatch_next(self, workspace, contract, key, *, capacity, current_capacity, current,
+                      authorise, send, done, failed):
+        """One explicit scheduling tick. Return a QueueView if nothing can start."""
+        def execute(ledger):
+            if not all(callable(f) for f in (current_capacity, current, authorise, send)):
+                raise ValueError("Live adapter required")
+            unavailable = set()
+            while True:
+                snapshot = assignment_queue.view(ledger, contract, key, capacity, unavailable)
+                if not snapshot.ready:
+                    return snapshot
+                job = snapshot.ready[0]
+                try:
+                    assignment_queue.validate(contract, job)
+                    break
+                except (ValueError, OSError, RuntimeError):
+                    unavailable.add(job.run.run_id)
+
+            def validate(_=None):
+                return assignment_queue.validate(contract, job)
+
+            def live(_):
+                limit = current_capacity()
+                return type(limit) is int and limit == capacity and current(job) is True
+
+            @contextmanager
+            def guard():
+                nonlocal watch
+                with worktree_model.watch_target(workspace, job.tree) as watch:
+                    yield lambda: watch.recheck(validate)
+
+            def transmit(action):
+                if not live(action):
+                    return False
+                if not watch.unchanged():
+                    return RECHECK_SCOPE if watch.needs_refresh else False
+                return send(job)
+
+            watch = None
+            operation = self._dispatch_operation(
+                workspace, job.action, authorise=authorise, send=transmit, capacity=capacity,
+                contract=contract, run=job.run, preflight=live, validate=validate,
+                dispatch_guard=guard, attempt=job.attempt)
+            return operation(ledger)
 
         return self.submit(workspace, execute, done=done, failed=failed)
 
