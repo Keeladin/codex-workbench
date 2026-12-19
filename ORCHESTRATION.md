@@ -129,6 +129,12 @@ Apply these rules to workers, reviewers and the Director. Maintain one durable b
 
 The owner accepted `8e0f4fd` on 19 December 2026. Independent review closed D45, D46 and D47 with no new findings or recorded blockers. All 25 assignments completed once under changing capacity and restart. The review passed 485 offline tests, 61 focused checks and 60 additional independent challenges per format. Transport and spending were simulated.
 
+## Phase 5.2 acceptance
+
+The owner accepted `0ba58e7` on 19 December 2026. Independent review closed D48 and D49 with no acceptance blockers. Two producers and two testers preserved the same candidate across four versions and restarts, with one charge per assignment. The review passed 497 offline tests and 73 focused checks per format. Provider dispatch and spending were simulated.
+
+D50 remains exploratory. All 64 Stop requests reached the correct execution once, but 2,049 distinct files increased median latency to 1,623 ms. Preserve exact blob verification and pre-admission checks when improving responsiveness. The separate interface branch was outside this review.
+
 ## Phase 5 workflow
 
 The owner can delegate a predefined workflow before autonomous planning is available. Queue more assignments than there are execution slots. Dispatch eligible tasks by dependencies, priority, capacity and isolated worktree. Route structured results directly between teams through the API.
