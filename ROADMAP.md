@@ -37,7 +37,16 @@ The owner sets the concurrent agent limit. Four is the compatibility default inh
 
 On 19 December 2026 the owner accepted **Phase 4.3 — Cycle prevention and acceptance** at `97bbea7c155a34fb0b79457a8f9b5d2c6122e49e` on `architecture/cycles`. **Phase 4 is complete.** This revision is the accepted engineering baseline. The [Phase 4.3 acceptance record](ORCHESTRATION.md#phase-43-acceptance) summarises the independent evidence and remaining limits.
 
-On 19 December 2026 the owner accepted **Linux v1.2.0** at `fbbf399297c8d1d84b509d79559a8e077b7e71de` after the desktop upgrade and all 68 checks passed. Merge `af42e5b` integrated Phases 3 and 4. Use the [accepted Linux reference](RECOVERY_GUARANTEES.md#accepted-linux-reference) for comparisons. D20 and D21 remain deferred to Linux maintenance. Publication and Phase 5 require separate owner decisions. Windows remains on hold.
+On 19 December 2026 the owner accepted **Linux v1.2.0** at `fbbf399297c8d1d84b509d79559a8e077b7e71de` after the desktop upgrade and all 68 checks passed. Merge `af42e5b` integrated Phases 3 and 4. Use the [accepted Linux reference](RECOVERY_GUARANTEES.md#accepted-linux-reference) for comparisons. D20 and D21 remain deferred to Linux maintenance. The owner authorised publication of v1.2.0 and it was published to the private repository. Windows remains on hold.
+
+On 19 December 2026 the owner authorised Phase 5. Start from the accepted Linux v1.2.0 runtime on `architecture/scheduler`. Keep the published build unchanged during development.
+
+## Phase 5 engineering checkpoints
+
+1. **5.1 — Persistent assignment queue.** Exercise 25 assignments with four slots, changing capacity, priority, dependencies, occupied worktrees, owner withdrawal and restart. Recover from recorded execution evidence without replaying uncertain work.
+2. **5.2 — Workflow and verified handovers.** Connect implementation and testing workers, verify scoped results, detect overlapping edits and pin the assembled candidate.
+3. **5.3 — Independent review and corrections.** Route findings directly to the responsible worker. Preserve budgets, invalidate stale approvals and require fresh independent review after correction.
+4. **5.4 — Packaging and owner review.** Bind mandatory verification to exact artifact digests. Demonstrate the complete [workflow](ORCHESTRATION.md#phase-5-workflow) across a restart with no routine manual handoffs. Leave acceptance, integration, deployment and publication to the owner.
 
 ### Phase 4.2 acceptance and original Phase 4.3 brief
 
