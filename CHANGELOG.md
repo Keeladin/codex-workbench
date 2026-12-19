@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0 — 2026-12-19
+
+- Record supervision events on request and replay them offline to check decisions in Chat and Agents.
+- Keep execution history, outstanding requests and owner authority in a private ledger. Reconcile uncertain delivery before retrying.
+- Use the internal orchestration API to bind planned work to objectives, dependencies and budgets. Preserve prior attempts across replacements and restarts.
+- Verify pinned Git revisions for writable Chat projects and linked Agent worktrees. Preserve live session ownership during recovery and ignore unrelated filesystem changes.
+
+
 ## 1.1.0 — 2026-12-18
 
 - Apply the same execution and permission checks in Chat and Agents during launch, interruption and reconnection. Keep workspace locks and task checkpoints tied to the correct turn.

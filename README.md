@@ -1,6 +1,6 @@
-# Codex Workbench · Phase 4.2 development
+# Codex Workbench · Linux 1.2.0
 
-The official Linux reference is **v1.1.0** at `190521e`. This development branch keeps that version string for comparison. Use the reviewed release artifacts for installation.
+This build integrates [event replay](EVENT_REPLAY.md) and the [accepted Phase 4 architecture](ORCHESTRATION.md#phase-43-acceptance). Chat and Agents share persistent execution records. Planned assignments and cycle controls are available through the internal API. Scheduling and autonomous Director execution remain future work.
 
 A native Ubuntu desktop client using Python 3, GTK4, Libadwaita, VTE and Codex app-server.
 
@@ -101,7 +101,7 @@ The integrated terminal uses GTK4 VTE (`gir1.2-vte-3.91` and `libvte-2.91-gtk4-0
 
 ## Project library
 
-The [execution ledger guide](EXECUTION_LEDGER.md) covers the Phase 4.1 objective contract, one-shot dispatch, private storage and crash tests. The [internal API](INTERNAL_API.md) connects Chat and Agents to one asynchronous execution worker. This engineering candidate is pending independent verification.
+The [execution ledger guide](EXECUTION_LEDGER.md) covers the Phase 4.1 objective contract, one-shot dispatch, private storage and crash tests. The [internal API](INTERNAL_API.md) connects Chat and Agents to one asynchronous execution worker. See the [roadmap](ROADMAP.md#current-decision) for release status.
 
 The [Phase 4.1 acceptance record](ORCHESTRATION.md#phase-41-acceptance) pins the engineering baseline for the [Phase 4.2 integration checks](ORCHESTRATION.md#phase-42-integration). Use the [objective contract template](ORCHESTRATION.md#objective-contract) to define the deliverable, authority and budgets. The [acceptance exercises](ORCHESTRATION.md#acceptance-exercises) cover restart, capacity, cycle prevention, automatic handovers and independent artifact verification. The roadmap distinguishes accepted engineering work from planned capabilities.
 

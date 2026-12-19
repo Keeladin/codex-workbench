@@ -37,7 +37,7 @@ The owner sets the concurrent agent limit. Four is the compatibility default inh
 
 On 19 December 2026 the owner accepted **Phase 4.3 — Cycle prevention and acceptance** at `97bbea7c155a34fb0b79457a8f9b5d2c6122e49e` on `architecture/cycles`. **Phase 4 is complete.** This revision is the accepted engineering baseline. The [Phase 4.3 acceptance record](ORCHESTRATION.md#phase-43-acceptance) summarises the independent evidence and remaining limits.
 
-Linux v1.1.0 remains the distribution reference. D20 and D21 stay deferred to Linux maintenance. The proposed Linux v1.2.0 integration, installation, publication and Phase 5 await separate owner decisions. Windows remains on hold.
+Linux v1.1.0 remains the distribution reference. D20 and D21 stay deferred to Linux maintenance. On 19 December 2026 the owner authorised Linux v1.2.0 integration and independent review. Merge `af42e5b` brings the accepted Phases 3 and 4 into `main`. Release acceptance, installation, publication and Phase 5 await separate owner decisions. Windows remains on hold.
 
 ### Phase 4.2 acceptance and original Phase 4.3 brief
 

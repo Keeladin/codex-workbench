@@ -1,4 +1,4 @@
-# Install Codex Workbench 1.1.0
+# Install Codex Workbench 1.2.0
 
 ## First supported release
 Ubuntu 26.04 LTS GNOME, tested on Ubuntu 26.04.1 and Codex CLI 0.178.0. Architecture-independent Python package; APT supplies GTK4 (4.22+), Libadwaita (1.9+), GTK4 VTE, Python 3.12+, Git, markdown-it and Pygments. Other Debian-derived distributions with these versions may work but are untested. Windows, macOS, Flatpak and Snap packages are not included. Codex CLI has its own platform requirements and evolving app-server protocol.
@@ -7,7 +7,7 @@ Ubuntu 26.04 LTS GNOME, tested on Ubuntu 26.04.1 and Codex CLI 0.178.0. Architec
 Download the .deb and SHA256SUMS from an authorized release source into the same directory:
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-sudo apt install ./codex-workbench_1.1.0_all.deb
+sudo apt install ./codex-workbench_1.2.0_all.deb
 codex-workbench --version
 codex-workbench --check-dependencies
 ```
@@ -27,7 +27,7 @@ This checks that the launcher matches this checkout, removes the matching icon a
 
 Finish active turns and copy any unsent drafts before closing Workbench. Drafts live only in memory. Follow the installation steps above with the verified new package.
 
-The 1.1.0 Linux package upgrades 1.0.18 in place using the existing application ID and data directory. Keep the old installer until you have confirmed the upgrade. After installing, run `codex-workbench --version` and confirm it prints `Codex Workbench 1.1.0`. Launch Workbench from the app grid and check the icon, account, workspace and saved sessions.
+Back up the application data directory before upgrading. Preserve it separately from the new ledger because an older application cannot enforce the new execution history. The 1.2.0 Linux package upgrades 1.1.0 in place using the existing application ID and data directory. Keep the old installer until you have confirmed the upgrade. After installing, run `codex-workbench --version` and confirm it prints `Codex Workbench 1.2.0`. Launch Workbench from the app grid and check the icon, account, workspace and saved sessions.
 
 Avoid running source and packaged versions simultaneously. To uninstall, run the following command.
 ```sh
