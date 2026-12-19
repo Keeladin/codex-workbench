@@ -51,6 +51,27 @@ def main():
         print("PASS GTK resolves and decodes the Workbench icon",flush=True)
         assert not win.workspace_selected and not win.new_btn.get_sensitive()
         assert not win.terminal_drawer.get_visible()
+        errors=[]
+        probe=Gtk.CssProvider()
+        probe.connect("parsing-error",lambda provider,section,error:errors.append(str(error)))
+        for dark in (False,True):
+            probe.load_from_data(w.build_css(dark))
+            assert not errors,errors
+        print("PASS Light and dark Workbench CSS",flush=True)
+        assert len(win.rail_buttons)==8
+        for name,title,_,_ in w.INSPECTOR_SECTIONS:
+            win.rail_buttons[name].set_active(True)
+            assert win.tabs.get_visible_child_name()==name
+            assert win.inspector_title.get_text()==title
+            assert [k for k,b in win.rail_buttons.items() if b.get_active()]==[name]
+            win.rail_buttons[name].set_active(False)
+            assert win.rail_buttons[name].get_active()
+        for name,title,_,_ in reversed(w.INSPECTOR_SECTIONS):
+            win.tabs.set_visible_child_name(name)
+            assert win.inspector_title.get_text()==title
+            assert [k for k,b in win.rail_buttons.items() if b.get_active()]==[name]
+        win.tabs.set_visible_child_name("reference")
+        print("PASS All eight inspector buttons follow stack selection in both directions",flush=True)
         # Allocate the real GTK layout without mapping a window or stealing focus.
         layout=win.get_content()
         win.resize_side("workspaces",360);win.resize_side("inspector",460)
